@@ -450,6 +450,44 @@ async function routeLibrary(
     return json({ ok: true, path: segs!.join("/"), ...ingested, head, replaced }, replaced ? 200 : 201);
   }
 
+  if (m === "POST" && r === "fs/file") {
+    const b = await readJson<{ path?: string; chunks?: string; parents?: boolean }>(req);
+    const segs = splitPath(b.path ?? "");
+    if (!segs || segs.length === 0) fail("bad_request", "文件路径不合法");
+    if (!isSha(b.chunks)) fail("bad_request", "chunks 必须为合法的 SHA-256");
+    const manifest = await account.getChunks(b.chunks);
+    if (!manifest) fail("missing_objects", "分块清单不存在，请重新上传", { missing: [b.chunks] });
+    if (manifest!.size > P.max_file_bytes) fail("too_large", "文件超过允许的最大体积");
+    const { head, replaced } = await mutateLibrary(
+      env,
+      ctx,
+      who.user,
+      id,
+      {
+        op: "put_file",
+        path: segs!,
+        createParents: b.parents === true,
+        item: {
+          kind: "file",
+          sha: manifest!.sha,
+          size: manifest!.size,
+          mtime: now(),
+          chunks: b.chunks,
+        },
+      },
+      {
+        device: who.device,
+        device_name: who.device_name,
+        message: `${replaced_hint(segs!)}`,
+        source: who.via === "cookie" ? "web" : "api",
+      },
+    );
+    return json(
+      { ok: true, path: segs!.join("/"), sha: manifest!.sha, size: manifest!.size, chunks: b.chunks, head, replaced },
+      replaced ? 200 : 201,
+    );
+  }
+
   if (m === "POST" && r === "fs/mkdir") {
     const b = await readJson<{ path?: string; recursive?: boolean }>(req);
     const segs = splitPath(b.path ?? "");

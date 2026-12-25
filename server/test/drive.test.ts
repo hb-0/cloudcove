@@ -147,4 +147,103 @@ describe("Drive file API, Range downloads, chunked large files & Web UI", () => 
     expect(rangeResp.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/${total}`);
     expect(new Uint8Array(await rangeResp.arrayBuffer())).toEqual(full.subarray(start, end + 1));
   });
+
+  it("commits browser-uploaded chunked files via POST /fs/file and rejects missing or oversized manifests", async () => {
+    const u = await registerAndLogin("web_chunk_user");
+    const lib = await createLib(u.token, "BigFiles");
+
+    // Verify embedded Web UI HTML contains no raw NUL bytes in script and exposes chunked upload flow
+    const html = await (await call(null, "GET", "/")).text();
+    const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1] ?? "";
+    expect(script).toContain("uploadChunkedFile");
+    expect(script.includes("\0")).toBe(false);
+
+    // Upload 3 chunks via PUT /v1/objects/:sha (including one duplicate chunk to verify dedup)
+    const chunkSize = 70 * 1024;
+    const c0 = new Uint8Array(chunkSize);
+    const c1 = new Uint8Array(chunkSize);
+    const c2 = new Uint8Array(30 * 1024);
+    for (let i = 0; i < c0.length; i++) c0[i] = (i * 7 + 1) & 0xff;
+    c1.set(c0); // duplicate chunk
+    for (let i = 0; i < c2.length; i++) c2[i] = (i * 17 + 3) & 0xff;
+
+    const full = new Uint8Array(c0.length + c1.length + c2.length);
+    full.set(c0, 0);
+    full.set(c1, c0.length);
+    full.set(c2, c0.length + c1.length);
+
+    const sha0 = await putObj(u.token, "blob", c0);
+    const sha2 = await putObj(u.token, "blob", c2);
+
+    // Missing check reports already-uploaded chunks as present
+    const missing = (await (
+      await call(u.token, "POST", "/v1/objects/missing", { shas: [sha0, sha2] })
+    ).json()) as any;
+    expect(missing.missing).toEqual([]);
+
+    const wholeSha = objectSha("blob", full);
+    const manifestSha = await putObj(
+      u.token,
+      "chunks",
+      encodeChunks({ size: full.length, sha: wholeSha, chunks: [sha0, sha0, sha2], chunk_size: chunkSize }),
+    );
+
+    // Commit chunked file with parents=true
+    const commitResp = await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/file`, {
+      path: "apps/archive.7z",
+      chunks: manifestSha,
+      parents: true,
+    });
+    expect(commitResp.status).toBe(201);
+    const committed = (await commitResp.json()) as any;
+    expect(committed.ok).toBe(true);
+    expect(committed.sha).toBe(wholeSha);
+    expect(committed.size).toBe(full.length);
+    expect(committed.chunks).toBe(manifestSha);
+    expect(committed.replaced).toBe(false);
+
+    // Download back and verify byte-for-byte equality
+    const dl = await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=apps/archive.7z`);
+    expect(dl.status).toBe(200);
+    expect(new Uint8Array(await dl.arrayBuffer())).toEqual(full);
+
+    // Overwriting same path returns 200 with replaced=true
+    const overwrite = await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/file`, {
+      path: "apps/archive.7z",
+      chunks: manifestSha,
+    });
+    expect(overwrite.status).toBe(200);
+    expect(((await overwrite.json()) as any).replaced).toBe(true);
+
+    // Reject nonexistent manifest SHA
+    const badManifest = await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/file`, {
+      path: "apps/missing.7z",
+      chunks: "0".repeat(64),
+    });
+    expect(badManifest.status).toBe(409);
+
+    // Reject manifest referencing a missing chunk blob
+    const incompleteManifestSha = await putObj(
+      u.token,
+      "chunks",
+      encodeChunks({ size: 100, sha: wholeSha, chunks: ["f".repeat(64)] }),
+    );
+    const incompleteResp = await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/file`, {
+      path: "apps/incomplete.7z",
+      chunks: incompleteManifestSha,
+    });
+    expect(incompleteResp.status).toBe(409);
+
+    // Reject manifest claiming size > max_file_bytes
+    const oversizedManifestSha = await putObj(
+      u.token,
+      "chunks",
+      encodeChunks({ size: 3 * 1024 * 1024 * 1024, sha: wholeSha, chunks: [sha0] }),
+    );
+    const oversizedResp = await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/file`, {
+      path: "apps/huge.7z",
+      chunks: oversizedManifestSha,
+    });
+    expect(oversizedResp.status).toBe(413);
+  });
 });

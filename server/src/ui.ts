@@ -156,9 +156,10 @@ function fmtBytes(n) {
   return (i ? n.toFixed(1) : n) + " " + u[i];
 }
 function fmtTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "-"; }
-function toast(msg) {
+function toast(msg, ms = 3000) {
   const t = $("toast"); t.textContent = msg; t.classList.remove("hidden");
-  clearTimeout(t._tid); t._tid = setTimeout(() => t.classList.add("hidden"), 3000);
+  clearTimeout(t._tid);
+  if (ms > 0) t._tid = setTimeout(() => t.classList.add("hidden"), ms);
 }
 async function api(url, opts = {}) {
   const r = await fetch(url, opts);
@@ -394,16 +395,199 @@ async function previewFile(fullPath, name) {
   location.href = url + "&download=1";
 }
 
+const SHA256_K = new Int32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+]);
+const TEXT_ENC = new TextEncoder();
+
+function createSha256(prefix) {
+  const H = new Int32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+  const W = new Int32Array(64);
+  const buf = new Uint8Array(64);
+  let pos = 0, len = 0;
+  const compress = (d, o) => {
+    for (let i = 0; i < 16; i++) {
+      W[i] = (d[o + i * 4] << 24) | (d[o + i * 4 + 1] << 16) | (d[o + i * 4 + 2] << 8) | d[o + i * 4 + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const x = W[i - 15], y = W[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    let a = H[0], b = H[1], c = H[2], d0 = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const t1 = (h + S1 + ((e & f) ^ (~e & g)) + SHA256_K[i] + W[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const t2 = (S0 + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      h = g; g = f; f = e; e = (d0 + t1) | 0; d0 = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d0) | 0;
+    H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+  };
+  const update = (bytes) => {
+    len += bytes.length;
+    let off = 0;
+    if (pos > 0) {
+      const take = Math.min(64 - pos, bytes.length);
+      buf.set(bytes.subarray(0, take), pos);
+      pos += take; off += take;
+      if (pos === 64) { compress(buf, 0); pos = 0; }
+    }
+    while (off + 64 <= bytes.length) { compress(bytes, off); off += 64; }
+    if (off < bytes.length) { buf.set(bytes.subarray(off), 0); pos = bytes.length - off; }
+  };
+  const digest = () => {
+    buf[pos++] = 0x80;
+    if (pos > 56) { buf.fill(0, pos, 64); compress(buf, 0); pos = 0; }
+    buf.fill(0, pos, 56);
+    const hi = Math.floor(len / 0x20000000) >>> 0, lo = (len << 3) >>> 0;
+    buf[56] = hi >>> 24; buf[57] = (hi >>> 16) & 255; buf[58] = (hi >>> 8) & 255; buf[59] = hi & 255;
+    buf[60] = lo >>> 24; buf[61] = (lo >>> 16) & 255; buf[62] = (lo >>> 8) & 255; buf[63] = lo & 255;
+    compress(buf, 0);
+    let hex = "";
+    for (let i = 0; i < 8; i++) hex += (H[i] >>> 0).toString(16).padStart(8, "0");
+    return hex;
+  };
+  if (prefix) update(TEXT_ENC.encode(prefix));
+  return { update, digest };
+}
+
+function hashObject(kind, bytes) {
+  const h = createSha256(kind + String.fromCharCode(0));
+  h.update(bytes);
+  return h.digest();
+}
+
+async function putObjectWithRetry(sha, kind, bytes) {
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const r = await fetch("/v1/objects/" + sha, {
+        method: "PUT",
+        headers: { "CloudCove-Object": kind, "Content-Type": "application/octet-stream" },
+        body: bytes,
+      });
+      if (r.ok) return;
+      const ct = r.headers.get("Content-Type") || "";
+      const data = ct.includes("application/json") ? await r.json().catch(() => null) : null;
+      const msg = data?.error?.message || ("请求失败 (" + r.status + ")");
+      if ((r.status === 429 || r.status >= 500) && attempt < 3) {
+        const wait = Number(r.headers.get("Retry-After")) * 1000 || attempt * 800;
+        await new Promise((res) => setTimeout(res, Math.min(wait, 10000)));
+        continue;
+      }
+      throw new Error(msg);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3 && err instanceof TypeError) {
+        await new Promise((res) => setTimeout(res, attempt * 800));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+async function uploadChunkedFile(file, target, chunkSize) {
+  const totalChunks = Math.ceil(file.size / chunkSize);
+  const whole = createSha256("blob" + String.fromCharCode(0));
+  const chunkShas = [];
+  const firstIndexBySha = new Map();
+
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+    whole.update(bytes);
+    const sha = hashObject("blob", bytes);
+    chunkShas.push(sha);
+    if (!firstIndexBySha.has(sha)) firstIndexBySha.set(sha, i);
+    const pct = Math.round(((i + 1) / totalChunks) * 100);
+    toast("正在校验 " + file.name + " (" + pct + "%)", 0);
+  }
+  const wholeSha = whole.digest();
+
+  const uniqueShas = [...firstIndexBySha.keys()];
+  const missingSet = new Set();
+  for (let i = 0; i < uniqueShas.length; i += 500) {
+    const res = await api("/v1/objects/missing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shas: uniqueShas.slice(i, i + 500) }),
+    });
+    for (const s of res.missing) missingSet.add(s);
+  }
+
+  const queue = [...missingSet];
+  let uploaded = uniqueShas.length - queue.length;
+  const totalUnique = uniqueShas.length;
+  const updateUploadToast = () => {
+    const pct = Math.round((uploaded / totalUnique) * 100);
+    toast("正在上传 " + file.name + " (" + uploaded + "/" + totalUnique + " · " + pct + "%)", 0);
+  };
+  updateUploadToast();
+
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const sha = queue[cursor++];
+      const idx = firstIndexBySha.get(sha);
+      const start = idx * chunkSize;
+      const bytes = new Uint8Array(await file.slice(start, Math.min(file.size, start + chunkSize)).arrayBuffer());
+      await putObjectWithRetry(sha, "blob", bytes);
+      uploaded++;
+      updateUploadToast();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
+
+  toast("正在提交 " + file.name + "...", 0);
+  const manifestObj = { size: file.size, sha: wholeSha, chunks: chunkShas };
+  if (chunkSize !== 8 * 1024 * 1024) manifestObj.chunk_size = chunkSize;
+  const manifestBytes = TEXT_ENC.encode(JSON.stringify(manifestObj));
+  const manifestSha = hashObject("chunks", manifestBytes);
+  await putObjectWithRetry(manifestSha, "chunks", manifestBytes);
+
+  await api("/v1/libraries/" + state.lib.id + "/fs/file", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: target, chunks: manifestSha }),
+  });
+}
+
 async function uploadFiles(fileList) {
   if (!state.lib || !fileList?.length) return;
+  const limits = state.me?.limits || state.status?.limits || {};
+  const maxBytes = limits.max_file_bytes || 2 * 1024 * 1024 * 1024;
+  const chunkThreshold = limits.chunk_threshold || 32 * 1024 * 1024;
+  const chunkSize = limits.chunk_size || 8 * 1024 * 1024;
+
   for (const file of fileList) {
+    if (file.size > maxBytes) {
+      toast(file.name + " 上传失败：文件超过最大限制 (" + fmtBytes(maxBytes) + ")", 6000);
+      return;
+    }
     const target = state.path ? state.path + "/" + file.name : file.name;
-    toast("正在上传 " + file.name + "...");
     try {
-      await api("/v1/libraries/" + state.lib.id + "/fs/file?path=" + encodeURIComponent(target), {
-        method: "PUT", body: file,
-      });
-    } catch (err) { toast(file.name + " 上传失败：" + err.message); return; }
+      if (file.size > chunkThreshold) {
+        await uploadChunkedFile(file, target, chunkSize);
+      } else {
+        toast("正在上传 " + file.name + "...", 0);
+        await api("/v1/libraries/" + state.lib.id + "/fs/file?path=" + encodeURIComponent(target), {
+          method: "PUT", body: file,
+        });
+      }
+    } catch (err) { toast(file.name + " 上传失败：" + err.message, 6000); return; }
   }
   await refreshFiles(); await refreshMe();
   toast("上传完成");
