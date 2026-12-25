@@ -1,0 +1,519 @@
+// Zero-build embedded Web Drive UI served directly by the Worker at `/`.
+// Supports login/register, library management, drag-and-drop file upload,
+// folder creation, inline preview, download, rename/delete, WebDAV mount info,
+// and snapshot / per-file version history with one-click restore.
+
+import type { Env } from "./env";
+
+export function renderUi(_env: Env): Response {
+  const nonce = crypto.randomUUID().replace(/-/g, "");
+  const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CloudCove 网盘</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--text:#1f2329;--muted:#646a73;--border:#e5e6eb;--accent:#2563eb;--accent-h:#1d4ed8;--danger:#dc2626;--hover:#f2f4f7;--shadow:0 2px 10px rgba(0,0,0,.06)}
+@media(prefers-color-scheme:dark){:root{--bg:#121316;--card:#1b1d22;--text:#e6e8ec;--muted:#9aa0a9;--border:#2b2f38;--accent:#3b82f6;--accent-h:#60a5fa;--danger:#ef4444;--hover:#23262e;--shadow:0 2px 12px rgba(0,0,0,.35)}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;background:var(--bg);color:var(--text)}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--border);background:var(--card);border-radius:8px;padding:6px 12px;transition:.15s}
+button:hover{background:var(--hover)}
+button.primary{background:var(--accent);color:#fff;border-color:transparent}
+button.primary:hover{background:var(--accent-h)}
+button.danger{color:var(--danger);border-color:rgba(220,38,38,.35)}
+button.sm{padding:4px 8px;font-size:12px}
+input[type=text],input[type=password]{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);outline:none}
+input:focus{border-color:var(--accent)}
+.hidden{display:none!important}
+.auth-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.auth-card{width:100%;max-width:380px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:28px;box-shadow:var(--shadow)}
+.auth-card h1{margin:0 0 4px;font-size:22px}
+.muted{color:var(--muted)}
+.tabs{display:flex;gap:6px;margin:16px 0}
+.tabs button{flex:1}
+.tabs button.active{background:var(--accent);color:#fff;border-color:transparent}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.err{color:var(--danger);font-size:13px;min-height:20px;margin:6px 0}
+.app{display:grid;grid-template-rows:56px 1fr;min-height:100vh}
+header{display:flex;align-items:center;justify-content:space-between;padding:0 20px;background:var(--card);border-bottom:1px solid var(--border);gap:12px}
+.brand{font-weight:700;font-size:16px;display:flex;align-items:center;gap:8px}
+.badge{font-size:11px;padding:2px 7px;border-radius:99px;background:var(--hover);color:var(--muted);font-weight:500}
+.header-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.quota{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px}
+.bar{width:96px;height:6px;background:var(--border);border-radius:99px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--accent);width:0%}
+.main{display:grid;grid-template-columns:250px 1fr;min-height:0}
+@media(max-width:760px){.main{grid-template-columns:1fr}}
+aside{background:var(--card);border-right:1px solid var(--border);padding:14px;display:flex;flex-direction:column;gap:10px}
+.side-head{display:flex;align-items:center;justify-content:space-between}
+.lib-list{display:flex;flex-direction:column;gap:4px}
+.lib-item{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:8px;cursor:pointer;gap:6px}
+.lib-item:hover{background:var(--hover)}
+.lib-item.active{background:rgba(37,99,235,.12);color:var(--accent);font-weight:600}
+.lib-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.content{padding:18px 22px;display:flex;flex-direction:column;gap:12px;min-width:0}
+.toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.crumbs{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:14px}
+.crumbs a{color:var(--accent);text-decoration:none;cursor:pointer}
+.crumbs a:hover{text-decoration:underline}
+.actions{display:flex;gap:8px;flex-wrap:wrap}
+.dropzone{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;flex:1;min-height:260px;transition:.15s}
+.dropzone.drag{border:2px dashed var(--accent);background:rgba(37,99,235,.05)}
+table{width:100%;border-collapse:collapse}
+th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--border)}
+th{font-size:12px;color:var(--muted);font-weight:600;background:var(--hover)}
+tr:hover td{background:var(--hover)}
+.name-cell{display:flex;align-items:center;gap:8px;cursor:pointer}
+.row-actions{display:flex;gap:6px;justify-content:flex-end;white-space:nowrap}
+.empty{padding:48px 20px;text-align:center;color:var(--muted)}
+.toast{position:fixed;right:20px;bottom:20px;background:var(--text);color:var(--card);padding:10px 16px;border-radius:10px;box-shadow:var(--shadow);font-size:13px;z-index:50;max-width:360px}
+dialog{border:1px solid var(--border);border-radius:14px;background:var(--card);color:var(--text);padding:20px;width:min(680px,92vw);max-height:84vh;overflow:auto;box-shadow:var(--shadow)}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+.dlg-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.dlg-head h3{margin:0;font-size:16px}
+pre.preview{white-space:pre-wrap;word-break:break-word;background:var(--hover);padding:14px;border-radius:8px;max-height:60vh;overflow:auto;font:13px/1.5 ui-monospace,Menlo,monospace}
+img.preview{max-width:100%;max-height:60vh;border-radius:8px;display:block;margin:0 auto}
+code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;word-break:break-all;font:13px ui-monospace,Menlo,monospace;margin:8px 0}
+.hist-row{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);gap:10px}
+</style>
+</head>
+<body>
+<div id="authView" class="auth-wrap hidden">
+  <div class="auth-card">
+    <h1>CloudCove</h1>
+    <p class="muted" id="authHint">基于 Cloudflare R2 / DO / D1 的私有云盘</p>
+    <div class="tabs">
+      <button id="tabLogin" class="active" type="button">登录</button>
+      <button id="tabReg" type="button">注册</button>
+    </div>
+    <form id="authForm">
+      <div class="field"><label>用户名</label><input id="uName" type="text" autocomplete="username" required></div>
+      <div class="field"><label>密码（至少 6 位）</label><input id="uPass" type="password" autocomplete="current-password" required></div>
+      <div class="field hidden" id="displayField"><label>显示名称（可选）</label><input id="uDisp" type="text"></div>
+      <div class="err" id="authErr"></div>
+      <button class="primary" style="width:100%" type="submit" id="authSubmit">登录</button>
+    </form>
+  </div>
+</div>
+
+<div id="appView" class="app hidden">
+  <header>
+    <div class="brand">CloudCove <span class="badge" id="storageBadge">R2</span></div>
+    <div class="header-right">
+      <div class="quota"><span id="quotaText">0 B</span><span class="bar"><i id="quotaBar"></i></span></div>
+      <button class="sm" id="btnDavInfo" type="button">WebDAV 挂载</button>
+      <span class="muted" id="userLabel"></span>
+      <button class="sm" id="btnLogout" type="button">退出</button>
+    </div>
+  </header>
+  <div class="main">
+    <aside>
+      <div class="side-head">
+        <strong>资料库</strong>
+        <button class="sm primary" id="btnNewLib" type="button">+ 新建</button>
+      </div>
+      <div id="libList" class="lib-list"></div>
+    </aside>
+    <section class="content">
+      <div class="toolbar">
+        <div class="crumbs" id="crumbs">请选择或新建一个资料库</div>
+        <div class="actions" id="fileActions">
+          <input type="file" id="fileInput" multiple class="hidden">
+          <button class="primary sm" id="btnUpload" type="button">上传文件</button>
+          <button class="sm" id="btnMkdir" type="button">新建文件夹</button>
+          <button class="sm" id="btnLibHistory" type="button">快照历史</button>
+          <button class="sm" id="btnRefresh" type="button">刷新</button>
+        </div>
+      </div>
+      <div class="dropzone" id="dropzone">
+        <table>
+          <thead><tr><th>名称</th><th style="width:110px">大小</th><th style="width:160px">修改时间</th><th style="width:220px;text-align:right">操作</th></tr></thead>
+          <tbody id="fileBody"><tr><td colspan="4" class="empty">请先在左侧选择或创建一个资料库</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</div>
+
+<dialog id="modal">
+  <div class="dlg-head"><h3 id="modalTitle"></h3><button class="sm" id="modalClose" type="button">关闭</button></div>
+  <div id="modalBody"></div>
+</dialog>
+<div id="toast" class="toast hidden"></div>
+
+<script nonce="${nonce}">
+const $ = (id) => document.getElementById(id);
+const state = { mode: "login", me: null, libs: [], lib: null, path: "", items: [], status: null };
+
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  const u = ["B","KB","MB","GB","TB"];
+  let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : n) + " " + u[i];
+}
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "-"; }
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.remove("hidden");
+  clearTimeout(t._tid); t._tid = setTimeout(() => t.classList.add("hidden"), 3000);
+}
+async function api(url, opts = {}) {
+  const r = await fetch(url, opts);
+  const ct = r.headers.get("Content-Type") || "";
+  const data = ct.includes("application/json") ? await r.json().catch(() => null) : null;
+  if (!r.ok) throw new Error(data?.error?.message || ("请求失败 (" + r.status + ")"));
+  return data;
+}
+function showModal(title, renderFn) {
+  $("modalTitle").textContent = title;
+  const body = $("modalBody"); body.innerHTML = "";
+  renderFn(body);
+  $("modal").showModal();
+}
+$("modalClose").onclick = () => $("modal").close();
+
+function setAuthMode(mode) {
+  state.mode = mode;
+  $("tabLogin").classList.toggle("active", mode === "login");
+  $("tabReg").classList.toggle("active", mode === "register");
+  $("displayField").classList.toggle("hidden", mode !== "register");
+  $("authSubmit").textContent = mode === "login" ? "登录" : "创建账号";
+  $("authErr").textContent = "";
+}
+$("tabLogin").onclick = () => setAuthMode("login");
+$("tabReg").onclick = () => setAuthMode("register");
+
+$("authForm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("authErr").textContent = "";
+  try {
+    const body = { username: $("uName").value.trim(), password: $("uPass").value, kind: "web", device_name: "Web" };
+    if (state.mode === "register") body.display_name = $("uDisp").value.trim();
+    await api(state.mode === "login" ? "/v1/auth/login" : "/v1/auth/register", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    $("uPass").value = "";
+    await loadApp();
+  } catch (err) { $("authErr").textContent = err.message; }
+};
+
+$("btnLogout").onclick = async () => {
+  await api("/v1/auth/logout", { method: "POST" }).catch(() => {});
+  state.me = null; state.lib = null;
+  $("appView").classList.add("hidden");
+  $("authView").classList.remove("hidden");
+};
+
+$("btnDavInfo").onclick = () => {
+  const libPart = state.lib ? "/" + encodeURIComponent(state.lib.name) : "";
+  showModal("WebDAV 挂载信息", (el) => {
+    const p1 = document.createElement("p"); p1.textContent = "在 macOS Finder（前往 → 连接服务器）、Windows 资源管理器或 rclone 中填入下方地址，使用当前账号的用户名与密码登录：";
+    const c1 = document.createElement("code"); c1.className = "box"; c1.textContent = state.me.webdav_url;
+    const b1 = document.createElement("button"); b1.className = "sm primary"; b1.textContent = "复制全部资料库地址";
+    b1.onclick = () => { navigator.clipboard?.writeText(c1.textContent); toast("已复制 WebDAV 地址"); };
+    el.append(p1, c1, b1);
+    if (state.lib) {
+      const p2 = document.createElement("p"); p2.className = "muted"; p2.style.marginTop = "14px"; p2.textContent = "仅挂载当前资料库（" + state.lib.name + "）：";
+      const c2 = document.createElement("code"); c2.className = "box"; c2.textContent = state.me.webdav_url + libPart;
+      const b2 = document.createElement("button"); b2.className = "sm"; b2.textContent = "复制当前资料库地址";
+      b2.onclick = () => { navigator.clipboard?.writeText(c2.textContent); toast("已复制当前资料库地址"); };
+      el.append(p2, c2, b2);
+    }
+  });
+};
+
+async function refreshMe() {
+  state.me = await api("/v1/me");
+  $("userLabel").textContent = state.me.user.display_name || state.me.user.username;
+  $("storageBadge").textContent = state.me.storage === "r2" ? "R2" : "DO Blobs";
+  const used = (state.me.usage.current || 0) + (state.me.usage.history || 0);
+  const quota = state.me.usage.quota || 1;
+  $("quotaText").textContent = fmtBytes(used) + " / " + fmtBytes(quota);
+  $("quotaBar").style.width = Math.min(100, (used / quota) * 100).toFixed(1) + "%";
+}
+
+async function refreshLibs() {
+  const data = await api("/v1/libraries");
+  state.libs = data.libraries;
+  if (state.lib) state.lib = state.libs.find((l) => l.id === state.lib.id) || null;
+  if (!state.lib && state.libs.length) state.lib = state.libs[0];
+  renderLibs();
+  await refreshFiles();
+}
+
+function renderLibs() {
+  const list = $("libList"); list.innerHTML = "";
+  if (!state.libs.length) {
+    const p = document.createElement("div"); p.className = "muted"; p.style.padding = "12px 4px"; p.textContent = "暂无资料库，点击右上角新建";
+    list.append(p); return;
+  }
+  for (const lib of state.libs) {
+    const row = document.createElement("div");
+    row.className = "lib-item" + (state.lib?.id === lib.id ? " active" : "");
+    const name = document.createElement("span"); name.className = "lib-name"; name.textContent = "📁 " + lib.name;
+    name.onclick = () => { state.lib = lib; state.path = ""; renderLibs(); refreshFiles(); };
+    const ops = document.createElement("span");
+    const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = "改名";
+    ren.onclick = async (e) => {
+      e.stopPropagation();
+      const next = prompt("输入新的资料库名称", lib.name);
+      if (!next || next.trim() === lib.name) return;
+      try { await api("/v1/libraries/" + lib.id, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: next.trim() }) }); await refreshLibs(); toast("已重命名"); } catch (err) { toast(err.message); }
+    };
+    const del = document.createElement("button"); del.className = "sm danger"; del.textContent = "删";
+    del.style.marginLeft = "4px";
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      if (!confirm("确定删除资料库「" + lib.name + "」吗？")) return;
+      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; } await refreshLibs(); await refreshMe(); toast("已删除资料库"); } catch (err) { toast(err.message); }
+    };
+    ops.append(ren, del); row.append(name, ops); list.append(row);
+  }
+}
+
+$("btnNewLib").onclick = async () => {
+  const name = prompt("新建资料库名称（例如：工作文档、照片备份）");
+  if (!name || !name.trim()) return;
+  try {
+    const lib = await api("/v1/libraries", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name.trim() }) });
+    state.lib = lib; state.path = "";
+    await refreshLibs(); toast("资料库已创建");
+  } catch (err) { toast(err.message); }
+};
+
+function renderCrumbs() {
+  const el = $("crumbs"); el.innerHTML = "";
+  if (!state.lib) { el.textContent = "请选择或新建一个资料库"; return; }
+  const root = document.createElement("a"); root.textContent = state.lib.name;
+  root.onclick = () => { state.path = ""; refreshFiles(); };
+  el.append(root);
+  const segs = state.path ? state.path.split("/") : [];
+  let acc = "";
+  for (const s of segs) {
+    acc = acc ? acc + "/" + s : s;
+    const sep = document.createElement("span"); sep.textContent = " / "; sep.className = "muted";
+    const link = document.createElement("a"); link.textContent = s;
+    const target = acc;
+    link.onclick = () => { state.path = target; refreshFiles(); };
+    el.append(sep, link);
+  }
+}
+
+async function refreshFiles() {
+  renderCrumbs();
+  const tbody = $("fileBody"); tbody.innerHTML = "";
+  $("fileActions").classList.toggle("hidden", !state.lib);
+  if (!state.lib) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty">请先在左侧选择或创建一个资料库</td></tr>';
+    return;
+  }
+  try {
+    const data = await api("/v1/libraries/" + state.lib.id + "/fs/list?path=" + encodeURIComponent(state.path));
+    state.items = data.items;
+    const sorted = [...data.items].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "dir" ? -1 : 1));
+    if (!sorted.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty">空文件夹 —— 点击「上传文件」或直接将文件拖拽到此区域</td></tr>';
+      return;
+    }
+    for (const it of sorted) {
+      const fullPath = state.path ? state.path + "/" + it.name : it.name;
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("td");
+      const wrap = document.createElement("div"); wrap.className = "name-cell";
+      wrap.textContent = (it.kind === "dir" ? "📁 " : "📄 ") + it.name;
+      wrap.onclick = () => {
+        if (it.kind === "dir") { state.path = fullPath; refreshFiles(); }
+        else previewFile(fullPath, it.name);
+      };
+      tdName.append(wrap);
+
+      const tdSize = document.createElement("td"); tdSize.textContent = it.kind === "dir" ? "-" : fmtBytes(it.size || 0);
+      const tdTime = document.createElement("td"); tdTime.textContent = fmtTime(it.mtime);
+      const tdOps = document.createElement("td");
+      const ops = document.createElement("div"); ops.className = "row-actions";
+
+      if (it.kind === "file") {
+        const dl = document.createElement("button"); dl.className = "sm"; dl.textContent = "下载";
+        dl.onclick = () => { location.href = "/v1/libraries/" + state.lib.id + "/fs/file?download=1&path=" + encodeURIComponent(fullPath); };
+        const hi = document.createElement("button"); hi.className = "sm"; hi.textContent = "历史";
+        hi.onclick = () => showFileHistory(fullPath);
+        ops.append(dl, hi);
+      }
+      const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = "重命名";
+      ren.onclick = async () => {
+        const nextName = prompt("新名称", it.name);
+        if (!nextName || nextName.trim() === it.name) return;
+        const dst = state.path ? state.path + "/" + nextName.trim() : nextName.trim();
+        try {
+          await api("/v1/libraries/" + state.lib.id + "/fs/move", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from: fullPath, to: dst }),
+          });
+          await refreshFiles(); toast("已重命名");
+        } catch (err) { toast(err.message); }
+      };
+      const del = document.createElement("button"); del.className = "sm danger"; del.textContent = "删除";
+      del.onclick = async () => {
+        if (!confirm("确定删除「" + it.name + "」吗？")) return;
+        try {
+          await api("/v1/libraries/" + state.lib.id + "/fs/entry?path=" + encodeURIComponent(fullPath), { method: "DELETE" });
+          await refreshFiles(); await refreshMe(); toast("已删除");
+        } catch (err) { toast(err.message); }
+      };
+      ops.append(ren, del); tdOps.append(ops);
+      tr.append(tdName, tdSize, tdTime, tdOps);
+      tbody.append(tr);
+    }
+  } catch (err) { toast(err.message); }
+}
+
+async function previewFile(fullPath, name) {
+  const url = "/v1/libraries/" + state.lib.id + "/fs/file?path=" + encodeURIComponent(fullPath);
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  if (["png","jpg","jpeg","gif","webp","svg"].includes(ext)) {
+    showModal(name, (el) => {
+      const img = document.createElement("img"); img.className = "preview"; img.src = url;
+      el.append(img);
+    });
+    return;
+  }
+  if (["txt","md","json","xml","csv","yaml","yml","js","ts","rs","py","css","html","log","toml","sh"].includes(ext)) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error("读取失败");
+      const text = await r.text();
+      showModal(name, (el) => {
+        const pre = document.createElement("pre"); pre.className = "preview"; pre.textContent = text.slice(0, 200000);
+        el.append(pre);
+      });
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  location.href = url + "&download=1";
+}
+
+async function uploadFiles(fileList) {
+  if (!state.lib || !fileList?.length) return;
+  for (const file of fileList) {
+    const target = state.path ? state.path + "/" + file.name : file.name;
+    toast("正在上传 " + file.name + "...");
+    try {
+      await api("/v1/libraries/" + state.lib.id + "/fs/file?path=" + encodeURIComponent(target), {
+        method: "PUT", body: file,
+      });
+    } catch (err) { toast(file.name + " 上传失败：" + err.message); return; }
+  }
+  await refreshFiles(); await refreshMe();
+  toast("上传完成");
+}
+
+$("btnUpload").onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => { uploadFiles(e.target.files); e.target.value = ""; };
+$("btnRefresh").onclick = () => { refreshFiles(); refreshMe(); };
+$("btnMkdir").onclick = async () => {
+  const name = prompt("新建文件夹名称");
+  if (!name || !name.trim()) return;
+  const target = state.path ? state.path + "/" + name.trim() : name.trim();
+  try {
+    await api("/v1/libraries/" + state.lib.id + "/fs/mkdir", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: target }),
+    });
+    await refreshFiles(); toast("文件夹已创建");
+  } catch (err) { toast(err.message); }
+};
+
+const dz = $("dropzone");
+dz.ondragover = (e) => { e.preventDefault(); if (state.lib) dz.classList.add("drag"); };
+dz.ondragleave = () => dz.classList.remove("drag");
+dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("drag"); uploadFiles(e.dataTransfer?.files); };
+
+$("btnLibHistory").onclick = async () => {
+  if (!state.lib) return;
+  try {
+    const data = await api("/v1/libraries/" + state.lib.id + "/log?limit=50");
+    showModal("资料库快照历史 — " + state.lib.name, (el) => {
+      if (!data.commits.length) { el.textContent = "暂无提交记录"; return; }
+      for (const c of data.commits) {
+        const row = document.createElement("div"); row.className = "hist-row";
+        const info = document.createElement("div");
+        const title = document.createElement("div"); title.textContent = c.message || "(无说明)";
+        const sub = document.createElement("div"); sub.className = "muted"; sub.style.fontSize = "12px";
+        sub.textContent = fmtTime(c.time) + " · " + c.device_name + " · #" + c.seq + " (" + c.commit.slice(0, 8) + ")";
+        info.append(title, sub);
+        const btn = document.createElement("button"); btn.className = "sm"; btn.textContent = "恢复到此快照";
+        btn.onclick = async () => {
+          if (!confirm("将整个资料库恢复到快照 #" + c.seq + "？（会生成新提交，不会丢失当前历史）")) return;
+          try {
+            await api("/v1/libraries/" + state.lib.id + "/restore", {
+              method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ commit: c.commit }),
+            });
+            $("modal").close(); await refreshFiles(); toast("已恢复至快照 #" + c.seq);
+          } catch (err) { toast(err.message); }
+        };
+        row.append(info, btn); el.append(row);
+      }
+    });
+  } catch (err) { toast(err.message); }
+};
+
+async function showFileHistory(fullPath) {
+  try {
+    const data = await api("/v1/libraries/" + state.lib.id + "/history", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: fullPath }),
+    });
+    showModal("文件历史版本 — " + fullPath, (el) => {
+      if (!data.versions.length) { el.textContent = "暂无历史版本"; return; }
+      for (const v of data.versions) {
+        const row = document.createElement("div"); row.className = "hist-row";
+        const info = document.createElement("div");
+        info.textContent = fmtTime(v.time) + " · " + (v.sha ? fmtBytes(v.size) : "已删除") + " · " + v.device_name;
+        const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "6px";
+        if (v.sha) {
+          const dl = document.createElement("button"); dl.className = "sm"; dl.textContent = "下载此版本";
+          dl.onclick = () => { location.href = "/v1/libraries/" + state.lib.id + "/fs/file?download=1&commit=" + v.commit + "&path=" + encodeURIComponent(fullPath); };
+          btns.append(dl);
+        }
+        row.append(info, btns); el.append(row);
+      }
+    });
+  } catch (err) { toast(err.message); }
+}
+
+async function loadApp() {
+  await refreshMe();
+  $("authView").classList.add("hidden");
+  $("appView").classList.remove("hidden");
+  await refreshLibs();
+}
+
+(async function init() {
+  state.status = await api("/v1/status").catch(() => null);
+  if (state.status?.bootstrap) {
+    $("authHint").textContent = "首次启动：注册的第一个账号将自动成为管理员";
+    setAuthMode("register");
+  } else if (state.status?.signup === "closed") {
+    $("tabReg").classList.add("hidden");
+  }
+  try {
+    await loadApp();
+  } catch {
+    $("authView").classList.remove("hidden");
+  }
+})();
+</script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": `default-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'`,
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}

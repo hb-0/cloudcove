@@ -1,0 +1,40 @@
+// CloudCove Server (R2 + Durable Objects + D1)
+// 首次部署前请运行 `npx wrangler d1 create cloudcove-db` 并将 database_id 填入下方，
+// 并运行 `npx wrangler r2 bucket create cloudcove-objects` 创建 R2 存储桶。
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cloudcove",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Account", "Library", "Limiter"] }
+  ],
+  "triggers": { "crons": ["23 * * * *"] },
+  "vars": {
+    "SIGNUP": "open",
+    "DEFAULT_QUOTA_BYTES": "5368709120"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cloudcove-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "OBJECTS",
+      "bucket_name": "cloudcove-objects"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "Account" },
+      { "name": "LIBRARY", "class_name": "Library" },
+      { "name": "LIMITER", "class_name": "Limiter" }
+    ]
+  }
+}

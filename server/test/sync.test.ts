@@ -1,0 +1,286 @@
+import { SELF } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { decodeBatch, decodeFramed, encodeBatch, encodeFramed } from "../src/framing";
+import { P } from "../src/http";
+import { encodeCommit, encodeTree, objectSha } from "../src/objects";
+import { BASE, call, createLib, dec, enc, makeCommit, putObj, registerAndLogin } from "./helpers";
+
+describe("Multi-user auth, isolation, CAS sync, WebSocket, history & GC", () => {
+  it("handles registration, admin bootstrap, login, cookie auth, password change and logout", async () => {
+    const status = (await (await call(null, "GET", "/v1/status")).json()) as any;
+    expect(status.ok).toBe(true);
+    expect(status.storage).toBe("r2");
+
+    const alice = await registerAndLogin("alice_auth", "secret123", "Alice");
+    expect(alice.user.username).toBe("alice_auth");
+
+    // Duplicate username rejected
+    const dup = await call(null, "POST", "/v1/auth/register", { username: "ALICE_AUTH", password: "secret123" });
+    expect(dup.status).toBe(409);
+
+    // Cookie authentication works for /v1/me
+    const meCookie = await call(null, "GET", "/v1/me", undefined, { Cookie: alice.cookie });
+    expect(meCookie.status).toBe(200);
+    const meData = (await meCookie.json()) as any;
+    expect(meData.user.username).toBe("alice_auth");
+    expect(meData.webdav_url).toBe(`${BASE}/dav`);
+
+    // Password change invalidates old password
+    const ch = await call(alice.token, "POST", "/v1/auth/password", {
+      old_password: "secret123",
+      new_password: "newpassword456",
+    });
+    expect(ch.status).toBe(200);
+
+    const badLogin = await call(null, "POST", "/v1/auth/login", { username: "alice_auth", password: "secret123" });
+    expect(badLogin.status).toBe(401);
+    const goodLogin = await call(null, "POST", "/v1/auth/login", {
+      username: "alice_auth",
+      password: "newpassword456",
+    });
+    expect(goodLogin.status).toBe(200);
+
+    // Logout revokes token
+    const lo = await call(alice.token, "POST", "/v1/auth/logout");
+    expect(lo.status).toBe(200);
+    const afterLogout = await call(alice.token, "GET", "/v1/me");
+    expect(afterLogout.status).toBe(401);
+  });
+
+  it("enforces strict multi-tenant isolation across libraries and objects", async () => {
+    const u1 = await registerAndLogin("tenant_one");
+    const u2 = await registerAndLogin("tenant_two");
+
+    const lib1 = await createLib(u1.token, "PrivateDocs");
+    const blobBytes = enc.encode("top secret content");
+    const blobSha = await putObj(u1.token, "blob", blobBytes);
+
+    // u2 cannot see or touch u1's library
+    expect((await call(u2.token, "GET", `/v1/libraries/${lib1.id}`)).status).toBe(404);
+    expect((await call(u2.token, "GET", `/v1/libraries/${lib1.id}/head`)).status).toBe(404);
+    expect((await call(u2.token, "DELETE", `/v1/libraries/${lib1.id}`)).status).toBe(404);
+
+    // u2 cannot fetch u1's object even when knowing its exact SHA-256
+    expect((await call(u2.token, "GET", `/v1/objects/${blobSha}`)).status).toBe(404);
+  });
+
+  it("supports full CAS sync workflow: missing, batch upload/download, single-request commit, CAS conflict, changes, history & restore", async () => {
+    const u = await registerAndLogin("sync_user");
+    const lib = await createLib(u.token, "Notes");
+
+    // 1. Check missing objects & upload via framed /commit in a single HTTP request
+    const b1 = enc.encode("hello v1\n");
+    const b1Sha = objectSha("blob", b1);
+    const t1Bytes = encodeTree([{ name: "readme.md", kind: "file", sha: b1Sha, size: b1.length }]);
+    const t1Sha = objectSha("tree", t1Bytes);
+    const c1Bytes = encodeCommit({
+      v: 1,
+      tree: t1Sha,
+      parent: null,
+      device: "dev-a",
+      device_name: "MacA",
+      time: Date.now(),
+      message: "v1",
+      source: "sync",
+    });
+    const c1Sha = objectSha("commit", c1Bytes);
+
+    const miss1 = (await (
+      await call(u.token, "POST", "/v1/objects/missing", { shas: [b1Sha, t1Sha, c1Sha] })
+    ).json()) as { missing: string[] };
+    expect(miss1.missing).toEqual([b1Sha, t1Sha, c1Sha]);
+
+    const pushPayload = encodeFramed(
+      { expect: null, commit: c1Sha },
+      [
+        [b1Sha, "blob", b1],
+        [t1Sha, "tree", t1Bytes],
+        [c1Sha, "commit", c1Bytes],
+      ],
+    );
+    const pushRes = await call(u.token, "POST", `/v1/libraries/${lib.id}/commit`, pushPayload, {
+      "Content-Type": "application/octet-stream",
+    });
+    expect(pushRes.status).toBe(200);
+    expect(await pushRes.json()).toEqual({ commit: c1Sha, seq: 1 });
+
+    // Now none of them should be missing
+    const miss2 = (await (
+      await call(u.token, "POST", "/v1/objects/missing", { shas: [b1Sha, t1Sha, c1Sha] })
+    ).json()) as { missing: string[] };
+    expect(miss2.missing).toEqual([]);
+
+    // 2. Upload v2 via /objects/upload + /head, and test CAS conflict on stale expect
+    const b2 = enc.encode("hello v2 updated\n");
+    const b2Sha = objectSha("blob", b2);
+    const bigBytes = new Uint8Array(80 * 1024).fill(0x5a); // > 64 KiB -> stored in R2
+    const bigSha = objectSha("blob", bigBytes);
+    const t2Bytes = encodeTree([
+      { name: "large.bin", kind: "file", sha: bigSha, size: bigBytes.length },
+      { name: "readme.md", kind: "file", sha: b2Sha, size: b2.length },
+    ]);
+    const t2Sha = objectSha("tree", t2Bytes);
+    const c2Bytes = encodeCommit({
+      v: 1,
+      tree: t2Sha,
+      parent: c1Sha,
+      device: "dev-b",
+      device_name: "LinuxB",
+      time: Date.now() + 1000,
+      message: "v2",
+      source: "sync",
+    });
+    const c2Sha = objectSha("commit", c2Bytes);
+
+    const upBatch = await call(
+      u.token,
+      "POST",
+      "/v1/objects/upload",
+      encodeBatch([
+        [b2Sha, "blob", b2],
+        [bigSha, "blob", bigBytes],
+        [t2Sha, "tree", t2Bytes],
+        [c2Sha, "commit", c2Bytes],
+      ]),
+      { "Content-Type": "application/octet-stream" },
+    );
+    expect(upBatch.status).toBe(200);
+
+    // Stale expect (null instead of c1Sha) must return 409 head_moved with current head
+    const stale = await call(u.token, "POST", `/v1/libraries/${lib.id}/head`, { expect: null, commit: c2Sha });
+    expect(stale.status).toBe(409);
+    const staleBody = (await stale.json()) as any;
+    expect(staleBody.error.code).toBe("head_moved");
+    expect(staleBody.error.head).toEqual({ commit: c1Sha, seq: 1 });
+
+    // Correct expect advances head to seq 2
+    const ok2 = await call(u.token, "POST", `/v1/libraries/${lib.id}/head`, { expect: c1Sha, commit: c2Sha });
+    expect(ok2.status).toBe(200);
+    expect(await ok2.json()).toEqual({ commit: c2Sha, seq: 2 });
+
+    // 3. Incremental /changes from c1Sha -> c2Sha includes diff, trees, and inlined blobs
+    const chRes = await call(u.token, "POST", `/v1/libraries/${lib.id}/changes`, { from: c1Sha });
+    expect(chRes.status).toBe(200);
+    const [chHead, chObjs] = decodeFramed<{ head: { commit: string; seq: number }; changes: any[] }>(
+      new Uint8Array(await chRes.arrayBuffer()),
+    );
+    expect(chHead.head).toEqual({ commit: c2Sha, seq: 2 });
+    expect(chHead.changes.map((c) => c.path)).toEqual(["large.bin", "readme.md"]);
+    const objMap = new Map(chObjs.map(([s, k, b]) => [s, { k, b }]));
+    expect(objMap.has(c2Sha)).toBe(true);
+    expect(objMap.has(t2Sha)).toBe(true);
+    expect(dec.decode(objMap.get(b2Sha)!.b)).toBe("hello v2 updated\n");
+    expect(objMap.get(bigSha)!.b.length).toBe(80 * 1024);
+
+    // 4. Batch download returns both SQLite-inlined and R2 blobs
+    const batchRes = await call(u.token, "POST", "/v1/objects/batch", { shas: [b1Sha, bigSha] });
+    expect(batchRes.status).toBe(200);
+    const batchObjs = decodeBatch(new Uint8Array(await batchRes.arrayBuffer()));
+    expect(batchObjs).toHaveLength(2);
+    expect(batchObjs[1][2].length).toBe(80 * 1024);
+
+    // 5. Commit log, per-file history & non-destructive restore to v1
+    const logData = (await (await call(u.token, "GET", `/v1/libraries/${lib.id}/log`)).json()) as { commits: any[] };
+    expect(logData.commits.map((c) => c.seq)).toEqual([2, 1]);
+
+    const histData = (await (
+      await call(u.token, "POST", `/v1/libraries/${lib.id}/history`, { path: "readme.md" })
+    ).json()) as { versions: any[] };
+    expect(histData.versions).toHaveLength(2);
+    expect(histData.versions[0].sha).toBe(b2Sha);
+    expect(histData.versions[1].sha).toBe(b1Sha);
+
+    const restRes = await call(u.token, "POST", `/v1/libraries/${lib.id}/restore`, { commit: c1Sha });
+    expect(restRes.status).toBe(200);
+    expect(await restRes.json()).toMatchObject({ seq: 3 });
+
+    // Current readme.md is restored back to v1 content
+    const curFile = await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=readme.md`);
+    expect(await curFile.text()).toBe("hello v1\n");
+
+    // Older v2 commit version can still be downloaded by commit param
+    const oldFile = await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=readme.md&commit=${c2Sha}`);
+    expect(await oldFile.text()).toBe("hello v2 updated\n");
+  });
+
+  it("pushes live head updates over Hibernating WebSockets", async () => {
+    const u = await registerAndLogin("ws_user");
+    const lib = await createLib(u.token, "LiveLib");
+
+    const wsResp = await SELF.fetch(`${BASE}/v1/libraries/${lib.id}/live?token=${encodeURIComponent(u.token)}`, {
+      headers: { Upgrade: "websocket" },
+    });
+    expect(wsResp.status).toBe(101);
+    const ws = wsResp.webSocket!;
+
+    const queue: any[] = [];
+    const waiters: ((msg: any) => void)[] = [];
+    ws.addEventListener("message", (ev) => {
+      const parsed = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
+      const w = waiters.shift();
+      if (w) w(parsed);
+      else queue.push(parsed);
+    });
+    ws.accept();
+
+    const nextMsg = () =>
+      new Promise<any>((resolve, reject) => {
+        if (queue.length) return resolve(queue.shift());
+        const timer = setTimeout(() => reject(new Error("WebSocket timeout")), 5000);
+        waiters.push((msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+      });
+
+    // Initial head message
+    const first = await nextMsg();
+    expect(first).toEqual({ type: "head", commit: null, seq: 0 });
+
+    // Ping/pong auto-response
+    ws.send(JSON.stringify({ type: "ping" }));
+    expect(await nextMsg()).toEqual({ type: "pong" });
+
+    // Trigger a write from a different device (pass token=null so Basic auth isn't overwritten)
+    const putResp = await call(null, "PUT", `/v1/libraries/${lib.id}/fs/file?path=live.txt`, "live update", {
+      Authorization: `Basic ${btoa("ws_user:password123")}`,
+    });
+    expect(putResp.status).toBe(201);
+    const putData = (await putResp.json()) as any;
+
+    const pushed = await nextMsg();
+    expect(pushed).toEqual({ type: "head", commit: putData.head.commit, seq: 1 });
+    ws.close();
+  });
+
+  it("collects unreferenced orphan objects during GC while keeping live objects intact", async () => {
+    const u = await registerAndLogin("gc_user");
+    const lib = await createLib(u.token, "GcLib");
+
+    // Upload an orphan R2 blob that is never committed
+    const orphanBytes = new Uint8Array(70 * 1024).fill(0x33);
+    const orphanSha = await putObj(u.token, "blob", orphanBytes);
+
+    // Commit a live R2 blob
+    const liveBytes = new Uint8Array(70 * 1024).fill(0x44);
+    const c1 = await makeCommit(u.token, { "keep.bin": liveBytes }, null);
+    const mv = await call(u.token, "POST", `/v1/libraries/${lib.id}/head`, { expect: null, commit: c1 });
+    expect(mv.status).toBe(200);
+
+    // Verify orphan exists before GC
+    expect((await call(u.token, "GET", `/v1/objects/${orphanSha}`)).status).toBe(200);
+
+    // Trigger GC with grace_ms = 0
+    const gcRes = await call(u.token, "POST", "/v1/me/gc", { grace_ms: 0 });
+    expect(gcRes.status).toBe(200);
+    const gcBody = (await gcRes.json()) as any;
+    expect(gcBody.removed).toBeGreaterThanOrEqual(1);
+    expect(gcBody.freedBytes).toBeGreaterThanOrEqual(70 * 1024);
+
+    // Orphan is swept; live file remains downloadable
+    expect((await call(u.token, "GET", `/v1/objects/${orphanSha}`)).status).toBe(404);
+    const dl = await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=keep.bin`);
+    expect(dl.status).toBe(200);
+    expect((await dl.arrayBuffer()).byteLength).toBe(70 * 1024);
+  });
+});

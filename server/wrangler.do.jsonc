@@ -1,0 +1,34 @@
+// CloudCove Server (纯免费免绑卡版：用 Durable Objects Blobs 替代 R2)
+// 适用于未开通 R2 的 Cloudflare 账号，默认配额 4 GiB（低于免费计划 5 GiB DO SQLite 上限）。
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cloudcove-do",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Account", "Library", "Limiter", "Blobs"] }
+  ],
+  "triggers": { "crons": ["23 * * * *"] },
+  "vars": {
+    "SIGNUP": "open",
+    "DEFAULT_QUOTA_BYTES": "4294967296"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cloudcove-db",
+      "database_id": "00000000-0000-0000-0000-000000000001",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "Account" },
+      { "name": "LIBRARY", "class_name": "Library" },
+      { "name": "LIMITER", "class_name": "Limiter" },
+      { "name": "BLOBS", "class_name": "Blobs" }
+    ]
+  }
+}

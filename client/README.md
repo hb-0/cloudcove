@@ -1,0 +1,38 @@
+# CloudCove 跨平台桌面同步客户端（Rust + GPUI）
+
+基于 Rust 与 GPUI 0.3 开发的跨平台原生桌面客户端，支持 **macOS** 与 **Windows**：
+- 原生图形界面：登录/注册、新建云端资料库、系统原生文件夹选择器绑定、实时同步状态徽标与同步动态日志。
+- 自动双向实时同步：本地原生文件系统监听（macOS FSEvents / Windows ReadDirectoryChangesW，500ms 防抖）+ 远端 WebSocket 实时推送。
+- 三方状态合并与安全防丢：冲突时保留远端文件并把本地修改另存为 `.conflict-<设备名>-<时间>` 副本，不静默覆盖任何文件。
+- 去重秒传与大文件分块：>32 MiB 自动按 8 MiB 流式分块；支持 `.cloudcoveignore` 自定义忽略规则。
+
+## 本地运行与构建
+
+### macOS（打包为无终端窗口的 `CloudCove.app`）
+```bash
+cd client
+./scripts/bundle-macos.sh
+# 产物：client/dist/CloudCove.app（双击直接打开，无终端窗口；可直接拖入 /Applications）
+```
+> 注：本机已通过 `gpui_platform` 的 `runtime_shaders` 特性跳过编译期 Xcode Metal 工具链依赖，仅凭 macOS Command Line Tools 即可构建运行。如在国内访问 `crates.io` 较慢，建议在 `~/.cargo/config.toml` 配置 `rsproxy` 稀疏镜像（`registry = "sparse+https://rsproxy.cn/index/"`）。
+
+### Windows（在 Windows 机器上构建，或通过 GitHub Actions 自动产出）
+```powershell
+cd client
+cargo build --release
+# 产物：client\target\release\cloudcove.exe（双击打开无黑框控制台）
+```
+
+> 仓库已附带 [client-build.yml](../.github/workflows/client-build.yml)，推送 tag 或手动触发 GitHub Actions 即可同时编译产出 macOS 与 Windows 两个平台的原生二进制。
+
+## 忽略文件配置（可选）
+默认自动忽略 `.DS_Store`、`Thumbs.db`、`desktop.ini`、`*.tmp`、`*.swp`、`~$*` 等系统/办公临时文件。
+如需排除特定目录（如 `node_modules/`、`target/`），在同步目录根目录下创建 `.cloudcoveignore` 即可，每行一条规则。
+
+## 无头命令行模式（可选，便于脚本或测试）
+```bash
+cloudcove login http://localhost:8787 alice password123
+cloudcove link 工作文档 /path/to/local/folder
+cloudcove sync    # 执行一次双向同步
+cloudcove watch   # 常驻监听双向同步
+```

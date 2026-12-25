@@ -1,0 +1,39 @@
+{
+  "protocol": 1,
+  "object_version": 1,
+  "hash_algorithm": "sha256",
+  "chunk_threshold": 33554432,
+  "chunk_size": 8388608,
+  "inline_blob_bytes": 65536,
+  "max_request_bytes": 33554432,
+  "max_file_bytes": 2147483648,
+  "default_quota_bytes": 5368709120,
+  "max_shas_per_request": 1000,
+  "max_batch_bytes": 16777216,
+  "max_upload_objects": 64,
+  "max_inline_bytes": 8388608,
+  "requests_per_minute": 600,
+  "upload_bytes_per_hour": 2147483648,
+  "commits_per_window": 30,
+  "commit_window_seconds": 10,
+  "auth_per_ip_per_minute": 20,
+  "headers": {
+    "protocol": "CloudCove-Protocol",
+    "client": "CloudCove-Client",
+    "object": "CloudCove-Object"
+  },
+  "errors": {
+    "bad_request": 400,
+    "bad_object": 400,
+    "unauthorized": 401,
+    "forbidden": 403,
+    "not_found": 404,
+    "conflict": 409,
+    "head_moved": 409,
+    "missing_objects": 409,
+    "too_large": 413,
+    "quota_exceeded": 413,
+    "rate_limited": 429,
+    "internal": 500
+  }
+}

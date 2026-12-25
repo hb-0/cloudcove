@@ -1,0 +1,27 @@
+[workspace]
+members = [".", "crates/sync-core"]
+resolver = "2"
+
+[package]
+name = "cloudcove"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "CloudCove cross-platform desktop sync client built with GPUI"
+
+[dependencies]
+cloudcove-sync-core = { path = "crates/sync-core" }
+anyhow = "1"
+async-channel = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "sync", "time", "macros"] }
+unicode-segmentation = "1.12"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

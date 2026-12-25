@@ -1,0 +1,30 @@
+{
+  "empty_tree": {
+    "kind": "tree",
+    "sha": "2bf4ab5eb87507c2b7aa213ff323b854f301ffc1ea74c3517a9d222ab212e470",
+    "text": "[]"
+  },
+  "blob": {
+    "kind": "blob",
+    "sha": "8fc18d3a6c246d325c04f9a783910431a12740085f91bf95204c8979a7f87d6f",
+    "text": "中文内容\nhello cloudfile\n"
+  },
+  "chunks": {
+    "kind": "chunks",
+    "sha": "6854ac251fc19b3b2459a91bf189b4ec6841ac314128f4da2d23f2ec889d7c41",
+    "text": "{\"size\":12,\"sha\":\"82abc6a6dc94ba107739bc7a505c6a20f3c3b47069864b23cda9fa3aa9638f7e\",\"chunks\":[\"a192bc418bc97b489f0f134f22e1c708c27c7fa3af349d86767ef58758449166\",\"4cecd488dc46e5e871b4d55df24a0702aca4b3373ecab0700fddb3ad12a89a13\"]}"
+  },
+  "tree": {
+    "kind": "tree",
+    "sha": "cea483c07fd60eae4ca6341b10dc99e17a1f6ed5235ad8fb2dbfc87ffa29f634",
+    "text": "[{\"name\":\".hidden\",\"kind\":\"dir\",\"sha\":\"2bf4ab5eb87507c2b7aa213ff323b854f301ffc1ea74c3517a9d222ab212e470\"},{\"name\":\"a \\\"q\\\"\\n.txt\",\"kind\":\"file\",\"sha\":\"8fc18d3a6c246d325c04f9a783910431a12740085f91bf95204c8979a7f87d6f\",\"size\":29,\"mtime\":1764000000000},{\"name\":\"big.bin\",\"kind\":\"file\",\"sha\":\"82abc6a6dc94ba107739bc7a505c6a20f3c3b47069864b23cda9fa3aa9638f7e\",\"size\":12,\"chunks\":\"6854ac251fc19b3b2459a91bf189b4ec6841ac314128f4da2d23f2ec889d7c41\"},{\"name\":\"文档.md\",\"kind\":\"file\",\"sha\":\"8fc18d3a6c246d325c04f9a783910431a12740085f91bf95204c8979a7f87d6f\",\"size\":29}]"
+  },
+  "commit": {
+    "kind": "commit",
+    "sha": "7461894d6c3e538d0c8dcdd0a45d606c2fcc39078316b15cb86f00f3af97774c",
+    "text": "{\"v\":1,\"tree\":\"cea483c07fd60eae4ca6341b10dc99e17a1f6ed5235ad8fb2dbfc87ffa29f634\",\"parent\":null,\"device\":\"dev-1\",\"device_name\":\"MacBook Pro\",\"time\":1764000000000,\"message\":\"初始提交\",\"source\":\"sync\"}"
+  },
+  "push": {
+    "text": "{\"expect\":null,\"commit\":\"7461894d6c3e538d0c8dcdd0a45d606c2fcc39078316b15cb86f00f3af97774c\"}\n8fc18d3a6c246d325c04f9a783910431a12740085f91bf95204c8979a7f87d6f blob 29\n中文内容\nhello cloudfile\n"
+  }
+}
