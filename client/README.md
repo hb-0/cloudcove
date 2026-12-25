@@ -1,38 +1,55 @@
-# CloudCove 跨平台桌面同步客户端（Rust + GPUI）
+# CloudCove Desktop Sync Client (Rust + GPUI)
 
-基于 Rust 与 GPUI 0.3 开发的跨平台原生桌面客户端，支持 **macOS** 与 **Windows**：
-- 原生图形界面：登录/注册、新建云端资料库、系统原生文件夹选择器绑定、实时同步状态徽标与同步动态日志。
-- 自动双向实时同步：本地原生文件系统监听（macOS FSEvents / Windows ReadDirectoryChangesW，500ms 防抖）+ 远端 WebSocket 实时推送。
-- 三方状态合并与安全防丢：冲突时保留远端文件并把本地修改另存为 `.conflict-<设备名>-<时间>` 副本，不静默覆盖任何文件。
-- 去重秒传与大文件分块：>32 MiB 自动按 8 MiB 流式分块；支持 `.cloudcoveignore` 自定义忽略规则。
+English | [简体中文](README.zh-CN.md)
 
-## 本地运行与构建
+Cross-platform native desktop sync client built with Rust and GPUI 0.3 for **macOS** and **Windows**:
 
-### macOS（打包为无终端窗口的 `CloudCove.app`）
+- **Native GUI**: Login/registration, cloud library management, native OS folder picker binding, real-time sync status badges, and live activity logs.
+- **Automatic Bidirectional Sync**: Native OS filesystem watcher (macOS FSEvents / Windows ReadDirectoryChangesW, 500ms debounce) + remote WebSocket push notifications.
+- **Three-Way Merge & Conflict Protection**: Preserves the remote version on conflict and saves local edits as `.conflict-<device>-<timestamp>` copies — never silently overwrites files.
+- **Deduplication & Chunking**: Content-addressed deduplication; files larger than 32 MiB are streamed in 8 MiB chunks; supports custom `.cloudcoveignore` rules.
+
+## Prebuilt Downloads
+
+Download prebuilt macOS (`CloudCove-macos-arm64.zip`) and Windows (`CloudCove-windows-x64.zip`) binaries from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
+
+> **macOS Gatekeeper Note**: Prebuilt macOS bundles use ad-hoc signing (`codesign --sign -`). If macOS warns that the app is damaged or from an unidentified developer after downloading, remove the quarantine attribute once:
+> ```bash
+> xattr -cr /path/to/CloudCove.app
+> ```
+
+## Building from Source
+
+### macOS (packages into `CloudCove.app` with no Terminal window)
+
 ```bash
 cd client
 ./scripts/bundle-macos.sh
-# 产物：client/dist/CloudCove.app（双击直接打开，无终端窗口；可直接拖入 /Applications）
+# Output: client/dist/CloudCove.app (drag into /Applications to install)
 ```
-> 注：本机已通过 `gpui_platform` 的 `runtime_shaders` 特性跳过编译期 Xcode Metal 工具链依赖，仅凭 macOS Command Line Tools 即可构建运行。如在国内访问 `crates.io` 较慢，建议在 `~/.cargo/config.toml` 配置 `rsproxy` 稀疏镜像（`registry = "sparse+https://rsproxy.cn/index/"`）。
 
-### Windows（在 Windows 机器上构建，或通过 GitHub Actions 自动产出）
+> Note: `gpui_platform` is configured with `runtime_shaders`, so only macOS Command Line Tools are required (no full Xcode installation needed).
+
+### Windows (build locally or via GitHub Actions)
+
 ```powershell
 cd client
 cargo build --release
-# 产物：client\target\release\cloudcove.exe（双击打开无黑框控制台）
+# Output: client\target\release\cloudcove.exe (GUI subsystem, no console window)
 ```
 
-> 仓库已附带 [client-build.yml](../.github/workflows/client-build.yml)，推送 tag 或手动触发 GitHub Actions 即可同时编译产出 macOS 与 Windows 两个平台的原生二进制。
+> See [client-build.yml](../.github/workflows/client-build.yml) — pushing a `v*` tag or triggering the workflow manually automatically builds both macOS and Windows binaries and publishes a GitHub Release.
 
-## 忽略文件配置（可选）
-默认自动忽略 `.DS_Store`、`Thumbs.db`、`desktop.ini`、`*.tmp`、`*.swp`、`~$*` 等系统/办公临时文件。
-如需排除特定目录（如 `node_modules/`、`target/`），在同步目录根目录下创建 `.cloudcoveignore` 即可，每行一条规则。
+## Ignore Rules (Optional)
 
-## 无头命令行模式（可选，便于脚本或测试）
+Common OS and editor temporary files (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `*.tmp`, `*.swp`, `~$*`, etc.) are ignored automatically.  
+To exclude additional paths (e.g. `node_modules/`, `target/`), place a `.cloudcoveignore` file in the root of your synced folder, one pattern per line.
+
+## Headless CLI Mode (Optional)
+
 ```bash
-cloudcove login http://localhost:8787 alice password123
-cloudcove link 工作文档 /path/to/local/folder
-cloudcove sync    # 执行一次双向同步
-cloudcove watch   # 常驻监听双向同步
+cloudcove login https://your-server.example.com alice password123
+cloudcove link Documents /path/to/local/folder
+cloudcove sync    # Run a single bidirectional sync pass
+cloudcove watch   # Stay running and sync continuously
 ```

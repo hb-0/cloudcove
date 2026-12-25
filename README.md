@@ -1,28 +1,37 @@
 # CloudCove
 
-轻量级私有同步网盘，由基于 Cloudflare Workers 的无服务器后端与基于 Rust + GPUI 的跨平台原生桌面客户端组成。
+English | [简体中文](README.zh-CN.md)
+
+A lightweight, self-hosted serverless cloud drive and file sync platform powered by **Cloudflare Workers** and a native **Rust + GPUI** cross-platform desktop client.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove/tree/main/server)
 
-## 目录结构
+## Highlights
 
-- [server/](server/README.md)：Cloudflare Workers 服务端（完全自包含，含 `server/shared/` 协议参数与测试向量，提供内置 Web 网盘、RFC 4918 WebDAV、内容寻址增量同步 API 与 WebSocket 实时推送）
-- [client/](client/README.md)：macOS / Windows 跨平台桌面同步客户端（Rust + GPUI，支持本地实时监听、三方合并冲突保护、去重秒传与大文件分块）
+- **Serverless Backend**: Runs on Cloudflare Workers + R2 (or Durable Objects fallback) + Durable Objects (SQLite) + D1 — zero servers to maintain.
+- **Unified Access**: Built-in zero-build Web Drive UI (`/`), RFC 4918 WebDAV (`/dav` for macOS Finder / Windows / rclone), and content-addressed incremental sync API with WebSocket live push (`/v1/*`).
+- **Native Desktop Sync Client**: Built with Rust + GPUI 0.3 for **macOS** and **Windows** (no Electron) — download prebuilt binaries from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
+- **Safe & Deduplicated Sync**: Content-addressed deduplication, automatic 8 MiB chunking for files >32 MiB, three-way merge with conflict-copy protection (never silently overwrites local edits), and full snapshot/file version history.
 
-## 存储模式说明
+## Repository Structure
 
-- **R2 完整版（推荐）**：使用 Cloudflare Workers + R2 + Durable Objects (SQLite) + D1，适合日常与长期使用。
-- **DO Blobs 免绑卡版**：使用 Durable Objects SQLite 模拟对象存储；**仅适合个人轻量体验，长期/大流量使用请开启 R2**。
+- [server/](server/README.md): Self-contained Cloudflare Workers server (including `server/shared/` protocol constants and cross-language test vectors).
+- [client/](client/README.md): Cross-platform macOS & Windows desktop sync client built with Rust + GPUI.
 
-详细部署与构建说明请分别查看 [服务端文档](server/README.md) 与 [客户端文档](client/README.md)。
+## Storage Modes
 
-## 免责声明
+- **R2 Edition (Recommended)**: Uses Cloudflare Workers + R2 + Durable Objects (SQLite) + D1. Ideal for daily and long-term use.
+- **DO Blobs No-Card Fallback**: Emulates object storage inside Durable Objects SQLite for Cloudflare accounts without R2 enabled. **Intended for lightweight personal testing only — enable R2 for long-term or high-traffic usage.**
 
-本项目为独立开源项目，与 Cloudflare、Seafile 官方无隶属关系。
+See the [Server Guide](server/README.md) and [Client Guide](client/README.md) for deployment and build instructions.
 
-## 开源协议
+## Disclaimer
 
-本项目采用 MIT 与 Apache-2.0 双许可，你可以任选其一使用：
+This is an independent open-source project and is not affiliated with or endorsed by Cloudflare or Seafile.
+
+## License
+
+Dual-licensed under either of the following, at your option:
 
 - [MIT License](LICENSE-MIT)
 - [Apache License, Version 2.0](LICENSE-APACHE)
