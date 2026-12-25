@@ -9,8 +9,8 @@
     "migrate:local": "wrangler d1 migrations apply DB --local --persist-to .wrangler/state",
     "migrate:local:do": "wrangler d1 migrations apply DB -c wrangler.do.jsonc --local --persist-to .wrangler/state-do",
     "migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
-    "deploy:do": "wrangler d1 migrations apply DB -c wrangler.do.jsonc --remote && wrangler deploy -c wrangler.do.jsonc",
+    "deploy": "wrangler deploy && wrangler d1 migrations apply DB --remote",
+    "deploy:do": "wrangler deploy -c wrangler.do.jsonc && wrangler d1 migrations apply DB -c wrangler.do.jsonc --remote",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

@@ -1,6 +1,5 @@
 // CloudCove Server (R2 + Durable Objects + D1)
-// 首次部署前请运行 `npx wrangler d1 create cloudcove-db` 并将 database_id 填入下方，
-// 并运行 `npx wrangler r2 bucket create cloudcove-objects` 创建 R2 存储桶。
+// 首次运行 `npm run deploy` 时 Wrangler 会自动创建所需的 D1 数据库与 R2 存储桶并执行表迁移。
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "cloudcove",
@@ -20,7 +19,6 @@
     {
       "binding": "DB",
       "database_name": "cloudcove-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "migrations"
     }
   ],
