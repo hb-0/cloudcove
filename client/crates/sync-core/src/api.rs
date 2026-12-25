@@ -1,11 +1,18 @@
 //! HTTP API client for CloudCove Server (`/v1/*`).
 
 use crate::framing::{decode_batch, decode_framed, encode_batch, encode_framed};
-use crate::objects::Kind;
+use crate::objects::{
+    BlobHasher, CHUNK_SIZE, CHUNK_THRESHOLD, Chunks, Item, ItemKind, Kind, encode_chunks,
+    object_sha, valid_name,
+};
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::StreamExt;
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub const HEADER_OBJECT: &str = "CloudCove-Object";
 
@@ -74,6 +81,62 @@ pub struct ChangesHead {
     pub changes: Option<Vec<ChangedFile>>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct DirListResponse {
+    pub path: String,
+    pub head: Head,
+    pub items: Vec<Item>,
+}
+
+/// Join a cloud folder path (`""` for root) and an entry name using `/`.
+pub fn join_remote_path(dir: &str, name: &str) -> String {
+    let dir = dir.trim_matches('/');
+    let name = name.trim_matches('/');
+    if dir.is_empty() {
+        name.to_string()
+    } else if name.is_empty() {
+        dir.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// Return the parent directory of a cloud path, or `""` for root-level entries.
+pub fn parent_remote_path(path: &str) -> String {
+    match path.trim_matches('/').rsplit_once('/') {
+        Some((parent, _)) => parent.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Pick a non-colliding local path inside `dir` (e.g. `report (1).pdf`) so downloads
+/// never silently overwrite an existing file in the user's download folder.
+pub fn unique_local_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (name, None),
+    };
+    for i in 1..10_000u32 {
+        let next_name = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{name}-{}", uuid::Uuid::new_v4().simple()))
+}
+
+fn is_ignored_upload_name(name: &str) -> bool {
+    name == ".DS_Store" || name == "Thumbs.db" || name.starts_with(".cloudcove-tmp-")
+}
+
 #[derive(Debug)]
 pub enum MoveOutcome {
     Moved(Head),
@@ -95,6 +158,7 @@ struct ApiErrBody {
 #[derive(Clone)]
 pub struct ApiClient {
     http: Client,
+    transfer_http: Client,
     base_url: String,
     token: Option<String>,
 }
@@ -105,8 +169,12 @@ impl ApiClient {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
             .build()?;
+        let transfer_http = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()?;
         Ok(Self {
             http,
+            transfer_http,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
         })
@@ -122,6 +190,16 @@ impl ApiClient {
 
     fn req(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let mut r = self.http.request(method, format!("{}{path}", self.base_url));
+        if let Some(tok) = &self.token {
+            r = r.bearer_auth(tok);
+        }
+        r
+    }
+
+    fn transfer_req(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        let mut r = self
+            .transfer_http
+            .request(method, format!("{}{path}", self.base_url));
         if let Some(tok) = &self.token {
             r = r.bearer_auth(tok);
         }
@@ -395,5 +473,528 @@ impl ApiClient {
         }
         let bytes = resp.bytes().await?;
         decode_framed(&bytes)
+    }
+
+    // ---- Cloud drive browsing, download, upload, rename & delete (`/v1/libraries/:id/fs/*`) ----
+
+    pub async fn list_dir(&self, library_id: &str, path: &str) -> Result<DirListResponse> {
+        let resp = self
+            .req(Method::GET, &format!("/v1/libraries/{library_id}/fs/list"))
+            .query(&[("path", path)])
+            .send()
+            .await
+            .context("请求云端目录失败")?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn create_dir(&self, library_id: &str, path: &str, recursive: bool) -> Result<Head> {
+        #[derive(Deserialize)]
+        struct Resp {
+            head: Head,
+        }
+        let resp = self
+            .req(Method::POST, &format!("/v1/libraries/{library_id}/fs/mkdir"))
+            .json(&serde_json::json!({ "path": path, "recursive": recursive }))
+            .send()
+            .await
+            .context("创建云端目录失败")?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json::<Resp>().await?.head)
+    }
+
+    pub async fn rename_entry(
+        &self,
+        library_id: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+    ) -> Result<Head> {
+        #[derive(Deserialize)]
+        struct Resp {
+            head: Head,
+        }
+        let resp = self
+            .req(Method::POST, &format!("/v1/libraries/{library_id}/fs/move"))
+            .json(&serde_json::json!({ "from": from, "to": to, "overwrite": overwrite }))
+            .send()
+            .await
+            .context("重命名云端条目失败")?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json::<Resp>().await?.head)
+    }
+
+    pub async fn delete_entry(&self, library_id: &str, path: &str) -> Result<Head> {
+        #[derive(Deserialize)]
+        struct Resp {
+            head: Head,
+        }
+        let resp = self
+            .req(Method::DELETE, &format!("/v1/libraries/{library_id}/fs/entry"))
+            .query(&[("path", path)])
+            .send()
+            .await
+            .context("删除云端条目失败")?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json::<Resp>().await?.head)
+    }
+
+    /// Stream a single remote file to `local_dest` atomically via a same-directory temp file.
+    pub async fn download_file_to(
+        &self,
+        library_id: &str,
+        remote_path: &str,
+        local_dest: &Path,
+    ) -> Result<u64> {
+        if let Some(parent) = local_dest.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("创建本地目录失败: {}", parent.display()))?;
+        }
+        let resp = self
+            .transfer_req(Method::GET, &format!("/v1/libraries/{library_id}/fs/file"))
+            .query(&[("path", remote_path), ("download", "1")])
+            .send()
+            .await
+            .context("发起文件下载失败")?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+
+        let tmp = local_dest.with_file_name(format!(
+            ".cloudcove-tmp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_res: Result<u64> = async {
+            let mut file = tokio::fs::File::create(&tmp)
+                .await
+                .with_context(|| format!("创建临时文件失败: {}", tmp.display()))?;
+            let mut stream = resp.bytes_stream();
+            let mut written = 0u64;
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.context("读取下载数据流失败")?;
+                file.write_all(&bytes).await.context("写入本地文件失败")?;
+                written += bytes.len() as u64;
+            }
+            file.flush().await.context("刷新本地文件缓冲失败")?;
+            Ok(written)
+        }
+        .await;
+
+        match write_res {
+            Ok(written) => {
+                #[cfg(windows)]
+                if local_dest.exists() {
+                    let _ = tokio::fs::remove_file(local_dest).await;
+                }
+                if let Err(err) = tokio::fs::rename(&tmp, local_dest).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(err)
+                        .with_context(|| format!("保存文件失败: {}", local_dest.display()));
+                }
+                Ok(written)
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Recursively download a remote directory into `local_dest_dir`, preserving subfolders.
+    pub async fn download_dir_to<F>(
+        &self,
+        library_id: &str,
+        remote_dir: &str,
+        local_dest_dir: &Path,
+        mut on_progress: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str),
+    {
+        tokio::fs::create_dir_all(local_dest_dir)
+            .await
+            .with_context(|| format!("创建本地目录失败: {}", local_dest_dir.display()))?;
+
+        let mut queue = VecDeque::new();
+        queue.push_back((remote_dir.trim_matches('/').to_string(), local_dest_dir.to_path_buf()));
+        let mut downloaded_files = 0usize;
+
+        while let Some((cur_remote, cur_local)) = queue.pop_front() {
+            let listing = self.list_dir(library_id, &cur_remote).await?;
+            for item in listing.items {
+                if !valid_name(&item.name) {
+                    continue;
+                }
+                let child_remote = join_remote_path(&cur_remote, &item.name);
+                let child_local = cur_local.join(&item.name);
+                match item.kind {
+                    ItemKind::Dir => {
+                        tokio::fs::create_dir_all(&child_local).await?;
+                        queue.push_back((child_remote, child_local));
+                    }
+                    ItemKind::File => {
+                        on_progress(&child_remote);
+                        self.download_file_to(library_id, &child_remote, &child_local)
+                            .await?;
+                        downloaded_files += 1;
+                    }
+                }
+            }
+        }
+        Ok(downloaded_files)
+    }
+
+    /// Upload a local file to `remote_path`.
+    /// Files <= 32 MiB use `PUT /fs/file`; larger files are automatically sliced into 8 MiB
+    /// content-addressed chunks with server deduplication and committed via `POST /fs/file`.
+    pub async fn upload_file(
+        &self,
+        library_id: &str,
+        remote_path: &str,
+        local_path: &Path,
+        create_parents: bool,
+    ) -> Result<Head> {
+        #[derive(Deserialize)]
+        struct Resp {
+            head: Head,
+        }
+
+        let meta = tokio::fs::metadata(local_path)
+            .await
+            .with_context(|| format!("无法读取文件信息: {}", local_path.display()))?;
+        if !meta.is_file() {
+            bail!("目标不是普通文件: {}", local_path.display());
+        }
+        let size = meta.len();
+
+        if size <= CHUNK_THRESHOLD {
+            let bytes = tokio::fs::read(local_path)
+                .await
+                .with_context(|| format!("读取本地文件失败: {}", local_path.display()))?;
+            let mut query = vec![("path", remote_path)];
+            if create_parents {
+                query.push(("parents", "1"));
+            }
+            let resp = self
+                .transfer_req(Method::PUT, &format!("/v1/libraries/{library_id}/fs/file"))
+                .query(&query)
+                .header("Content-Type", "application/octet-stream")
+                .body(bytes)
+                .send()
+                .await
+                .context("上传文件失败")?;
+            if !resp.status().is_success() {
+                return Err(Self::parse_error(resp).await);
+            }
+            return Ok(resp.json::<Resp>().await?.head);
+        }
+
+        // Large file (> 32 MiB): stream-hash into 8 MiB chunks, deduplicate via `/objects/missing`,
+        // upload only missing chunks + manifest, then commit with `POST /fs/file`.
+        let mut file = tokio::fs::File::open(local_path)
+            .await
+            .with_context(|| format!("打开本地文件失败: {}", local_path.display()))?;
+        let mut whole = BlobHasher::new();
+        let mut chunk_shas = Vec::new();
+        let mut offset_by_sha: HashMap<String, (u64, usize)> = HashMap::new();
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut offset = 0u64;
+
+        loop {
+            let mut filled = 0usize;
+            while filled < CHUNK_SIZE {
+                let n = file.read(&mut buf[filled..]).await?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            let slice = &buf[..filled];
+            whole.update(slice);
+            let sha = object_sha(Kind::Blob, slice);
+            chunk_shas.push(sha.clone());
+            offset_by_sha.entry(sha).or_insert((offset, filled));
+            offset += filled as u64;
+        }
+
+        let unique_shas: Vec<String> = offset_by_sha.keys().cloned().collect();
+        let missing: HashSet<String> = self.missing_objects(&unique_shas).await?.into_iter().collect();
+
+        for sha in missing {
+            let Some(&(pos, len)) = offset_by_sha.get(&sha) else {
+                continue;
+            };
+            file.seek(std::io::SeekFrom::Start(pos)).await?;
+            let mut chunk_buf = vec![0u8; len];
+            file.read_exact(&mut chunk_buf).await?;
+            self.put_object(&sha, Kind::Blob, chunk_buf).await?;
+        }
+
+        let manifest = Chunks {
+            size,
+            sha: whole.finalize(),
+            chunks: chunk_shas,
+            chunk_size: None,
+        };
+        let manifest_bytes = encode_chunks(&manifest);
+        let manifest_sha = object_sha(Kind::Chunks, &manifest_bytes);
+        self.put_object(&manifest_sha, Kind::Chunks, manifest_bytes).await?;
+
+        let resp = self
+            .req(Method::POST, &format!("/v1/libraries/{library_id}/fs/file"))
+            .json(&serde_json::json!({
+                "path": remote_path,
+                "chunks": manifest_sha,
+                "parents": create_parents,
+            }))
+            .send()
+            .await
+            .context("提交分块文件失败")?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json::<Resp>().await?.head)
+    }
+
+    /// Recursively upload a local directory into `remote_dir` (creating `remote_dir` itself).
+    pub async fn upload_dir<F>(
+        &self,
+        library_id: &str,
+        remote_dir: &str,
+        local_dir: &Path,
+        mut on_progress: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str),
+    {
+        if !local_dir.is_dir() {
+            bail!("目标不是文件夹: {}", local_dir.display());
+        }
+        let remote_root = remote_dir.trim_matches('/').to_string();
+        if !remote_root.is_empty() {
+            self.create_dir(library_id, &remote_root, true).await?;
+        }
+
+        let mut queue = VecDeque::new();
+        queue.push_back((local_dir.to_path_buf(), remote_root));
+        let mut uploaded_files = 0usize;
+
+        while let Some((cur_local, cur_remote)) = queue.pop_front() {
+            let mut rd = tokio::fs::read_dir(&cur_local)
+                .await
+                .with_context(|| format!("读取本地目录失败: {}", cur_local.display()))?;
+            let mut entries = Vec::new();
+            while let Some(entry) = rd.next_entry().await? {
+                entries.push(entry);
+            }
+            entries.sort_by_key(|e| e.file_name());
+
+            for entry in entries {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !valid_name(&name) || is_ignored_upload_name(&name) {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type().await else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let child_remote = join_remote_path(&cur_remote, &name);
+                if ft.is_dir() {
+                    self.create_dir(library_id, &child_remote, true).await?;
+                    queue.push_back((entry.path(), child_remote));
+                } else if ft.is_file() {
+                    on_progress(&child_remote);
+                    self.upload_file(library_id, &child_remote, &entry.path(), true)
+                        .await?;
+                    uploaded_files += 1;
+                }
+            }
+        }
+        Ok(uploaded_files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_path_helpers() {
+        assert_eq!(join_remote_path("", "docs"), "docs");
+        assert_eq!(join_remote_path("docs", "a.txt"), "docs/a.txt");
+        assert_eq!(join_remote_path("/docs/2026/", "/a.txt/"), "docs/2026/a.txt");
+        assert_eq!(parent_remote_path("a.txt"), "");
+        assert_eq!(parent_remote_path("docs/2026/a.txt"), "docs/2026");
+        assert_eq!(parent_remote_path(""), "");
+    }
+
+    #[test]
+    fn unique_local_path_avoids_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = unique_local_path(dir.path(), "report.pdf");
+        assert_eq!(p0, dir.path().join("report.pdf"));
+
+        std::fs::write(&p0, b"first").unwrap();
+        let p1 = unique_local_path(dir.path(), "report.pdf");
+        assert_eq!(p1, dir.path().join("report (1).pdf"));
+
+        std::fs::write(&p1, b"second").unwrap();
+        let p2 = unique_local_path(dir.path(), "report.pdf");
+        assert_eq!(p2, dir.path().join("report (2).pdf"));
+
+        let no_ext = dir.path().join("README");
+        std::fs::write(&no_ext, b"x").unwrap();
+        assert_eq!(
+            unique_local_path(dir.path(), "README"),
+            dir.path().join("README (1)")
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_fs_endpoints_roundtrip() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).await.unwrap();
+                }
+
+                let (status, ctype, resp_body): (&str, &str, Vec<u8>) =
+                    if req_line.starts_with("GET /v1/libraries/l_1/fs/list?") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({
+                                "path": "docs",
+                                "head": { "commit": null, "seq": 1 },
+                                "items": [{
+                                    "name": "hello.txt",
+                                    "kind": "file",
+                                    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                    "size": 5,
+                                    "mtime": 1700000000000u64
+                                }]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else if req_line.starts_with("PUT /v1/libraries/l_1/fs/file?") {
+                        assert_eq!(body, b"hello cloud");
+                        (
+                            "201 Created",
+                            "application/json",
+                            serde_json::json!({ "ok": true, "head": { "commit": null, "seq": 2 } })
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else if req_line.starts_with("POST /v1/libraries/l_1/fs/move ") {
+                        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(parsed["from"], "docs/hello.txt");
+                        assert_eq!(parsed["to"], "docs/renamed.txt");
+                        assert_eq!(parsed["overwrite"], false);
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({ "ok": true, "head": { "commit": null, "seq": 3 } })
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else if req_line.starts_with("GET /v1/libraries/l_1/fs/file?") {
+                        (
+                            "200 OK",
+                            "application/octet-stream",
+                            b"hello cloud".to_vec(),
+                        )
+                    } else if req_line.starts_with("DELETE /v1/libraries/l_1/fs/entry?") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({ "ok": true, "head": { "commit": null, "seq": 4 } })
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else {
+                        panic!("unexpected request: {req_line}");
+                    };
+
+                let mut stream = reader.into_inner();
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&resp_body).await.unwrap();
+            }
+        });
+
+        let api = ApiClient::new(&format!("http://{addr}"), Some("tok".into())).unwrap();
+
+        // 1. list_dir
+        let list = api.list_dir("l_1", "docs").await.unwrap();
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].name, "hello.txt");
+
+        // 2. upload_file
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.txt");
+        std::fs::write(&src, b"hello cloud").unwrap();
+        let h2 = api.upload_file("l_1", "docs/hello.txt", &src, true).await.unwrap();
+        assert_eq!(h2.seq, 2);
+
+        // 3. rename_entry
+        let h3 = api
+            .rename_entry("l_1", "docs/hello.txt", "docs/renamed.txt", false)
+            .await
+            .unwrap();
+        assert_eq!(h3.seq, 3);
+
+        // 4. download_file_to
+        let dst = tmp.path().join("downloads").join("renamed.txt");
+        let n = api.download_file_to("l_1", "docs/renamed.txt", &dst).await.unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hello cloud");
+
+        // 5. delete_entry
+        let h4 = api.delete_entry("l_1", "docs/renamed.txt").await.unwrap();
+        assert_eq!(h4.seq, 4);
+
+        server.await.unwrap();
     }
 }

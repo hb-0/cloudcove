@@ -41,6 +41,8 @@ pub struct AppConfig {
     pub account: Option<AccountConfig>,
     #[serde(default)]
     pub bindings: Vec<SyncBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_dir: Option<PathBuf>,
 }
 
 /// Snapshot entry for one file at the last successful sync.
@@ -158,5 +160,29 @@ impl SyncState {
 
     pub fn remove(config_dir: &Path, library_id: &str) {
         let _ = std::fs::remove_file(Self::state_path(config_dir, library_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_persists_download_dir_and_stays_backwards_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        // Old config without `download_dir`
+        std::fs::write(dir.path().join("config.json"), r#"{"account":null,"bindings":[]}"#)
+            .unwrap();
+        let mut cfg = AppConfig::load(dir.path()).unwrap();
+        assert_eq!(cfg.download_dir, None);
+
+        cfg.download_dir = Some(PathBuf::from("/tmp/cloudcove-downloads"));
+        cfg.save(dir.path()).unwrap();
+
+        let reloaded = AppConfig::load(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.download_dir,
+            Some(PathBuf::from("/tmp/cloudcove-downloads"))
+        );
     }
 }
