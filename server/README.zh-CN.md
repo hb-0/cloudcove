@@ -26,34 +26,44 @@ npm run dev:do
 
 ## 部署到 Cloudflare
 
-### 一键部署（推荐，自动创建 D1 与 R2 并执行迁移）
+### 方式一：一键部署（最快上手，自动创建 D1/R2 并执行建表迁移）
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove/tree/main/server)
 
-> 点击按钮后 Cloudflare 会自动将 `server/` 导入你的 GitHub 仓库、创建所需的 D1 数据库与 R2 存储桶并完成部署。也可直接在 Cloudflare 控制台通过 **Workers & Pages → 连接 Git** 导入本仓库（将 **Root directory** 设为 `server`）。
+> 点击按钮后，Cloudflare 会将 `server/` 复制到你的 GitHub 账号下创建独立仓库，自动创建 D1 数据库与 R2 存储桶，并自动执行 `server/package.json` 中的 `deploy` 脚本（已包含 D1 迁移建表）。
 
-### 手动部署 — 方式一：R2 完整版（10 GB 免费存储 + 下载零出站流量费）
+### 方式二：Fork 后在 Cloudflare 控制台导入 Git 仓库（推荐长期自用，便于 `Sync fork` 一键升级）
 
-```bash
-cd server
-npx wrangler login
-npx wrangler d1 create cloudcove-db
-npx wrangler r2 bucket create cloudcove-objects
-# 将 d1 create 返回的 database_id 填入 server/wrangler.jsonc
-npm run deploy
-```
+1. 在 GitHub 上 **Fork** 本仓库。
+2. 打开 Cloudflare 控制台 **Workers & Pages → 创建 → 导入现有 Git 存储库**，选择你 Fork 的仓库。
+3. 修改构建配置：
+   - **根目录（Root directory）**：填写 **`server`**
+   - **部署命令（Deploy command）**：将默认的 `npx wrangler deploy` 改为 **`npm run deploy`**（R2 版）或 **`npm run deploy:do`**（免绑卡 DO Blobs 兜底版）。
+     > **为什么要改？** 默认的 `npx wrangler deploy` 只会部署代码并创建空 D1 数据库，**不会执行建表 SQL**；改用 `npm run deploy` 会执行 `wrangler deploy && wrangler d1 migrations apply DB --remote`，首次部署自动建表，后续更新自动迁移。
+   - **构建监视路径（Build watch paths，可选）**：填写 `server/**`（避免修改 `client/` 触发服务端重新部署）。
+4. 后续需要升级时，只需在自己 Fork 的仓库点一次 GitHub 的 **Sync fork → Update branch**，Cloudflare 就会自动部署并同步表结构。
 
-### 手动部署 — 方式二：免绑卡纯免费版（DO Blobs 兜底，5 GB 免费 DO SQLite 存储）
+### 方式三：本地命令行手动部署
 
-> 注意：该模式仅适合个人轻量体验，长期/大流量使用请开启 R2。
+Wrangler 4 首次部署时会自动创建所需的 D1 数据库与 R2 存储桶并执行表迁移：
 
-```bash
-cd server
-npx wrangler login
-npx wrangler d1 create cloudcove-db
-# 将 database_id 填入 server/wrangler.do.jsonc
-npm run deploy:do
-```
+- **R2 完整版（推荐，10 GB 免费存储 + 下载零出站流量费）**：
+  ```bash
+  cd server
+  npm install
+  npx wrangler login
+  npm run deploy
+  ```
+
+- **免绑卡纯免费版（DO Blobs 兜底，5 GB 免费 DO SQLite 存储）**：
+  > 注意：该模式仅适合个人轻量体验，长期/大流量使用请开启 R2。
+
+  ```bash
+  cd server
+  npm install
+  npx wrangler login
+  npm run deploy:do
+  ```
 
 > 提示：中国大陆无法直连 `*.workers.dev`，请在 Cloudflare 控制台 **Workers & Pages › cloudcove › Settings › Domains & Routes** 为该 Worker 绑定自定义域名。
 
