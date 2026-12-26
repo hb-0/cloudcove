@@ -73,6 +73,12 @@ describe("Drive file API, Range downloads, chunked large files & Web UI", () => 
     const med = await call(u.token, "PUT", `/v1/libraries/${lib.id}/fs/file?path=docs/2026/data.bin`, mediumBytes);
     expect(med.status).toBe(201);
 
+    // Library index stats should be consistent immediately after writes
+    const libsAfterUpload = (await (await call(u.token, "GET", "/v1/libraries")).json()) as { libraries: any[] };
+    const statAfterUpload = libsAfterUpload.libraries.find((l) => l.id === lib.id);
+    expect(statAfterUpload.files).toBe(2);
+    expect(statAfterUpload.bytes).toBe(enc.encode("Hello 世界!").byteLength + mediumBytes.byteLength);
+
     // List directory
     const ls = (await (await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/list?path=docs/2026`)).json()) as any;
     expect(ls.items.map((i: any) => i.name)).toEqual(["data.bin", "hello.txt"]);
@@ -129,6 +135,10 @@ describe("Drive file API, Range downloads, chunked large files & Web UI", () => 
     const del = await call(u.token, "DELETE", `/v1/libraries/${lib.id}/fs/entry?path=docs/hello-moved.txt`);
     expect(del.status).toBe(200);
     expect((await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=docs/hello-moved.txt`)).status).toBe(404);
+    const libsAfterDelete = (await (await call(u.token, "GET", "/v1/libraries")).json()) as { libraries: any[] };
+    const statAfterDelete = libsAfterDelete.libraries.find((l) => l.id === lib.id);
+    expect(statAfterDelete.files).toBe(2);
+    expect(statAfterDelete.bytes).toBe(enc.encode("Hello 世界!").byteLength + mediumBytes.byteLength);
 
     // Recursive filename search (case-insensitive, Chinese + English, subtree scoping & limit)
     await call(u.token, "PUT", `/v1/libraries/${lib.id}/fs/file?path=${encodeURIComponent("notes/项目报告.md")}&parents=1`, "report");

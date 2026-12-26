@@ -27,6 +27,7 @@ import {
   mutateLibrary,
   readFileResponse,
   renameLibrary,
+  syncLibraryIndex,
 } from "./ops";
 import { validName, type Item } from "./objects";
 
@@ -597,13 +598,7 @@ async function handleMoveOrCopy(
       }
       const moved = await lib.move(who.user, head.commit, res.commit, who.device);
       if (moved.ok) {
-        ctx.waitUntil(
-          env.DB.prepare(
-            "UPDATE libraries SET head = ?, seq = ?, bytes = ?, files = ?, updated_at = ? WHERE id = ? AND seq < ?",
-          )
-            .bind(moved.head.commit, moved.head.seq, moved.bytes, moved.files, now(), srcLib.id, moved.head.seq)
-            .run(),
-        );
+        await syncLibraryIndex(env, srcLib.id, moved);
         return new Response(null, { status: res.replaced ? 204 : 201, headers: davHeaders() });
       }
       if (moved.code !== "head_moved") {
@@ -654,13 +649,7 @@ async function handleMoveOrCopy(
     if (moved.ok) {
       replaced = res.replaced;
       inserted = true;
-      ctx.waitUntil(
-        env.DB.prepare(
-          "UPDATE libraries SET head = ?, seq = ?, bytes = ?, files = ?, updated_at = ? WHERE id = ? AND seq < ?",
-        )
-          .bind(moved.head.commit, moved.head.seq, moved.bytes, moved.files, now(), dstLib.id, moved.head.seq)
-          .run(),
-      );
+      await syncLibraryIndex(env, dstLib.id, moved);
       break;
     }
     if (moved.code !== "head_moved") return new Response(moved.message, { status: 409, headers: davHeaders() });

@@ -273,6 +273,7 @@ pub struct CloudCoveApp {
     statuses: HashMap<String, BindingStatus>,
     global_paused: bool,
     loading_libs: bool,
+    refresh_queued: Option<bool>,
     logs: Vec<LogItem>,
     toast: Option<String>,
 
@@ -487,6 +488,7 @@ impl CloudCoveApp {
             statuses: HashMap::new(),
             global_paused: false,
             loading_libs: false,
+            refresh_queued: None,
             logs: Vec::new(),
             toast: None,
             browser: None,
@@ -515,6 +517,7 @@ impl CloudCoveApp {
 
         // Subscribe to background SyncManager events via bridge channel
         app.start_event_pump(cx);
+        app.start_periodic_refresh(cx);
 
         if app.config.account.is_some() {
             app.refresh_account_and_libs(cx);
@@ -554,6 +557,8 @@ impl CloudCoveApp {
                             kind,
                             is_error,
                         } => {
+                            let should_refresh =
+                                matches!(kind, ManagerLogKind::SyncCompleted { .. });
                             app.logs.insert(
                                 0,
                                 LogItem {
@@ -566,9 +571,31 @@ impl CloudCoveApp {
                             if app.logs.len() > 100 {
                                 app.logs.truncate(100);
                             }
+                            if should_refresh {
+                                app.refresh_account_and_libs_inner(true, cx);
+                            }
                         }
                     }
                     cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_periodic_refresh(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(60))
+                    .await;
+                let ok = this.update(cx, |app, cx| {
+                    if app.config.account.is_some() && !app.loading_libs {
+                        app.refresh_account_and_libs_inner(true, cx);
+                    }
                 });
                 if ok.is_err() {
                     break;
@@ -789,6 +816,8 @@ impl CloudCoveApp {
         self.me = None;
         self.libraries.clear();
         self.statuses.clear();
+        self.loading_libs = false;
+        self.refresh_queued = None;
         self.browser = None;
         self.name_dialog = None;
         self.download_dialog = None;
@@ -811,9 +840,21 @@ impl CloudCoveApp {
     }
 
     fn refresh_account_and_libs(&mut self, cx: &mut Context<Self>) {
+        self.refresh_account_and_libs_inner(false, cx);
+    }
+
+    fn refresh_account_and_libs_inner(&mut self, silent: bool, cx: &mut Context<Self>) {
+        let Some(acct) = self.config.account.as_ref() else {
+            return;
+        };
         let Some(api) = self.current_api() else {
             return;
         };
+        if self.loading_libs {
+            self.refresh_queued = Some(self.refresh_queued.map_or(silent, |prev| prev && silent));
+            return;
+        }
+        let token = acct.token.clone();
         self.loading_libs = true;
         cx.notify();
 
@@ -833,6 +874,14 @@ impl CloudCoveApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
+                let same_session = app
+                    .config
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.token == token);
+                if !same_session {
+                    return;
+                }
                 app.loading_libs = false;
                 match res {
                     Ok((me, libs)) => {
@@ -845,12 +894,17 @@ impl CloudCoveApp {
                         app.libraries = libs;
                     }
                     Err(err) => {
-                        let msg = match app.lang {
-                            Lang::En => format!("Refresh failed: {err:#}"),
-                            Lang::Zh => format!("刷新失败：{err:#}"),
-                        };
-                        app.push_toast(msg, cx);
+                        if !silent {
+                            let msg = match app.lang {
+                                Lang::En => format!("Refresh failed: {err:#}"),
+                                Lang::Zh => format!("刷新失败：{err:#}"),
+                            };
+                            app.push_toast(msg, cx);
+                        }
                     }
+                }
+                if let Some(next_silent) = app.refresh_queued.take() {
+                    app.refresh_account_and_libs_inner(next_silent, cx);
                 }
                 cx.notify();
             });

@@ -319,7 +319,7 @@ async function routeLibrary(
     if (!isSha(b.commit) || !(b.expect === null || isSha(b.expect))) {
       fail("bad_request", "expect 和 commit 必须为合法的 SHA-256");
     }
-    return respondMoved(env, ctx, id, await lib.move(who.user, b.expect, b.commit, who.device));
+    return await respondMoved(env, id, await lib.move(who.user, b.expect, b.commit, who.device));
   }
 
   if (m === "POST" && r === "commit") {
@@ -335,7 +335,7 @@ async function routeLibrary(
       fail("bad_request", "expect 和 commit 必须为合法的 SHA-256");
     }
     await storeObjects(env, who, account, objs, bytes.length);
-    return respondMoved(env, ctx, id, await lib.move(who.user, push.expect, push.commit, who.device));
+    return await respondMoved(env, id, await lib.move(who.user, push.expect, push.commit, who.device));
   }
 
   if (m === "POST" && r === "changes") {
@@ -375,7 +375,7 @@ async function routeLibrary(
           .run(),
       );
     }
-    return respondMoved(env, ctx, id, res as Moved);
+    return await respondMoved(env, id, res as Moved);
   }
 
   if (m === "GET" && r === "live") {
@@ -577,7 +577,7 @@ function replaced_hint(segs: string[]): string {
   return `上传 ${segs.join("/")}`;
 }
 
-function respondMoved(env: Env, ctx: ExecutionContext, id: string, res: Moved): Response {
+async function respondMoved(env: Env, id: string, res: Moved): Promise<Response> {
   if (!res.ok) {
     fail(res.code, res.message, {
       ...(res.missing ? { missing: res.missing } : {}),
@@ -586,7 +586,7 @@ function respondMoved(env: Env, ctx: ExecutionContext, id: string, res: Moved): 
     });
   }
   const ok = res as Extract<Moved, { ok: true }>;
-  ctx.waitUntil(syncLibraryIndex(env, id, ok));
+  await syncLibraryIndex(env, id, ok);
   return json(ok.head);
 }
 

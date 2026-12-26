@@ -161,7 +161,7 @@ export async function mutateLibrary(
     }
     const moved = await lib.move(user, head.commit, res.commit, meta.device);
     if (moved.ok) {
-      ctx.waitUntil(syncLibraryIndex(env, libraryId, moved));
+      await syncLibraryIndex(env, libraryId, moved);
       return { head: moved.head, replaced: res.replaced };
     }
     if (moved.code === "head_moved") continue;
