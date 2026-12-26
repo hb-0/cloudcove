@@ -20,7 +20,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
 
 #[derive(Clone, Debug)]
@@ -1028,6 +1028,36 @@ impl CloudCoveApp {
         };
         self.push_toast(msg, cx);
         cx.notify();
+    }
+
+    fn sync_all_linked(&mut self, cx: &mut Context<Self>) {
+        if self.config.bindings.is_empty() {
+            let msg = self.lang.t(
+                "No linked libraries to sync",
+                "暂无已绑定本地目录的资料库",
+            );
+            self.push_toast(msg, cx);
+            return;
+        }
+        let mut resumed_any = false;
+        for b in &mut self.config.bindings {
+            if b.paused {
+                b.paused = false;
+                resumed_any = true;
+            }
+        }
+        if resumed_any {
+            let _ = self.config.save(&self.config_dir);
+            self.apply_watchers();
+            cx.notify();
+        } else {
+            self.manager.trigger_all();
+        }
+        let msg = self.lang.t(
+            "Triggered sync for all linked libraries",
+            "已触发全部已绑定资料库同步",
+        );
+        self.push_toast(msg, cx);
     }
 
     // ---- Cloud file browser actions ----
@@ -2121,27 +2151,19 @@ impl CloudCoveApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(soft_btn(
-                                    "btn-sync-all",
-                                    lang.t("Sync All", "全部立即同步"),
-                                    t,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.manager.trigger_all();
-                                        let msg = this.lang.t(
-                                            "Triggered sync for all linked libraries",
-                                            "已触发全部已绑定资料库同步",
-                                        );
-                                        this.push_toast(msg, cx);
-                                    }),
-                                ))
-                                .child(action_btn(
+                                .when(!self.global_paused, |el| {
+                                    el.child(action_btn(
+                                        "btn-sync-all",
+                                        lang.t("Sync All", "全部立即同步"),
+                                        false,
+                                        t,
+                                        cx.listener(|this, _, _, cx| this.sync_all_linked(cx)),
+                                    ))
+                                })
+                                .child(switch_toggle(
                                     "btn-pause-all",
-                                    if self.global_paused {
-                                        lang.t("Resume Sync", "恢复自动同步")
-                                    } else {
-                                        lang.t("Pause Sync", "暂停自动同步")
-                                    },
-                                    false,
+                                    lang.t("Auto-sync", "自动同步"),
+                                    !self.global_paused,
                                     t,
                                     cx.listener(|this, _, _, cx| this.toggle_global_pause(cx)),
                                 )),
@@ -2289,11 +2311,7 @@ impl CloudCoveApp {
                             ))
                             .child(action_btn(
                                 "btn-refresh",
-                                if self.loading_libs {
-                                    lang.t("Refreshing...", "刷新中...")
-                                } else {
-                                    lang.t("Refresh", "刷新")
-                                },
+                                lang.t("Refresh", "刷新"),
                                 false,
                                 t,
                                 cx.listener(|this, _, _, cx| {
@@ -3416,10 +3434,9 @@ impl CloudCoveApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(action_btn(
+                    .child(soft_btn(
                         SharedString::from(format!("browse-{lib_id}")),
                         lang.t("Browse Cloud", "浏览云端"),
-                        false,
                         t,
                         cx.listener(move |this, _, _, cx| this.open_cloud_browser(lib_for_browse.clone(), cx)),
                     ))
@@ -3437,27 +3454,31 @@ impl CloudCoveApp {
                 let id_sync = lib_id.clone();
                 let id_pause = lib_id.clone();
                 let id_unbind = lib_id.clone();
+                let show_retry =
+                    matches!(status, Some(BindingStatus::Error(_))) && !b.paused && !self.global_paused;
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(action_btn(
+                    .child(soft_btn(
                         SharedString::from(format!("browse-{lib_id}")),
                         lang.t("Browse Cloud", "浏览云端"),
-                        false,
                         t,
                         cx.listener(move |this, _, _, cx| this.open_cloud_browser(lib_for_browse.clone(), cx)),
                     ))
-                    .child(soft_btn(
-                        SharedString::from(format!("sync-{lib_id}")),
-                        lang.t("Sync Now", "立即同步"),
-                        t,
-                        cx.listener(move |this, _, _, cx| {
-                            this.manager.trigger_now(&id_sync);
-                            let msg = this.lang.t("Sync triggered", "已触发同步");
-                            this.push_toast(msg, cx);
-                        }),
-                    ))
+                    .when(show_retry, |el| {
+                        el.child(action_btn(
+                            SharedString::from(format!("sync-{lib_id}")),
+                            lang.t("Retry", "重试"),
+                            false,
+                            t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.manager.trigger_now(&id_sync);
+                                let msg = this.lang.t("Sync retry triggered", "已触发重试同步");
+                                this.push_toast(msg, cx);
+                            }),
+                        ))
+                    })
                     .child(action_btn(
                         SharedString::from(format!("open-{lib_id}")),
                         lang.t("Open Folder", "打开目录"),
@@ -3468,9 +3489,9 @@ impl CloudCoveApp {
                     .child(action_btn(
                         SharedString::from(format!("pause-{lib_id}")),
                         if b.paused {
-                            lang.t("Resume", "恢复")
+                            lang.t("Resume Sync", "恢复同步")
                         } else {
-                            lang.t("Pause", "暂停")
+                            lang.t("Pause", "暂停同步")
                         },
                         false,
                         t,
@@ -3591,22 +3612,23 @@ impl Render for CloudCoveApp {
     }
 }
 
-fn brand_mark(t: ThemePalette, large: bool) -> impl IntoElement {
-    let size = if large { px(50.) } else { px(32.) };
-    let radius = if large { px(14.) } else { px(10.) };
-    let font_size = if large { px(22.) } else { px(15.) };
-    div()
+fn brand_icon_image() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/brand-mark.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+fn brand_mark(_t: ThemePalette, large: bool) -> impl IntoElement {
+    let size = if large { px(60.) } else { px(38.) };
+    img(brand_icon_image())
         .w(size)
         .h(size)
-        .rounded(radius)
-        .bg(t.primary)
-        .text_color(t.on_primary)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(font_size)
-        .font_weight(FontWeight::BOLD)
-        .child("☁")
+        .flex_shrink_0()
 }
 
 fn file_type_chip(is_dir: bool, name: &str, t: ThemePalette) -> impl IntoElement {
@@ -3752,6 +3774,54 @@ fn lang_toggle_btn(
                 })
                 .text_color(if !en_active { t.primary } else { t.muted })
                 .child("中文"),
+        )
+}
+
+fn switch_toggle(
+    id: impl Into<ElementId>,
+    label: &str,
+    checked: bool,
+    t: ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let track_bg = if checked { t.primary } else { t.surface_high };
+    let track_border = if checked { t.primary } else { t.outline };
+    let thumb_bg = if checked { t.on_primary } else { t.outline };
+    div()
+        .id(id.into())
+        .px(px(12.))
+        .h(px(32.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.border)
+        .hover(move |s| s.bg(t.hover))
+        .on_click(on_click)
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if checked { t.text } else { t.muted })
+                .whitespace_nowrap()
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .w(px(34.))
+                .h(px(20.))
+                .px(px(2.))
+                .rounded_full()
+                .bg(track_bg)
+                .border_1()
+                .border_color(track_border)
+                .flex()
+                .items_center()
+                .when(checked, |el| el.justify_end())
+                .child(div().w(px(14.)).h(px(14.)).rounded_full().bg(thumb_bg)),
         )
 }
 

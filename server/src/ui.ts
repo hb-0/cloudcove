@@ -18,6 +18,7 @@ export function renderUi(_env: Env, initialLang: Lang = "en"): Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/png" href="/favicon.png">
 <title>${pageTitle}</title>
 <style>
 :root{
@@ -184,14 +185,12 @@ input[type=text]:focus,input[type=password]:focus{
 }
 .auth-brand{display:flex;flex-direction:column;align-items:center;text-align:center;margin-bottom:22px}
 .brand-mark{
-  width:34px;height:34px;border-radius:10px;
-  background:var(--primary);color:var(--on-primary);
+  width:38px;height:38px;
   display:inline-flex;align-items:center;justify-content:center;
   flex-shrink:0;
 }
-.brand-mark.lg{width:50px;height:50px;border-radius:14px;margin-bottom:14px;box-shadow:0 6px 18px rgba(0,80,203,.24)}
-.brand-mark svg{width:20px;height:20px}
-.brand-mark.lg svg{width:26px;height:26px}
+.brand-mark.lg{width:60px;height:60px;margin-bottom:10px}
+.brand-mark img{width:100%;height:100%;display:block}
 .auth-card h1{margin:0 0 6px;font-size:22px;font-weight:700;letter-spacing:-.2px}
 .auth-card .muted{margin:0;font-size:13px}
 .tabs{
@@ -426,7 +425,7 @@ code.box{
   <div class="auth-card">
     <div class="auth-brand">
       <div class="brand-mark lg" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>
+        <img src="/favicon.png" alt="">
       </div>
       <h1>CloudCove</h1>
       <p class="muted" id="authHint"></p>
@@ -449,7 +448,7 @@ code.box{
   <header>
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>
+        <img src="/favicon.png" alt="">
       </span>
       <span>CloudCove</span>
       <span class="badge" id="storageBadge">R2</span>

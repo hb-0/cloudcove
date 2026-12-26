@@ -38,6 +38,7 @@ import {
   syncLibraryIndex,
 } from "./ops";
 import { pullChanges } from "./pull";
+import { renderFavicon } from "./icon";
 import { renderUi } from "./ui";
 import { handleWebDav } from "./webdav";
 
@@ -139,9 +140,12 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
   const is = (method: string, ...pattern: string[]) =>
     m === method && parts.length === pattern.length && pattern.every((p, i) => p === "*" || p === parts[i]);
 
-  // Built-in Web UI
+  // Built-in Web UI & app icon
   if ((m === "GET" || m === "HEAD") && parts.length === 0) {
     return renderUi(env, lang);
+  }
+  if ((m === "GET" || m === "HEAD") && parts.length === 1 && parts[0] === "favicon.png") {
+    return renderFavicon(m === "HEAD");
   }
 
   // Public status & auth endpoints
