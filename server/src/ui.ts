@@ -1,18 +1,23 @@
 // Zero-build embedded Web Drive UI served directly by the Worker at `/`.
 // Supports login/register, library management, drag-and-drop file upload,
 // folder creation, inline preview, download, rename/delete, WebDAV mount info,
-// and snapshot / per-file version history with one-click restore.
+// snapshot / per-file version history with one-click restore, and EN/ZH i18n.
 
 import type { Env } from "./env";
+import { LANG_COOKIE, type Lang } from "./i18n";
 
-export function renderUi(_env: Env): Response {
+export function renderUi(_env: Env, initialLang: Lang = "en"): Response {
   const nonce = crypto.randomUUID().replace(/-/g, "");
+  const isZh = initialLang === "zh";
+  const htmlLang = isZh ? "zh-CN" : "en";
+  const pageTitle = isZh ? "CloudCove 网盘" : "CloudCove Drive";
+
   const html = `<!doctype html>
-<html lang="zh-CN">
+<html lang="${htmlLang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CloudCove 网盘</title>
+<title>${pageTitle}</title>
 <style>
 :root{--bg:#f6f7f9;--card:#fff;--text:#1f2329;--muted:#646a73;--border:#e5e6eb;--accent:#2563eb;--accent-h:#1d4ed8;--danger:#dc2626;--hover:#f2f4f7;--shadow:0 2px 10px rgba(0,0,0,.06)}
 @media(prefers-color-scheme:dark){:root{--bg:#121316;--card:#1b1d22;--text:#e6e8ec;--muted:#9aa0a9;--border:#2b2f38;--accent:#3b82f6;--accent-h:#60a5fa;--danger:#ef4444;--hover:#23262e;--shadow:0 2px 12px rgba(0,0,0,.35)}}
@@ -25,6 +30,11 @@ button.primary{background:var(--accent);color:#fff;border-color:transparent}
 button.primary:hover{background:var(--accent-h)}
 button.danger{color:var(--danger);border-color:rgba(220,38,38,.35)}
 button.sm{padding:4px 8px;font-size:12px}
+.lang-btn{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:4px 9px}
+.lang-btn .lang-opt{color:var(--muted);font-weight:400}
+.lang-btn .lang-opt.on{color:var(--accent);font-weight:700}
+.lang-btn .lang-sep{color:var(--border)}
+.auth-lang{position:fixed;top:16px;right:20px;z-index:20}
 input[type=text],input[type=password]{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);outline:none}
 input:focus{border-color:var(--accent)}
 .hidden{display:none!important}
@@ -83,19 +93,20 @@ code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;wo
 </head>
 <body>
 <div id="authView" class="auth-wrap hidden">
+  <button class="sm lang-btn auth-lang" id="btnLangAuth" type="button"></button>
   <div class="auth-card">
     <h1>CloudCove</h1>
-    <p class="muted" id="authHint">基于 Cloudflare R2 / DO / D1 的私有云盘</p>
+    <p class="muted" id="authHint"></p>
     <div class="tabs">
-      <button id="tabLogin" class="active" type="button">登录</button>
-      <button id="tabReg" type="button">注册</button>
+      <button id="tabLogin" class="active" type="button" data-i18n="tabLogin"></button>
+      <button id="tabReg" type="button" data-i18n="tabReg"></button>
     </div>
     <form id="authForm">
-      <div class="field"><label>用户名</label><input id="uName" type="text" autocomplete="username" required></div>
-      <div class="field"><label>密码（至少 6 位）</label><input id="uPass" type="password" autocomplete="current-password" required></div>
-      <div class="field hidden" id="displayField"><label>显示名称（可选）</label><input id="uDisp" type="text"></div>
+      <div class="field"><label data-i18n="labelUsername"></label><input id="uName" type="text" autocomplete="username" required></div>
+      <div class="field"><label data-i18n="labelPassword"></label><input id="uPass" type="password" autocomplete="current-password" required></div>
+      <div class="field hidden" id="displayField"><label data-i18n="labelDisplayName"></label><input id="uDisp" type="text"></div>
       <div class="err" id="authErr"></div>
-      <button class="primary" style="width:100%" type="submit" id="authSubmit">登录</button>
+      <button class="primary" style="width:100%" type="submit" id="authSubmit"></button>
     </form>
   </div>
 </div>
@@ -105,34 +116,35 @@ code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;wo
     <div class="brand">CloudCove <span class="badge" id="storageBadge">R2</span></div>
     <div class="header-right">
       <div class="quota"><span id="quotaText">0 B</span><span class="bar"><i id="quotaBar"></i></span></div>
-      <button class="sm" id="btnDavInfo" type="button">WebDAV 挂载</button>
+      <button class="sm" id="btnDavInfo" type="button" data-i18n="btnDavInfo"></button>
       <span class="muted" id="userLabel"></span>
-      <button class="sm" id="btnLogout" type="button">退出</button>
+      <button class="sm" id="btnLogout" type="button" data-i18n="btnLogout"></button>
+      <button class="sm lang-btn" id="btnLangApp" type="button"></button>
     </div>
   </header>
   <div class="main">
     <aside>
       <div class="side-head">
-        <strong>资料库</strong>
-        <button class="sm primary" id="btnNewLib" type="button">+ 新建</button>
+        <strong data-i18n="sideLibraries"></strong>
+        <button class="sm primary" id="btnNewLib" type="button" data-i18n="btnNewLib"></button>
       </div>
       <div id="libList" class="lib-list"></div>
     </aside>
     <section class="content">
       <div class="toolbar">
-        <div class="crumbs" id="crumbs">请选择或新建一个资料库</div>
+        <div class="crumbs" id="crumbs"></div>
         <div class="actions" id="fileActions">
           <input type="file" id="fileInput" multiple class="hidden">
-          <button class="primary sm" id="btnUpload" type="button">上传文件</button>
-          <button class="sm" id="btnMkdir" type="button">新建文件夹</button>
-          <button class="sm" id="btnLibHistory" type="button">快照历史</button>
-          <button class="sm" id="btnRefresh" type="button">刷新</button>
+          <button class="primary sm" id="btnUpload" type="button" data-i18n="btnUpload"></button>
+          <button class="sm" id="btnMkdir" type="button" data-i18n="btnMkdir"></button>
+          <button class="sm" id="btnLibHistory" type="button" data-i18n="btnLibHistory"></button>
+          <button class="sm" id="btnRefresh" type="button" data-i18n="btnRefresh"></button>
         </div>
       </div>
       <div class="dropzone" id="dropzone">
         <table>
-          <thead><tr><th>名称</th><th style="width:110px">大小</th><th style="width:160px">修改时间</th><th style="width:220px;text-align:right">操作</th></tr></thead>
-          <tbody id="fileBody"><tr><td colspan="4" class="empty">请先在左侧选择或创建一个资料库</td></tr></tbody>
+          <thead><tr><th data-i18n="thName"></th><th style="width:110px" data-i18n="thSize"></th><th style="width:160px" data-i18n="thMtime"></th><th style="width:220px;text-align:right" data-i18n="thActions"></th></tr></thead>
+          <tbody id="fileBody"></tbody>
         </table>
       </div>
     </section>
@@ -140,14 +152,244 @@ code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;wo
 </div>
 
 <dialog id="modal">
-  <div class="dlg-head"><h3 id="modalTitle"></h3><button class="sm" id="modalClose" type="button">关闭</button></div>
+  <div class="dlg-head"><h3 id="modalTitle"></h3><button class="sm" id="modalClose" type="button" data-i18n="modalClose"></button></div>
   <div id="modalBody"></div>
 </dialog>
 <div id="toast" class="toast hidden"></div>
 
 <script nonce="${nonce}">
 const $ = (id) => document.getElementById(id);
-const state = { mode: "login", me: null, libs: [], lib: null, path: "", items: [], status: null };
+const LANG_KEY = "${LANG_COOKIE}";
+const SERVER_LANG = "${initialLang}";
+
+const I18N = {
+  en: {
+    pageTitle: "CloudCove Drive",
+    htmlLang: "en",
+    locale: "en-US",
+    switchLangTitle: "Switch to 简体中文",
+    authHint: "Private cloud drive powered by Cloudflare R2 / DO / D1",
+    authHintBootstrap: "First launch: the first registered account automatically becomes admin",
+    tabLogin: "Sign in",
+    tabReg: "Register",
+    labelUsername: "Username",
+    labelPassword: "Password (at least 6 chars)",
+    labelDisplayName: "Display name (optional)",
+    btnSignIn: "Sign in",
+    btnCreateAccount: "Create account",
+    btnDavInfo: "WebDAV",
+    btnLogout: "Sign out",
+    sideLibraries: "Libraries",
+    btnNewLib: "+ New",
+    selectOrCreateLib: "Select or create a library",
+    selectOrCreateLibLeft: "Select or create a library on the left",
+    btnUpload: "Upload",
+    btnMkdir: "New folder",
+    btnLibHistory: "Snapshots",
+    btnRefresh: "Refresh",
+    thName: "Name",
+    thSize: "Size",
+    thMtime: "Modified",
+    thActions: "Actions",
+    modalClose: "Close",
+    requestFailed: "Request failed ({status})",
+    davTitle: "WebDAV Connection",
+    davDesc: "Enter the URL below in macOS Finder (Go → Connect to Server), Windows Explorer, or rclone, and sign in with your username and password:",
+    davCopyAll: "Copy all-libraries URL",
+    davCopiedAll: "WebDAV URL copied",
+    davSingleDesc: "Mount current library only ({name}):",
+    davCopySingle: "Copy current library URL",
+    davCopiedSingle: "Library WebDAV URL copied",
+    noLibs: "No libraries yet — click + New above",
+    btnRenameShort: "Rename",
+    btnDeleteShort: "Del",
+    promptRenameLib: "Enter new library name",
+    toastRenamed: "Renamed",
+    confirmDeleteLib: "Delete library \"{name}\"?",
+    toastDeletedLib: "Library deleted",
+    promptNewLib: "New library name (e.g. Work Docs, Photos)",
+    toastLibCreated: "Library created",
+    emptyFolder: "Empty folder — click Upload or drag files here",
+    btnDownload: "Download",
+    btnHistory: "History",
+    btnRename: "Rename",
+    btnDelete: "Delete",
+    promptNewName: "New name",
+    confirmDeleteItem: "Delete \"{name}\"?",
+    toastDeleted: "Deleted",
+    errReadFailed: "Failed to read file",
+    toastHashing: "Hashing {name} ({pct}%)",
+    toastUploadingChunks: "Uploading {name} ({done}/{total} · {pct}%)",
+    toastCommitting: "Committing {name}...",
+    toastTooLarge: "{name} upload failed: file exceeds maximum size ({max})",
+    toastUploading: "Uploading {name}...",
+    toastUploadFailed: "{name} upload failed: {err}",
+    toastUploadDone: "Upload complete",
+    promptNewFolder: "New folder name",
+    toastFolderCreated: "Folder created",
+    snapshotsTitle: "Library Snapshots — {name}",
+    noCommits: "No commits yet",
+    noMessage: "(no message)",
+    btnRestoreSnapshot: "Restore",
+    confirmRestore: "Restore entire library to snapshot #{seq}? (Creates a new commit without losing history)",
+    toastRestored: "Restored to snapshot #{seq}",
+    fileHistoryTitle: "File History — {path}",
+    noVersions: "No versions yet",
+    statusDeleted: "Deleted",
+    btnDownloadVersion: "Download",
+  },
+  zh: {
+    pageTitle: "CloudCove 网盘",
+    htmlLang: "zh-CN",
+    locale: "zh-CN",
+    switchLangTitle: "Switch to English",
+    authHint: "基于 Cloudflare R2 / DO / D1 的私有云盘",
+    authHintBootstrap: "首次启动：注册的第一个账号将自动成为管理员",
+    tabLogin: "登录",
+    tabReg: "注册",
+    labelUsername: "用户名",
+    labelPassword: "密码（至少 6 位）",
+    labelDisplayName: "显示名称（可选）",
+    btnSignIn: "登录",
+    btnCreateAccount: "创建账号",
+    btnDavInfo: "WebDAV 挂载",
+    btnLogout: "退出",
+    sideLibraries: "资料库",
+    btnNewLib: "+ 新建",
+    selectOrCreateLib: "请选择或新建一个资料库",
+    selectOrCreateLibLeft: "请先在左侧选择或创建一个资料库",
+    btnUpload: "上传文件",
+    btnMkdir: "新建文件夹",
+    btnLibHistory: "快照历史",
+    btnRefresh: "刷新",
+    thName: "名称",
+    thSize: "大小",
+    thMtime: "修改时间",
+    thActions: "操作",
+    modalClose: "关闭",
+    requestFailed: "请求失败 ({status})",
+    davTitle: "WebDAV 挂载信息",
+    davDesc: "在 macOS Finder（前往 → 连接服务器）、Windows 资源管理器或 rclone 中填入下方地址，使用当前账号的用户名与密码登录：",
+    davCopyAll: "复制全部资料库地址",
+    davCopiedAll: "已复制 WebDAV 地址",
+    davSingleDesc: "仅挂载当前资料库（{name}）：",
+    davCopySingle: "复制当前资料库地址",
+    davCopiedSingle: "已复制当前资料库地址",
+    noLibs: "暂无资料库，点击右上角新建",
+    btnRenameShort: "改名",
+    btnDeleteShort: "删",
+    promptRenameLib: "输入新的资料库名称",
+    toastRenamed: "已重命名",
+    confirmDeleteLib: "确定删除资料库「{name}」吗？",
+    toastDeletedLib: "已删除资料库",
+    promptNewLib: "新建资料库名称（例如：工作文档、照片备份）",
+    toastLibCreated: "资料库已创建",
+    emptyFolder: "空文件夹 —— 点击「上传文件」或直接将文件拖拽到此区域",
+    btnDownload: "下载",
+    btnHistory: "历史",
+    btnRename: "重命名",
+    btnDelete: "删除",
+    promptNewName: "新名称",
+    confirmDeleteItem: "确定删除「{name}」吗？",
+    toastDeleted: "已删除",
+    errReadFailed: "读取失败",
+    toastHashing: "正在校验 {name} ({pct}%)",
+    toastUploadingChunks: "正在上传 {name} ({done}/{total} · {pct}%)",
+    toastCommitting: "正在提交 {name}...",
+    toastTooLarge: "{name} 上传失败：文件超过最大限制 ({max})",
+    toastUploading: "正在上传 {name}...",
+    toastUploadFailed: "{name} 上传失败：{err}",
+    toastUploadDone: "上传完成",
+    promptNewFolder: "新建文件夹名称",
+    toastFolderCreated: "文件夹已创建",
+    snapshotsTitle: "资料库快照历史 — {name}",
+    noCommits: "暂无提交记录",
+    noMessage: "(无说明)",
+    btnRestoreSnapshot: "恢复到此快照",
+    confirmRestore: "将整个资料库恢复到快照 #{seq}？（会生成新提交，不会丢失当前历史）",
+    toastRestored: "已恢复至快照 #{seq}",
+    fileHistoryTitle: "文件历史版本 — {path}",
+    noVersions: "暂无历史版本",
+    statusDeleted: "已删除",
+    btnDownloadVersion: "下载此版本",
+  },
+};
+
+function readSavedLang() {
+  try {
+    const v = localStorage.getItem(LANG_KEY);
+    if (v === "en" || v === "zh") return v;
+  } catch {}
+  return null;
+}
+
+function persistLang(lang) {
+  try { localStorage.setItem(LANG_KEY, lang); } catch {}
+  document.cookie = LANG_KEY + "=" + lang + "; Path=/; Max-Age=31536000; SameSite=Lax";
+}
+
+const state = {
+  lang: readSavedLang() || (SERVER_LANG === "zh" ? "zh" : "en"),
+  mode: "login",
+  me: null,
+  libs: [],
+  lib: null,
+  path: "",
+  items: [],
+  status: null,
+  modalRenderer: null,
+};
+
+function t(key, vars) {
+  let s = (I18N[state.lang] || I18N.en)[key] ?? I18N.en[key] ?? key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) s = s.replaceAll("{" + k + "}", String(v));
+  }
+  return s;
+}
+
+function updateLangButtons() {
+  for (const id of ["btnLangAuth", "btnLangApp"]) {
+    const btn = $(id);
+    if (!btn) continue;
+    btn.innerHTML = "";
+    const en = document.createElement("span");
+    en.className = "lang-opt" + (state.lang === "en" ? " on" : "");
+    en.textContent = "EN";
+    const sep = document.createElement("span");
+    sep.className = "lang-sep";
+    sep.textContent = "/";
+    const zh = document.createElement("span");
+    zh.className = "lang-opt" + (state.lang === "zh" ? " on" : "");
+    zh.textContent = "中文";
+    btn.append(en, sep, zh);
+    btn.title = t("switchLangTitle");
+    btn.setAttribute("aria-label", t("switchLangTitle"));
+  }
+}
+
+function applyI18n() {
+  document.documentElement.lang = t("htmlLang");
+  document.title = t("pageTitle");
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    el.textContent = t(el.getAttribute("data-i18n"));
+  });
+  $("authHint").textContent = state.status?.bootstrap ? t("authHintBootstrap") : t("authHint");
+  $("authSubmit").textContent = state.mode === "login" ? t("btnSignIn") : t("btnCreateAccount");
+  updateLangButtons();
+  renderLibs();
+  renderFiles();
+  if ($("modal").open && state.modalRenderer) state.modalRenderer();
+}
+
+function toggleLang() {
+  state.lang = state.lang === "en" ? "zh" : "en";
+  persistLang(state.lang);
+  applyI18n();
+}
+
+$("btnLangAuth").onclick = toggleLang;
+$("btnLangApp").onclick = toggleLang;
 
 function fmtBytes(n) {
   if (!n) return "0 B";
@@ -155,33 +397,42 @@ function fmtBytes(n) {
   let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return (i ? n.toFixed(1) : n) + " " + u[i];
 }
-function fmtTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "-"; }
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleString(t("locale"), { hour12: false }) : "-"; }
 function toast(msg, ms = 3000) {
-  const t = $("toast"); t.textContent = msg; t.classList.remove("hidden");
-  clearTimeout(t._tid);
-  if (ms > 0) t._tid = setTimeout(() => t.classList.add("hidden"), ms);
+  const el = $("toast"); el.textContent = msg; el.classList.remove("hidden");
+  clearTimeout(el._tid);
+  if (ms > 0) el._tid = setTimeout(() => el.classList.add("hidden"), ms);
 }
 async function api(url, opts = {}) {
-  const r = await fetch(url, opts);
+  const headers = new Headers(opts.headers || {});
+  if (!headers.has("Accept-Language")) {
+    headers.set("Accept-Language", state.lang === "zh" ? "zh-CN" : "en");
+  }
+  const r = await fetch(url, { ...opts, headers });
   const ct = r.headers.get("Content-Type") || "";
   const data = ct.includes("application/json") ? await r.json().catch(() => null) : null;
-  if (!r.ok) throw new Error(data?.error?.message || ("请求失败 (" + r.status + ")"));
+  if (!r.ok) throw new Error(data?.error?.message || t("requestFailed", { status: r.status }));
   return data;
 }
-function showModal(title, renderFn) {
-  $("modalTitle").textContent = title;
-  const body = $("modalBody"); body.innerHTML = "";
-  renderFn(body);
-  $("modal").showModal();
+function showModal(titleFn, renderFn) {
+  const render = () => {
+    $("modalTitle").textContent = typeof titleFn === "function" ? titleFn() : titleFn;
+    const body = $("modalBody"); body.innerHTML = "";
+    renderFn(body);
+  };
+  state.modalRenderer = render;
+  render();
+  if (!$("modal").open) $("modal").showModal();
 }
-$("modalClose").onclick = () => $("modal").close();
+$("modalClose").onclick = () => { state.modalRenderer = null; $("modal").close(); };
+$("modal").onclose = () => { state.modalRenderer = null; };
 
 function setAuthMode(mode) {
   state.mode = mode;
   $("tabLogin").classList.toggle("active", mode === "login");
   $("tabReg").classList.toggle("active", mode === "register");
   $("displayField").classList.toggle("hidden", mode !== "register");
-  $("authSubmit").textContent = mode === "login" ? "登录" : "创建账号";
+  $("authSubmit").textContent = mode === "login" ? t("btnSignIn") : t("btnCreateAccount");
   $("authErr").textContent = "";
 }
 $("tabLogin").onclick = () => setAuthMode("login");
@@ -203,24 +454,24 @@ $("authForm").onsubmit = async (e) => {
 
 $("btnLogout").onclick = async () => {
   await api("/v1/auth/logout", { method: "POST" }).catch(() => {});
-  state.me = null; state.lib = null;
+  state.me = null; state.lib = null; state.items = [];
   $("appView").classList.add("hidden");
   $("authView").classList.remove("hidden");
 };
 
 $("btnDavInfo").onclick = () => {
   const libPart = state.lib ? "/" + encodeURIComponent(state.lib.name) : "";
-  showModal("WebDAV 挂载信息", (el) => {
-    const p1 = document.createElement("p"); p1.textContent = "在 macOS Finder（前往 → 连接服务器）、Windows 资源管理器或 rclone 中填入下方地址，使用当前账号的用户名与密码登录：";
+  showModal(() => t("davTitle"), (el) => {
+    const p1 = document.createElement("p"); p1.textContent = t("davDesc");
     const c1 = document.createElement("code"); c1.className = "box"; c1.textContent = state.me.webdav_url;
-    const b1 = document.createElement("button"); b1.className = "sm primary"; b1.textContent = "复制全部资料库地址";
-    b1.onclick = () => { navigator.clipboard?.writeText(c1.textContent); toast("已复制 WebDAV 地址"); };
+    const b1 = document.createElement("button"); b1.className = "sm primary"; b1.textContent = t("davCopyAll");
+    b1.onclick = () => { navigator.clipboard?.writeText(c1.textContent); toast(t("davCopiedAll")); };
     el.append(p1, c1, b1);
     if (state.lib) {
-      const p2 = document.createElement("p"); p2.className = "muted"; p2.style.marginTop = "14px"; p2.textContent = "仅挂载当前资料库（" + state.lib.name + "）：";
+      const p2 = document.createElement("p"); p2.className = "muted"; p2.style.marginTop = "14px"; p2.textContent = t("davSingleDesc", { name: state.lib.name });
       const c2 = document.createElement("code"); c2.className = "box"; c2.textContent = state.me.webdav_url + libPart;
-      const b2 = document.createElement("button"); b2.className = "sm"; b2.textContent = "复制当前资料库地址";
-      b2.onclick = () => { navigator.clipboard?.writeText(c2.textContent); toast("已复制当前资料库地址"); };
+      const b2 = document.createElement("button"); b2.className = "sm"; b2.textContent = t("davCopySingle");
+      b2.onclick = () => { navigator.clipboard?.writeText(c2.textContent); toast(t("davCopiedSingle")); };
       el.append(p2, c2, b2);
     }
   });
@@ -248,7 +499,7 @@ async function refreshLibs() {
 function renderLibs() {
   const list = $("libList"); list.innerHTML = "";
   if (!state.libs.length) {
-    const p = document.createElement("div"); p.className = "muted"; p.style.padding = "12px 4px"; p.textContent = "暂无资料库，点击右上角新建";
+    const p = document.createElement("div"); p.className = "muted"; p.style.padding = "12px 4px"; p.textContent = t("noLibs");
     list.append(p); return;
   }
   for (const lib of state.libs) {
@@ -257,37 +508,37 @@ function renderLibs() {
     const name = document.createElement("span"); name.className = "lib-name"; name.textContent = "📁 " + lib.name;
     name.onclick = () => { state.lib = lib; state.path = ""; renderLibs(); refreshFiles(); };
     const ops = document.createElement("span");
-    const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = "改名";
+    const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = t("btnRenameShort");
     ren.onclick = async (e) => {
       e.stopPropagation();
-      const next = prompt("输入新的资料库名称", lib.name);
+      const next = prompt(t("promptRenameLib"), lib.name);
       if (!next || next.trim() === lib.name) return;
-      try { await api("/v1/libraries/" + lib.id, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: next.trim() }) }); await refreshLibs(); toast("已重命名"); } catch (err) { toast(err.message); }
+      try { await api("/v1/libraries/" + lib.id, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: next.trim() }) }); await refreshLibs(); toast(t("toastRenamed")); } catch (err) { toast(err.message); }
     };
-    const del = document.createElement("button"); del.className = "sm danger"; del.textContent = "删";
+    const del = document.createElement("button"); del.className = "sm danger"; del.textContent = t("btnDeleteShort");
     del.style.marginLeft = "4px";
     del.onclick = async (e) => {
       e.stopPropagation();
-      if (!confirm("确定删除资料库「" + lib.name + "」吗？")) return;
-      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; } await refreshLibs(); await refreshMe(); toast("已删除资料库"); } catch (err) { toast(err.message); }
+      if (!confirm(t("confirmDeleteLib", { name: lib.name }))) return;
+      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; } await refreshLibs(); await refreshMe(); toast(t("toastDeletedLib")); } catch (err) { toast(err.message); }
     };
     ops.append(ren, del); row.append(name, ops); list.append(row);
   }
 }
 
 $("btnNewLib").onclick = async () => {
-  const name = prompt("新建资料库名称（例如：工作文档、照片备份）");
+  const name = prompt(t("promptNewLib"));
   if (!name || !name.trim()) return;
   try {
     const lib = await api("/v1/libraries", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name.trim() }) });
     state.lib = lib; state.path = "";
-    await refreshLibs(); toast("资料库已创建");
+    await refreshLibs(); toast(t("toastLibCreated"));
   } catch (err) { toast(err.message); }
 };
 
 function renderCrumbs() {
   const el = $("crumbs"); el.innerHTML = "";
-  if (!state.lib) { el.textContent = "请选择或新建一个资料库"; return; }
+  if (!state.lib) { el.textContent = t("selectOrCreateLib"); return; }
   const root = document.createElement("a"); root.textContent = state.lib.name;
   root.onclick = () => { state.path = ""; refreshFiles(); };
   el.append(root);
@@ -303,70 +554,83 @@ function renderCrumbs() {
   }
 }
 
-async function refreshFiles() {
+function renderFiles() {
   renderCrumbs();
   const tbody = $("fileBody"); tbody.innerHTML = "";
   $("fileActions").classList.toggle("hidden", !state.lib);
   if (!state.lib) {
-    tbody.innerHTML = '<tr><td colspan="4" class="empty">请先在左侧选择或创建一个资料库</td></tr>';
+    const tr = document.createElement("tr");
+    const td = document.createElement("td"); td.colSpan = 4; td.className = "empty"; td.textContent = t("selectOrCreateLibLeft");
+    tr.append(td); tbody.append(tr);
+    return;
+  }
+  const sorted = [...state.items].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "dir" ? -1 : 1));
+  if (!sorted.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td"); td.colSpan = 4; td.className = "empty"; td.textContent = t("emptyFolder");
+    tr.append(td); tbody.append(tr);
+    return;
+  }
+  for (const it of sorted) {
+    const fullPath = state.path ? state.path + "/" + it.name : it.name;
+    const tr = document.createElement("tr");
+    const tdName = document.createElement("td");
+    const wrap = document.createElement("div"); wrap.className = "name-cell";
+    wrap.textContent = (it.kind === "dir" ? "📁 " : "📄 ") + it.name;
+    wrap.onclick = () => {
+      if (it.kind === "dir") { state.path = fullPath; refreshFiles(); }
+      else previewFile(fullPath, it.name);
+    };
+    tdName.append(wrap);
+
+    const tdSize = document.createElement("td"); tdSize.textContent = it.kind === "dir" ? "-" : fmtBytes(it.size || 0);
+    const tdTime = document.createElement("td"); tdTime.textContent = fmtTime(it.mtime);
+    const tdOps = document.createElement("td");
+    const ops = document.createElement("div"); ops.className = "row-actions";
+
+    if (it.kind === "file") {
+      const dl = document.createElement("button"); dl.className = "sm"; dl.textContent = t("btnDownload");
+      dl.onclick = () => { location.href = "/v1/libraries/" + state.lib.id + "/fs/file?download=1&path=" + encodeURIComponent(fullPath); };
+      const hi = document.createElement("button"); hi.className = "sm"; hi.textContent = t("btnHistory");
+      hi.onclick = () => showFileHistory(fullPath);
+      ops.append(dl, hi);
+    }
+    const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = t("btnRename");
+    ren.onclick = async () => {
+      const nextName = prompt(t("promptNewName"), it.name);
+      if (!nextName || nextName.trim() === it.name) return;
+      const dst = state.path ? state.path + "/" + nextName.trim() : nextName.trim();
+      try {
+        await api("/v1/libraries/" + state.lib.id + "/fs/move", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from: fullPath, to: dst }),
+        });
+        await refreshFiles(); toast(t("toastRenamed"));
+      } catch (err) { toast(err.message); }
+    };
+    const del = document.createElement("button"); del.className = "sm danger"; del.textContent = t("btnDelete");
+    del.onclick = async () => {
+      if (!confirm(t("confirmDeleteItem", { name: it.name }))) return;
+      try {
+        await api("/v1/libraries/" + state.lib.id + "/fs/entry?path=" + encodeURIComponent(fullPath), { method: "DELETE" });
+        await refreshFiles(); await refreshMe(); toast(t("toastDeleted"));
+      } catch (err) { toast(err.message); }
+    };
+    ops.append(ren, del); tdOps.append(ops);
+    tr.append(tdName, tdSize, tdTime, tdOps);
+    tbody.append(tr);
+  }
+}
+
+async function refreshFiles() {
+  if (!state.lib) {
+    state.items = [];
+    renderFiles();
     return;
   }
   try {
     const data = await api("/v1/libraries/" + state.lib.id + "/fs/list?path=" + encodeURIComponent(state.path));
     state.items = data.items;
-    const sorted = [...data.items].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "dir" ? -1 : 1));
-    if (!sorted.length) {
-      tbody.innerHTML = '<tr><td colspan="4" class="empty">空文件夹 —— 点击「上传文件」或直接将文件拖拽到此区域</td></tr>';
-      return;
-    }
-    for (const it of sorted) {
-      const fullPath = state.path ? state.path + "/" + it.name : it.name;
-      const tr = document.createElement("tr");
-      const tdName = document.createElement("td");
-      const wrap = document.createElement("div"); wrap.className = "name-cell";
-      wrap.textContent = (it.kind === "dir" ? "📁 " : "📄 ") + it.name;
-      wrap.onclick = () => {
-        if (it.kind === "dir") { state.path = fullPath; refreshFiles(); }
-        else previewFile(fullPath, it.name);
-      };
-      tdName.append(wrap);
-
-      const tdSize = document.createElement("td"); tdSize.textContent = it.kind === "dir" ? "-" : fmtBytes(it.size || 0);
-      const tdTime = document.createElement("td"); tdTime.textContent = fmtTime(it.mtime);
-      const tdOps = document.createElement("td");
-      const ops = document.createElement("div"); ops.className = "row-actions";
-
-      if (it.kind === "file") {
-        const dl = document.createElement("button"); dl.className = "sm"; dl.textContent = "下载";
-        dl.onclick = () => { location.href = "/v1/libraries/" + state.lib.id + "/fs/file?download=1&path=" + encodeURIComponent(fullPath); };
-        const hi = document.createElement("button"); hi.className = "sm"; hi.textContent = "历史";
-        hi.onclick = () => showFileHistory(fullPath);
-        ops.append(dl, hi);
-      }
-      const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = "重命名";
-      ren.onclick = async () => {
-        const nextName = prompt("新名称", it.name);
-        if (!nextName || nextName.trim() === it.name) return;
-        const dst = state.path ? state.path + "/" + nextName.trim() : nextName.trim();
-        try {
-          await api("/v1/libraries/" + state.lib.id + "/fs/move", {
-            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from: fullPath, to: dst }),
-          });
-          await refreshFiles(); toast("已重命名");
-        } catch (err) { toast(err.message); }
-      };
-      const del = document.createElement("button"); del.className = "sm danger"; del.textContent = "删除";
-      del.onclick = async () => {
-        if (!confirm("确定删除「" + it.name + "」吗？")) return;
-        try {
-          await api("/v1/libraries/" + state.lib.id + "/fs/entry?path=" + encodeURIComponent(fullPath), { method: "DELETE" });
-          await refreshFiles(); await refreshMe(); toast("已删除");
-        } catch (err) { toast(err.message); }
-      };
-      ops.append(ren, del); tdOps.append(ops);
-      tr.append(tdName, tdSize, tdTime, tdOps);
-      tbody.append(tr);
-    }
+    renderFiles();
   } catch (err) { toast(err.message); }
 }
 
@@ -383,7 +647,7 @@ async function previewFile(fullPath, name) {
   if (["txt","md","json","xml","csv","yaml","yml","js","ts","rs","py","css","html","log","toml","sh"].includes(ext)) {
     try {
       const r = await fetch(url);
-      if (!r.ok) throw new Error("读取失败");
+      if (!r.ok) throw new Error(t("errReadFailed"));
       const text = await r.text();
       showModal(name, (el) => {
         const pre = document.createElement("pre"); pre.className = "preview"; pre.textContent = text.slice(0, 200000);
@@ -473,13 +737,17 @@ async function putObjectWithRetry(sha, kind, bytes) {
     try {
       const r = await fetch("/v1/objects/" + sha, {
         method: "PUT",
-        headers: { "CloudCove-Object": kind, "Content-Type": "application/octet-stream" },
+        headers: {
+          "CloudCove-Object": kind,
+          "Content-Type": "application/octet-stream",
+          "Accept-Language": state.lang === "zh" ? "zh-CN" : "en",
+        },
         body: bytes,
       });
       if (r.ok) return;
       const ct = r.headers.get("Content-Type") || "";
       const data = ct.includes("application/json") ? await r.json().catch(() => null) : null;
-      const msg = data?.error?.message || ("请求失败 (" + r.status + ")");
+      const msg = data?.error?.message || t("requestFailed", { status: r.status });
       if ((r.status === 429 || r.status >= 500) && attempt < 3) {
         const wait = Number(r.headers.get("Retry-After")) * 1000 || attempt * 800;
         await new Promise((res) => setTimeout(res, Math.min(wait, 10000)));
@@ -513,7 +781,7 @@ async function uploadChunkedFile(file, target, chunkSize) {
     chunkShas.push(sha);
     if (!firstIndexBySha.has(sha)) firstIndexBySha.set(sha, i);
     const pct = Math.round(((i + 1) / totalChunks) * 100);
-    toast("正在校验 " + file.name + " (" + pct + "%)", 0);
+    toast(t("toastHashing", { name: file.name, pct }), 0);
   }
   const wholeSha = whole.digest();
 
@@ -533,7 +801,7 @@ async function uploadChunkedFile(file, target, chunkSize) {
   const totalUnique = uniqueShas.length;
   const updateUploadToast = () => {
     const pct = Math.round((uploaded / totalUnique) * 100);
-    toast("正在上传 " + file.name + " (" + uploaded + "/" + totalUnique + " · " + pct + "%)", 0);
+    toast(t("toastUploadingChunks", { name: file.name, done: uploaded, total: totalUnique, pct }), 0);
   };
   updateUploadToast();
 
@@ -551,7 +819,7 @@ async function uploadChunkedFile(file, target, chunkSize) {
   };
   await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
 
-  toast("正在提交 " + file.name + "...", 0);
+  toast(t("toastCommitting", { name: file.name }), 0);
   const manifestObj = { size: file.size, sha: wholeSha, chunks: chunkShas };
   if (chunkSize !== 8 * 1024 * 1024) manifestObj.chunk_size = chunkSize;
   const manifestBytes = TEXT_ENC.encode(JSON.stringify(manifestObj));
@@ -574,7 +842,7 @@ async function uploadFiles(fileList) {
 
   for (const file of fileList) {
     if (file.size > maxBytes) {
-      toast(file.name + " 上传失败：文件超过最大限制 (" + fmtBytes(maxBytes) + ")", 6000);
+      toast(t("toastTooLarge", { name: file.name, max: fmtBytes(maxBytes) }), 6000);
       return;
     }
     const target = state.path ? state.path + "/" + file.name : file.name;
@@ -582,29 +850,29 @@ async function uploadFiles(fileList) {
       if (file.size > chunkThreshold) {
         await uploadChunkedFile(file, target, chunkSize);
       } else {
-        toast("正在上传 " + file.name + "...", 0);
+        toast(t("toastUploading", { name: file.name }), 0);
         await api("/v1/libraries/" + state.lib.id + "/fs/file?path=" + encodeURIComponent(target), {
           method: "PUT", body: file,
         });
       }
-    } catch (err) { toast(file.name + " 上传失败：" + err.message, 6000); return; }
+    } catch (err) { toast(t("toastUploadFailed", { name: file.name, err: err.message }), 6000); return; }
   }
   await refreshFiles(); await refreshMe();
-  toast("上传完成");
+  toast(t("toastUploadDone"));
 }
 
 $("btnUpload").onclick = () => $("fileInput").click();
 $("fileInput").onchange = (e) => { uploadFiles(e.target.files); e.target.value = ""; };
 $("btnRefresh").onclick = () => { refreshFiles(); refreshMe(); };
 $("btnMkdir").onclick = async () => {
-  const name = prompt("新建文件夹名称");
+  const name = prompt(t("promptNewFolder"));
   if (!name || !name.trim()) return;
   const target = state.path ? state.path + "/" + name.trim() : name.trim();
   try {
     await api("/v1/libraries/" + state.lib.id + "/fs/mkdir", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: target }),
     });
-    await refreshFiles(); toast("文件夹已创建");
+    await refreshFiles(); toast(t("toastFolderCreated"));
   } catch (err) { toast(err.message); }
 };
 
@@ -616,24 +884,26 @@ dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("drag"); uploadFile
 $("btnLibHistory").onclick = async () => {
   if (!state.lib) return;
   try {
-    const data = await api("/v1/libraries/" + state.lib.id + "/log?limit=50");
-    showModal("资料库快照历史 — " + state.lib.name, (el) => {
-      if (!data.commits.length) { el.textContent = "暂无提交记录"; return; }
+    const libName = state.lib.name;
+    const libId = state.lib.id;
+    const data = await api("/v1/libraries/" + libId + "/log?limit=50");
+    showModal(() => t("snapshotsTitle", { name: libName }), (el) => {
+      if (!data.commits.length) { el.textContent = t("noCommits"); return; }
       for (const c of data.commits) {
         const row = document.createElement("div"); row.className = "hist-row";
         const info = document.createElement("div");
-        const title = document.createElement("div"); title.textContent = c.message || "(无说明)";
+        const title = document.createElement("div"); title.textContent = c.message || t("noMessage");
         const sub = document.createElement("div"); sub.className = "muted"; sub.style.fontSize = "12px";
         sub.textContent = fmtTime(c.time) + " · " + c.device_name + " · #" + c.seq + " (" + c.commit.slice(0, 8) + ")";
         info.append(title, sub);
-        const btn = document.createElement("button"); btn.className = "sm"; btn.textContent = "恢复到此快照";
+        const btn = document.createElement("button"); btn.className = "sm"; btn.textContent = t("btnRestoreSnapshot");
         btn.onclick = async () => {
-          if (!confirm("将整个资料库恢复到快照 #" + c.seq + "？（会生成新提交，不会丢失当前历史）")) return;
+          if (!confirm(t("confirmRestore", { seq: c.seq }))) return;
           try {
-            await api("/v1/libraries/" + state.lib.id + "/restore", {
+            await api("/v1/libraries/" + libId + "/restore", {
               method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ commit: c.commit }),
             });
-            $("modal").close(); await refreshFiles(); toast("已恢复至快照 #" + c.seq);
+            state.modalRenderer = null; $("modal").close(); await refreshFiles(); toast(t("toastRestored", { seq: c.seq }));
           } catch (err) { toast(err.message); }
         };
         row.append(info, btn); el.append(row);
@@ -644,19 +914,20 @@ $("btnLibHistory").onclick = async () => {
 
 async function showFileHistory(fullPath) {
   try {
-    const data = await api("/v1/libraries/" + state.lib.id + "/history", {
+    const libId = state.lib.id;
+    const data = await api("/v1/libraries/" + libId + "/history", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: fullPath }),
     });
-    showModal("文件历史版本 — " + fullPath, (el) => {
-      if (!data.versions.length) { el.textContent = "暂无历史版本"; return; }
+    showModal(() => t("fileHistoryTitle", { path: fullPath }), (el) => {
+      if (!data.versions.length) { el.textContent = t("noVersions"); return; }
       for (const v of data.versions) {
         const row = document.createElement("div"); row.className = "hist-row";
         const info = document.createElement("div");
-        info.textContent = fmtTime(v.time) + " · " + (v.sha ? fmtBytes(v.size) : "已删除") + " · " + v.device_name;
+        info.textContent = fmtTime(v.time) + " · " + (v.sha ? fmtBytes(v.size) : t("statusDeleted")) + " · " + v.device_name;
         const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "6px";
         if (v.sha) {
-          const dl = document.createElement("button"); dl.className = "sm"; dl.textContent = "下载此版本";
-          dl.onclick = () => { location.href = "/v1/libraries/" + state.lib.id + "/fs/file?download=1&commit=" + v.commit + "&path=" + encodeURIComponent(fullPath); };
+          const dl = document.createElement("button"); dl.className = "sm"; dl.textContent = t("btnDownloadVersion");
+          dl.onclick = () => { location.href = "/v1/libraries/" + libId + "/fs/file?download=1&commit=" + v.commit + "&path=" + encodeURIComponent(fullPath); };
           btns.append(dl);
         }
         row.append(info, btns); el.append(row);
@@ -673,9 +944,11 @@ async function loadApp() {
 }
 
 (async function init() {
+  if (readSavedLang()) persistLang(state.lang);
+  applyI18n();
   state.status = await api("/v1/status").catch(() => null);
   if (state.status?.bootstrap) {
-    $("authHint").textContent = "首次启动：注册的第一个账号将自动成为管理员";
+    $("authHint").textContent = t("authHintBootstrap");
     setAuthMode("register");
   } else if (state.status?.signup === "closed") {
     $("tabReg").classList.add("hidden");
@@ -695,6 +968,7 @@ async function loadApp() {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
+      Vary: "Accept-Language, Cookie",
       "Content-Security-Policy": `default-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'`,
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",

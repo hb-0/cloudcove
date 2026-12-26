@@ -1,4 +1,5 @@
 import protocol from "../shared/protocol.json";
+import { localizeErrorMessage, type Lang } from "./i18n";
 
 export const P = protocol;
 export type ErrorCode = keyof typeof protocol.errors;
@@ -33,9 +34,9 @@ export function json(v: unknown, status = 200, headers: Record<string, string> =
   });
 }
 
-export function errorResponse(e: ApiError): Response {
+export function errorResponse(e: ApiError, lang: Lang = "en"): Response {
   const headers: Record<string, string> = e.extra.retry_after ? { "Retry-After": String(e.extra.retry_after) } : {};
-  return json({ error: { code: e.code, message: e.message, ...e.extra } }, e.status, headers);
+  return json({ error: { code: e.code, message: localizeErrorMessage(e.message, lang), ...e.extra } }, e.status, headers);
 }
 
 export async function readJson<T>(req: Request): Promise<T> {

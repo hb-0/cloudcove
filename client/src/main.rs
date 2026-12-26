@@ -5,6 +5,7 @@
 
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+mod i18n;
 mod input;
 mod ui;
 
@@ -17,6 +18,7 @@ use cloudcove_sync_core::config::{
 use cloudcove_sync_core::manager::{ManagerEvent, SyncManager};
 use cloudcove_sync_core::sync::sync_once;
 use gpui::*;
+use i18n::Lang;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -52,8 +54,15 @@ fn open_main_window(
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
-        if let Err(err) = run_cli(&args) {
-            eprintln!("错误: {err:#}");
+        let config_dir = default_config_dir();
+        let lang = AppConfig::load(&config_dir)
+            .ok()
+            .and_then(|c| c.language)
+            .as_deref()
+            .map(|s| Lang::resolve(Some(s)))
+            .unwrap_or_else(Lang::detect_system);
+        if let Err(err) = run_cli(&args, lang) {
+            eprintln!("{}: {err:#}", lang.t("Error", "错误"));
             std::process::exit(1);
         }
         return;
@@ -109,19 +118,32 @@ fn main() {
 }
 
 /// Optional headless CLI mode (`cloudcove login|link|sync|watch`) for scripts & end-to-end verification.
-fn run_cli(args: &[String]) -> Result<()> {
+fn run_cli(args: &[String], lang: Lang) -> Result<()> {
     let rt = Runtime::new()?;
     let config_dir = default_config_dir();
 
     match args[0].as_str() {
         "login" => {
             if args.len() < 4 {
-                bail!("用法: cloudcove login <server_url> <username> <password>");
+                bail!(
+                    "{}",
+                    lang.t(
+                        "Usage: cloudcove login <server_url> <username> <password>",
+                        "用法: cloudcove login <server_url> <username> <password>",
+                    )
+                );
             }
             let (server_url, username, password) = (&args[1], &args[2], &args[3]);
             let device_id = new_device_id();
             let device_name = default_device_name();
-            let auth = rt.block_on(ApiClient::login(server_url, username, password, &device_id, &device_name))?;
+            let auth = rt.block_on(ApiClient::login_with_lang(
+                server_url,
+                username,
+                password,
+                &device_id,
+                &device_name,
+                Some(lang.accept_language()),
+            ))?;
             let mut cfg = AppConfig::load(&config_dir)?;
             cfg.account = Some(AccountConfig {
                 server_url: server_url.trim_end_matches('/').to_string(),
@@ -132,20 +154,44 @@ fn run_cli(args: &[String]) -> Result<()> {
                 device_name,
             });
             cfg.save(&config_dir)?;
-            println!("登录成功：{} ({})", cfg.account.as_ref().unwrap().username, server_url);
+            match lang {
+                Lang::En => println!(
+                    "Signed in: {} ({})",
+                    cfg.account.as_ref().unwrap().username,
+                    server_url
+                ),
+                Lang::Zh => println!(
+                    "登录成功：{} ({})",
+                    cfg.account.as_ref().unwrap().username,
+                    server_url
+                ),
+            }
             Ok(())
         }
         "link" => {
             if args.len() < 3 {
-                bail!("用法: cloudcove link <library_name> <local_dir>");
+                bail!(
+                    "{}",
+                    lang.t(
+                        "Usage: cloudcove link <library_name> <local_dir>",
+                        "用法: cloudcove link <library_name> <local_dir>",
+                    )
+                );
             }
             let lib_name = &args[1];
             let local_dir = PathBuf::from(&args[2]);
             let mut cfg = AppConfig::load(&config_dir)?;
-            let acct = cfg.account.as_ref().context("请先登录")?;
-            let api = ApiClient::new(&acct.server_url, Some(acct.token.clone()))?;
+            let acct = cfg
+                .account
+                .as_ref()
+                .context(lang.t("Please sign in first", "请先登录"))?;
+            let api = ApiClient::new(&acct.server_url, Some(acct.token.clone()))?
+                .with_language(lang.accept_language());
             let libs = rt.block_on(api.list_libraries())?;
-            let lib = match libs.into_iter().find(|l| l.name.eq_ignore_ascii_case(lib_name) || l.id == *lib_name) {
+            let lib = match libs
+                .into_iter()
+                .find(|l| l.name.eq_ignore_ascii_case(lib_name) || l.id == *lib_name)
+            {
                 Some(l) => l,
                 None => rt.block_on(api.create_library(lib_name))?,
             };
@@ -158,34 +204,66 @@ fn run_cli(args: &[String]) -> Result<()> {
                 paused: false,
             });
             cfg.save(&config_dir)?;
-            println!("已绑定资料库「{}」({}) -> {}", lib.name, lib.id, local_dir.display());
+            match lang {
+                Lang::En => println!(
+                    "Linked library \"{}\" ({}) -> {}",
+                    lib.name,
+                    lib.id,
+                    local_dir.display()
+                ),
+                Lang::Zh => println!(
+                    "已绑定资料库「{}」({}) -> {}",
+                    lib.name,
+                    lib.id,
+                    local_dir.display()
+                ),
+            }
             Ok(())
         }
         "sync" => {
             let cfg = AppConfig::load(&config_dir)?;
-            let acct = cfg.account.as_ref().context("请先登录")?;
-            let api = ApiClient::new(&acct.server_url, Some(acct.token.clone()))?;
+            let acct = cfg
+                .account
+                .as_ref()
+                .context(lang.t("Please sign in first", "请先登录"))?;
+            let api = ApiClient::new(&acct.server_url, Some(acct.token.clone()))?
+                .with_language(lang.accept_language());
             for b in &cfg.bindings {
                 if b.paused {
                     continue;
                 }
                 let s = rt.block_on(sync_once(&api, &config_dir, b, &acct.device_id, &acct.device_name))?;
-                println!(
-                    "[{}] 上传={} 下载={} 本地删除={} 远端删除={} 冲突={}",
-                    b.library_name,
-                    s.uploaded,
-                    s.downloaded,
-                    s.deleted_local,
-                    s.deleted_remote,
-                    s.conflicts.len()
-                );
+                match lang {
+                    Lang::En => println!(
+                        "[{}] uploaded={} downloaded={} local_deleted={} remote_deleted={} conflicts={}",
+                        b.library_name,
+                        s.uploaded,
+                        s.downloaded,
+                        s.deleted_local,
+                        s.deleted_remote,
+                        s.conflicts.len()
+                    ),
+                    Lang::Zh => println!(
+                        "[{}] 上传={} 下载={} 本地删除={} 远端删除={} 冲突={}",
+                        b.library_name,
+                        s.uploaded,
+                        s.downloaded,
+                        s.deleted_local,
+                        s.deleted_remote,
+                        s.conflicts.len()
+                    ),
+                }
             }
             Ok(())
         }
         "watch" => {
             let cfg = AppConfig::load(&config_dir)?;
-            let acct = cfg.account.as_ref().context("请先登录")?;
-            let api = ApiClient::new(&acct.server_url, Some(acct.token.clone()))?;
+            let acct = cfg
+                .account
+                .as_ref()
+                .context(lang.t("Please sign in first", "请先登录"))?;
+            let api = ApiClient::new(&acct.server_url, Some(acct.token.clone()))?
+                .with_language(lang.accept_language());
             let manager = SyncManager::new(rt.handle().clone());
             let mut rx = manager.subscribe();
             manager.reconcile(
@@ -196,14 +274,23 @@ fn run_cli(args: &[String]) -> Result<()> {
                 &cfg.bindings,
                 false,
             );
-            println!("正在监听 {} 个同步目录，按 Ctrl-C 退出...", cfg.bindings.len());
+            match lang {
+                Lang::En => println!(
+                    "Watching {} synced folder(s), press Ctrl-C to exit...",
+                    cfg.bindings.len()
+                ),
+                Lang::Zh => println!(
+                    "正在监听 {} 个同步目录，按 Ctrl-C 退出...",
+                    cfg.bindings.len()
+                ),
+            }
             rt.block_on(async move {
                 loop {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => break,
                         ev = rx.recv() => {
-                            if let Ok(ManagerEvent::Log { library_name, message, .. }) = ev {
-                                println!("[{library_name}] {message}");
+                            if let Ok(ManagerEvent::Log { library_name, kind, .. }) = ev {
+                                println!("[{library_name}] {}", lang.format_manager_log(&kind));
                             }
                         }
                     }
@@ -213,14 +300,33 @@ fn run_cli(args: &[String]) -> Result<()> {
             Ok(())
         }
         "-h" | "--help" | "help" => {
-            println!("CloudCove 桌面同步客户端");
-            println!("  无参数运行：启动 GPUI 图形界面");
-            println!("  cloudcove login <server_url> <username> <password>");
-            println!("  cloudcove link <library_name> <local_dir>");
-            println!("  cloudcove sync");
-            println!("  cloudcove watch");
+            match lang {
+                Lang::En => {
+                    println!("CloudCove Desktop Sync Client");
+                    println!("  No arguments: launch the GPUI desktop app");
+                    println!("  cloudcove login <server_url> <username> <password>");
+                    println!("  cloudcove link <library_name> <local_dir>");
+                    println!("  cloudcove sync");
+                    println!("  cloudcove watch");
+                }
+                Lang::Zh => {
+                    println!("CloudCove 桌面同步客户端");
+                    println!("  无参数运行：启动 GPUI 图形界面");
+                    println!("  cloudcove login <server_url> <username> <password>");
+                    println!("  cloudcove link <library_name> <local_dir>");
+                    println!("  cloudcove sync");
+                    println!("  cloudcove watch");
+                }
+            }
             Ok(())
         }
-        other => bail!("未知子命令 `{other}`，使用 --help 查看帮助或直接无参数启动图形界面"),
+        other => match lang {
+            Lang::En => bail!(
+                "Unknown subcommand `{other}`. Use --help for usage or run without arguments to launch the GUI."
+            ),
+            Lang::Zh => bail!(
+                "未知子命令 `{other}`，使用 --help 查看帮助或直接无参数启动图形界面"
+            ),
+        },
     }
 }

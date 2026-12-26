@@ -105,6 +105,11 @@ impl TextInput {
         self.set_text("", cx);
     }
 
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
     fn clamp_boundary(&self, idx: usize) -> usize {
         let mut i = idx.min(self.value.len());
         while i > 0 && !self.value.is_char_boundary(i) {

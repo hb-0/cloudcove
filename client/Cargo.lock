@@ -650,6 +650,7 @@ dependencies = [
  "dirs",
  "gpui",
  "gpui_platform",
+ "sys-locale",
  "tokio",
  "unicode-segmentation",
 ]

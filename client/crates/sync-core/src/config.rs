@@ -43,6 +43,8 @@ pub struct AppConfig {
     pub bindings: Vec<SyncBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 /// Snapshot entry for one file at the last successful sync.
@@ -175,8 +177,10 @@ mod tests {
             .unwrap();
         let mut cfg = AppConfig::load(dir.path()).unwrap();
         assert_eq!(cfg.download_dir, None);
+        assert_eq!(cfg.language, None);
 
         cfg.download_dir = Some(PathBuf::from("/tmp/cloudcove-downloads"));
+        cfg.language = Some("zh".to_string());
         cfg.save(dir.path()).unwrap();
 
         let reloaded = AppConfig::load(dir.path()).unwrap();
@@ -184,5 +188,6 @@ mod tests {
             reloaded.download_dir,
             Some(PathBuf::from("/tmp/cloudcove-downloads"))
         );
+        assert_eq!(reloaded.language.as_deref(), Some("zh"));
     }
 }

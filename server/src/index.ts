@@ -18,6 +18,7 @@ import {
 import { storageBackend, withObjects } from "./blobs";
 import type { Env } from "./env";
 import { decodeBatch, decodeFramed, encodeBatch } from "./framing";
+import { detectRequestLang, type Lang } from "./i18n";
 import { ApiError, errorResponse, fail, json, now, P, readJson } from "./http";
 import type { Moved } from "./library";
 import { isKind, isSha, splitPath, verifyObject, type Kind } from "./objects";
@@ -66,15 +67,16 @@ export default {
       return handleCorsPreflight(env, req);
     }
 
+    const lang = detectRequestLang(req);
     let resp: Response;
     try {
-      resp = await route(req, env, ctx, url);
+      resp = await route(req, env, ctx, url, lang);
     } catch (e) {
       if (e instanceof ApiError) {
-        resp = errorResponse(e);
+        resp = errorResponse(e, lang);
       } else {
         console.error(e);
-        resp = errorResponse(new ApiError("internal", "服务器内部错误"));
+        resp = errorResponse(new ApiError("internal", "服务器内部错误"), lang);
       }
     }
     return withCors(env, req, harden(resp));
@@ -131,7 +133,7 @@ function harden(resp: Response): Response {
   return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
 }
 
-async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, lang: Lang): Promise<Response> {
   const m = req.method.toUpperCase();
   const parts = url.pathname.split("/").filter(Boolean);
   const is = (method: string, ...pattern: string[]) =>
@@ -139,7 +141,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
 
   // Built-in Web UI
   if ((m === "GET" || m === "HEAD") && parts.length === 0) {
-    return renderUi(env);
+    return renderUi(env, lang);
   }
 
   // Public status & auth endpoints

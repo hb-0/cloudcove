@@ -4,7 +4,7 @@
 use crate::api::ApiClient;
 use crate::config::{SyncBinding, SyncState};
 use crate::live::run_live_listener;
-use crate::sync::{SyncSummary, now_ms, sync_once};
+use crate::sync::{now_ms, sync_once};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,6 +25,29 @@ pub enum BindingStatus {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncTriggerKind {
+    Manual,
+    RemotePush,
+    LocalChange,
+    Periodic,
+}
+
+#[derive(Clone, Debug)]
+pub enum ManagerLogKind {
+    WatcherStartFailed(String),
+    WatcherCreateFailed(String),
+    SyncCompleted {
+        trigger: SyncTriggerKind,
+        uploaded: usize,
+        downloaded: usize,
+        deleted_local: usize,
+        deleted_remote: usize,
+        conflicts: usize,
+    },
+    SyncFailed(String),
+}
+
 #[derive(Clone, Debug)]
 pub enum ManagerEvent {
     StatusChanged {
@@ -34,7 +57,7 @@ pub enum ManagerEvent {
     Log {
         time_ms: u64,
         library_name: String,
-        message: String,
+        kind: ManagerLogKind,
         is_error: bool,
     },
 }
@@ -157,30 +180,6 @@ fn is_relevant_fs_event(event: &Event) -> bool {
     })
 }
 
-fn format_summary(s: &SyncSummary) -> String {
-    let mut parts = Vec::new();
-    if s.uploaded > 0 {
-        parts.push(format!("上传 {}", s.uploaded));
-    }
-    if s.downloaded > 0 {
-        parts.push(format!("下载 {}", s.downloaded));
-    }
-    if s.deleted_local > 0 {
-        parts.push(format!("本地删除 {}", s.deleted_local));
-    }
-    if s.deleted_remote > 0 {
-        parts.push(format!("远端删除 {}", s.deleted_remote));
-    }
-    if !s.conflicts.is_empty() {
-        parts.push(format!("保留冲突副本 {} 个", s.conflicts.len()));
-    }
-    if parts.is_empty() {
-        "已是最新".to_string()
-    } else {
-        parts.join("，")
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_binding_worker(
     api: ApiClient,
@@ -199,7 +198,7 @@ async fn run_binding_worker(
     if let Err(e) = std::fs::create_dir_all(&binding.local_dir) {
         let _ = events_tx.send(ManagerEvent::StatusChanged {
             library_id: lib_id.clone(),
-            status: BindingStatus::Error(format!("无法创建本地目录: {e}")),
+            status: BindingStatus::Error(format!("create local directory: {e}")),
         });
         return;
     }
@@ -219,7 +218,7 @@ async fn run_binding_worker(
                 let _ = events_tx.send(ManagerEvent::Log {
                     time_ms: now_ms(),
                     library_name: lib_name.clone(),
-                    message: format!("本地监听启动失败（将退回定时轮询）: {e}"),
+                    kind: ManagerLogKind::WatcherStartFailed(e.to_string()),
                     is_error: true,
                 });
                 None
@@ -231,7 +230,7 @@ async fn run_binding_worker(
             let _ = events_tx.send(ManagerEvent::Log {
                 time_ms: now_ms(),
                 library_name: lib_name.clone(),
-                message: format!("无法创建文件监听器（将退回定时轮询）: {e}"),
+                kind: ManagerLogKind::WatcherCreateFailed(e.to_string()),
                 is_error: true,
             });
             None
@@ -260,7 +259,7 @@ async fn run_binding_worker(
     let debounce_sleep = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(debounce_sleep);
 
-    let run_sync = |reason: &str| {
+    let run_sync = |trigger: SyncTriggerKind| {
         let api = api.clone();
         let config_dir = config_dir.clone();
         let binding = binding.clone();
@@ -269,7 +268,6 @@ async fn run_binding_worker(
         let events_tx = events_tx.clone();
         let lib_id = lib_id.clone();
         let lib_name = lib_name.clone();
-        let reason = reason.to_string();
         async move {
             let _ = events_tx.send(ManagerEvent::StatusChanged {
                 library_id: lib_id.clone(),
@@ -284,11 +282,18 @@ async fn run_binding_worker(
                         library_id: lib_id.clone(),
                         status: BindingStatus::Synced { last_sync_ms },
                     });
-                    if summary.has_changes() || reason == "手动同步" {
+                    if summary.has_changes() || trigger == SyncTriggerKind::Manual {
                         let _ = events_tx.send(ManagerEvent::Log {
                             time_ms: now_ms(),
                             library_name: lib_name,
-                            message: format!("{reason}完成：{}", format_summary(&summary)),
+                            kind: ManagerLogKind::SyncCompleted {
+                                trigger,
+                                uploaded: summary.uploaded,
+                                downloaded: summary.downloaded,
+                                deleted_local: summary.deleted_local,
+                                deleted_remote: summary.deleted_remote,
+                                conflicts: summary.conflicts.len(),
+                            },
                             is_error: false,
                         });
                     }
@@ -296,13 +301,13 @@ async fn run_binding_worker(
                 Err(err) => {
                     let msg = format!("{err:#}");
                     let _ = events_tx.send(ManagerEvent::StatusChanged {
-                        library_id: lib_id,
+                        library_id: lib_id.clone(),
                         status: BindingStatus::Error(msg.clone()),
                     });
                     let _ = events_tx.send(ManagerEvent::Log {
                         time_ms: now_ms(),
                         library_name: lib_name,
-                        message: format!("同步失败：{msg}"),
+                        kind: ManagerLogKind::SyncFailed(msg),
                         is_error: true,
                     });
                 }
@@ -325,7 +330,7 @@ async fn run_binding_worker(
                     }
                     Trigger::Immediate => {
                         pending_local = false;
-                        run_sync("手动同步").await;
+                        run_sync(SyncTriggerKind::Manual).await;
                         // Drain any echo events generated by our own downloads during sync.
                         while trigger_rx.try_recv().is_ok() {}
                     }
@@ -333,17 +338,17 @@ async fn run_binding_worker(
             }
             Some(()) = ws_wake_rx.recv() => {
                 pending_local = false;
-                run_sync("远端推送同步").await;
+                run_sync(SyncTriggerKind::RemotePush).await;
                 while trigger_rx.try_recv().is_ok() {}
             }
             _ = &mut debounce_sleep, if pending_local => {
                 pending_local = false;
-                run_sync("本地变更同步").await;
+                run_sync(SyncTriggerKind::LocalChange).await;
                 while trigger_rx.try_recv().is_ok() {}
             }
             _ = poll_interval.tick() => {
                 if !pending_local {
-                    run_sync("定时检查").await;
+                    run_sync(SyncTriggerKind::Periodic).await;
                     while trigger_rx.try_recv().is_ok() {}
                 }
             }

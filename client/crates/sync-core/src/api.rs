@@ -161,6 +161,7 @@ pub struct ApiClient {
     transfer_http: Client,
     base_url: String,
     token: Option<String>,
+    accept_language: Option<String>,
 }
 
 impl ApiClient {
@@ -177,7 +178,25 @@ impl ApiClient {
             transfer_http,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
+            accept_language: None,
         })
+    }
+
+    pub fn with_language(mut self, lang: impl Into<String>) -> Self {
+        let l = lang.into();
+        self.accept_language = if l.trim().is_empty() { None } else { Some(l) };
+        self
+    }
+
+    fn is_zh(&self) -> bool {
+        self.accept_language
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase().starts_with("zh"))
+            .unwrap_or(false)
+    }
+
+    fn msg(&self, en: &'static str, zh: &'static str) -> &'static str {
+        if self.is_zh() { zh } else { en }
     }
 
     pub fn base_url(&self) -> &str {
@@ -193,6 +212,9 @@ impl ApiClient {
         if let Some(tok) = &self.token {
             r = r.bearer_auth(tok);
         }
+        if let Some(lang) = &self.accept_language {
+            r = r.header(reqwest::header::ACCEPT_LANGUAGE, lang);
+        }
         r
     }
 
@@ -202,6 +224,9 @@ impl ApiClient {
             .request(method, format!("{}{path}", self.base_url));
         if let Some(tok) = &self.token {
             r = r.bearer_auth(tok);
+        }
+        if let Some(lang) = &self.accept_language {
+            r = r.header(reqwest::header::ACCEPT_LANGUAGE, lang);
         }
         r
     }
@@ -222,7 +247,21 @@ impl ApiClient {
         device_id: &str,
         device_name: &str,
     ) -> Result<AuthResponse> {
-        let client = Self::new(base_url, None)?;
+        Self::login_with_lang(base_url, username, password, device_id, device_name, None).await
+    }
+
+    pub async fn login_with_lang(
+        base_url: &str,
+        username: &str,
+        password: &str,
+        device_id: &str,
+        device_name: &str,
+        accept_language: Option<&str>,
+    ) -> Result<AuthResponse> {
+        let mut client = Self::new(base_url, None)?;
+        if let Some(lang) = accept_language {
+            client = client.with_language(lang);
+        }
         let resp = client
             .req(Method::POST, "/v1/auth/login")
             .json(&serde_json::json!({
@@ -234,7 +273,7 @@ impl ApiClient {
             }))
             .send()
             .await
-            .context("连接服务器失败")?;
+            .context(client.msg("Failed to connect to server", "连接服务器失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -249,7 +288,31 @@ impl ApiClient {
         device_id: &str,
         device_name: &str,
     ) -> Result<AuthResponse> {
-        let client = Self::new(base_url, None)?;
+        Self::register_with_lang(
+            base_url,
+            username,
+            password,
+            display_name,
+            device_id,
+            device_name,
+            None,
+        )
+        .await
+    }
+
+    pub async fn register_with_lang(
+        base_url: &str,
+        username: &str,
+        password: &str,
+        display_name: &str,
+        device_id: &str,
+        device_name: &str,
+        accept_language: Option<&str>,
+    ) -> Result<AuthResponse> {
+        let mut client = Self::new(base_url, None)?;
+        if let Some(lang) = accept_language {
+            client = client.with_language(lang);
+        }
         let resp = client
             .req(Method::POST, "/v1/auth/register")
             .json(&serde_json::json!({
@@ -262,7 +325,7 @@ impl ApiClient {
             }))
             .send()
             .await
-            .context("连接服务器失败")?;
+            .context(client.msg("Failed to connect to server", "连接服务器失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -483,7 +546,7 @@ impl ApiClient {
             .query(&[("path", path)])
             .send()
             .await
-            .context("请求云端目录失败")?;
+            .context(self.msg("Failed to list remote directory", "请求云端目录失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -500,7 +563,7 @@ impl ApiClient {
             .json(&serde_json::json!({ "path": path, "recursive": recursive }))
             .send()
             .await
-            .context("创建云端目录失败")?;
+            .context(self.msg("Failed to create remote directory", "创建云端目录失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -523,7 +586,7 @@ impl ApiClient {
             .json(&serde_json::json!({ "from": from, "to": to, "overwrite": overwrite }))
             .send()
             .await
-            .context("重命名云端条目失败")?;
+            .context(self.msg("Failed to rename remote entry", "重命名云端条目失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -540,7 +603,7 @@ impl ApiClient {
             .query(&[("path", path)])
             .send()
             .await
-            .context("删除云端条目失败")?;
+            .context(self.msg("Failed to delete remote entry", "删除云端条目失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -557,14 +620,14 @@ impl ApiClient {
         if let Some(parent) = local_dest.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
-                .with_context(|| format!("创建本地目录失败: {}", parent.display()))?;
+                .with_context(|| format!("{}: {}", self.msg("Failed to create local directory", "创建本地目录失败"), parent.display()))?;
         }
         let resp = self
             .transfer_req(Method::GET, &format!("/v1/libraries/{library_id}/fs/file"))
             .query(&[("path", remote_path), ("download", "1")])
             .send()
             .await
-            .context("发起文件下载失败")?;
+            .context(self.msg("Failed to start file download", "发起文件下载失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -576,15 +639,19 @@ impl ApiClient {
         let write_res: Result<u64> = async {
             let mut file = tokio::fs::File::create(&tmp)
                 .await
-                .with_context(|| format!("创建临时文件失败: {}", tmp.display()))?;
+                .with_context(|| format!("{}: {}", self.msg("Failed to create temp file", "创建临时文件失败"), tmp.display()))?;
             let mut stream = resp.bytes_stream();
             let mut written = 0u64;
             while let Some(chunk) = stream.next().await {
-                let bytes = chunk.context("读取下载数据流失败")?;
-                file.write_all(&bytes).await.context("写入本地文件失败")?;
+                let bytes = chunk.context(self.msg("Failed to read download stream", "读取下载数据流失败"))?;
+                file.write_all(&bytes)
+                    .await
+                    .context(self.msg("Failed to write local file", "写入本地文件失败"))?;
                 written += bytes.len() as u64;
             }
-            file.flush().await.context("刷新本地文件缓冲失败")?;
+            file.flush()
+                .await
+                .context(self.msg("Failed to flush local file", "刷新本地文件缓冲失败"))?;
             Ok(written)
         }
         .await;
@@ -597,8 +664,13 @@ impl ApiClient {
                 }
                 if let Err(err) = tokio::fs::rename(&tmp, local_dest).await {
                     let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(err)
-                        .with_context(|| format!("保存文件失败: {}", local_dest.display()));
+                    return Err(err).with_context(|| {
+                        format!(
+                            "{}: {}",
+                            self.msg("Failed to save file", "保存文件失败"),
+                            local_dest.display()
+                        )
+                    });
                 }
                 Ok(written)
             }
@@ -622,7 +694,13 @@ impl ApiClient {
     {
         tokio::fs::create_dir_all(local_dest_dir)
             .await
-            .with_context(|| format!("创建本地目录失败: {}", local_dest_dir.display()))?;
+            .with_context(|| {
+                format!(
+                    "{}: {}",
+                    self.msg("Failed to create local directory", "创建本地目录失败"),
+                    local_dest_dir.display()
+                )
+            })?;
 
         let mut queue = VecDeque::new();
         queue.push_back((remote_dir.trim_matches('/').to_string(), local_dest_dir.to_path_buf()));
@@ -670,16 +748,32 @@ impl ApiClient {
 
         let meta = tokio::fs::metadata(local_path)
             .await
-            .with_context(|| format!("无法读取文件信息: {}", local_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "{}: {}",
+                    self.msg("Failed to read file metadata", "无法读取文件信息"),
+                    local_path.display()
+                )
+            })?;
         if !meta.is_file() {
-            bail!("目标不是普通文件: {}", local_path.display());
+            bail!(
+                "{}: {}",
+                self.msg("Target is not a regular file", "目标不是普通文件"),
+                local_path.display()
+            );
         }
         let size = meta.len();
 
         if size <= CHUNK_THRESHOLD {
             let bytes = tokio::fs::read(local_path)
                 .await
-                .with_context(|| format!("读取本地文件失败: {}", local_path.display()))?;
+                .with_context(|| {
+                    format!(
+                        "{}: {}",
+                        self.msg("Failed to read local file", "读取本地文件失败"),
+                        local_path.display()
+                    )
+                })?;
             let mut query = vec![("path", remote_path)];
             if create_parents {
                 query.push(("parents", "1"));
@@ -691,7 +785,7 @@ impl ApiClient {
                 .body(bytes)
                 .send()
                 .await
-                .context("上传文件失败")?;
+                .context(self.msg("Failed to upload file", "上传文件失败"))?;
             if !resp.status().is_success() {
                 return Err(Self::parse_error(resp).await);
             }
@@ -702,7 +796,13 @@ impl ApiClient {
         // upload only missing chunks + manifest, then commit with `POST /fs/file`.
         let mut file = tokio::fs::File::open(local_path)
             .await
-            .with_context(|| format!("打开本地文件失败: {}", local_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "{}: {}",
+                    self.msg("Failed to open local file", "打开本地文件失败"),
+                    local_path.display()
+                )
+            })?;
         let mut whole = BlobHasher::new();
         let mut chunk_shas = Vec::new();
         let mut offset_by_sha: HashMap<String, (u64, usize)> = HashMap::new();
@@ -761,7 +861,7 @@ impl ApiClient {
             }))
             .send()
             .await
-            .context("提交分块文件失败")?;
+            .context(self.msg("Failed to commit chunked file", "提交分块文件失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -780,7 +880,11 @@ impl ApiClient {
         F: FnMut(&str),
     {
         if !local_dir.is_dir() {
-            bail!("目标不是文件夹: {}", local_dir.display());
+            bail!(
+                "{}: {}",
+                self.msg("Target is not a directory", "目标不是文件夹"),
+                local_dir.display()
+            );
         }
         let remote_root = remote_dir.trim_matches('/').to_string();
         if !remote_root.is_empty() {
@@ -794,7 +898,13 @@ impl ApiClient {
         while let Some((cur_local, cur_remote)) = queue.pop_front() {
             let mut rd = tokio::fs::read_dir(&cur_local)
                 .await
-                .with_context(|| format!("读取本地目录失败: {}", cur_local.display()))?;
+                .with_context(|| {
+                    format!(
+                        "{}: {}",
+                        self.msg("Failed to read local directory", "读取本地目录失败"),
+                        cur_local.display()
+                    )
+                })?;
             let mut entries = Vec::new();
             while let Some(entry) = rd.next_entry().await? {
                 entries.push(entry);

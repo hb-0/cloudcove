@@ -3,13 +3,57 @@ import { encodeChunks, encodeCommit, encodeTree, objectSha } from "../src/object
 import { call, createLib, enc, putObj, registerAndLogin } from "./helpers";
 
 describe("Drive file API, Range downloads, chunked large files & Web UI", () => {
-  it("serves the built-in Web Drive UI with CSP nonce", async () => {
+  it("serves the built-in Web Drive UI with CSP nonce and browser language matching", async () => {
+    // Default (no Accept-Language) -> English
     const r = await call(null, "GET", "/");
     expect(r.status).toBe(200);
     expect(r.headers.get("Content-Type")).toContain("text/html");
     expect(r.headers.get("Content-Security-Policy")).toContain("script-src 'nonce-");
-    const html = await r.text();
-    expect(html).toContain("CloudCove 网盘");
+    expect(r.headers.get("Vary")).toContain("Accept-Language");
+    const htmlEn = await r.text();
+    expect(htmlEn).toContain('<html lang="en">');
+    expect(htmlEn).toContain("<title>CloudCove Drive</title>");
+    expect(htmlEn).toContain('id="btnLangAuth"');
+    expect(htmlEn).toContain('id="btnLangApp"');
+
+    // Chinese Accept-Language -> Simplified Chinese
+    const rZh = await call(null, "GET", "/", undefined, { "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" });
+    const htmlZh = await rZh.text();
+    expect(htmlZh).toContain('<html lang="zh-CN">');
+    expect(htmlZh).toContain("<title>CloudCove 网盘</title>");
+
+    // Unsupported language -> falls back to English
+    const rJa = await call(null, "GET", "/", undefined, { "Accept-Language": "ja-JP,fr;q=0.8" });
+    const htmlJa = await rJa.text();
+    expect(htmlJa).toContain('<html lang="en">');
+    expect(htmlJa).toContain("<title>CloudCove Drive</title>");
+
+    // Explicit cookie overrides Accept-Language
+    const rCookie = await call(null, "GET", "/", undefined, {
+      "Accept-Language": "en-US,en;q=0.9",
+      Cookie: "cloudcove_lang=zh",
+    });
+    const htmlCookie = await rCookie.text();
+    expect(htmlCookie).toContain('<html lang="zh-CN">');
+
+    // API error messages also localize according to Accept-Language (default English)
+    const errEn = (await (
+      await call(null, "POST", "/v1/auth/login", { username: "nobody", password: "wrongpassword" })
+    ).json()) as any;
+    expect(errEn.error.code).toBe("unauthorized");
+    expect(errEn.error.message).toBe("Invalid username or password");
+
+    const errZh = (await (
+      await call(
+        null,
+        "POST",
+        "/v1/auth/login",
+        { username: "nobody", password: "wrongpassword" },
+        { "Accept-Language": "zh-CN" },
+      )
+    ).json()) as any;
+    expect(errZh.error.code).toBe("unauthorized");
+    expect(errZh.error.message).toBe("用户名或密码错误");
   });
 
   it("uploads, lists, moves, copies, downloads with ETag/Range, and deletes files", async () => {
