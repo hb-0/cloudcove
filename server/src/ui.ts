@@ -102,7 +102,7 @@ code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;wo
   <div class="auth-card">
     <h1>CloudCove</h1>
     <p class="muted" id="authHint"></p>
-    <div class="tabs">
+    <div class="tabs" id="authTabs">
       <button id="tabLogin" class="active" type="button" data-i18n="tabLogin"></button>
       <button id="tabReg" type="button" data-i18n="tabReg"></button>
     </div>
@@ -1044,7 +1044,7 @@ async function loadApp() {
     $("authHint").textContent = t("authHintBootstrap");
     setAuthMode("register");
   } else if (state.status?.signup === "closed") {
-    $("tabReg").classList.add("hidden");
+    $("authTabs").classList.add("hidden");
   }
   try {
     await loadApp();
