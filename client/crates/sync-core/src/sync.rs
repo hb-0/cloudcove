@@ -696,6 +696,41 @@ pub async fn sync_once(
             to_download.push((c.orig_path.clone(), c.remote_file.clone()));
         }
 
+        if let Some(counter) = api.transfer_counter() {
+            let download_need: u64 = to_download
+                .iter()
+                .filter(|(_, f)| f.chunks.is_some() || !obj_cache.contains_key(&f.sha))
+                .map(|(_, f)| f.size)
+                .sum();
+            let upload_need: u64 = if plan.need_push {
+                plan.final_files
+                    .iter()
+                    .filter(|(rel, f)| {
+                        !remote_snap
+                            .files
+                            .get(*rel)
+                            .is_some_and(|rf| rf.sha == f.sha && rf.chunks == f.chunks)
+                    })
+                    .map(|(_, f)| f.size)
+                    .sum()
+            } else {
+                0
+            };
+            let download_targets: HashSet<String> =
+                to_download.iter().map(|(rel, _)| rel.clone()).collect();
+            let mut known_local_sizes: HashMap<String, u64> = local_scan
+                .files
+                .iter()
+                .map(|(rel, lf)| (rel.clone(), lf.entry.size))
+                .collect();
+            for c in &plan.conflicts {
+                if let Some(f) = plan.final_files.get(&c.copy_path) {
+                    known_local_sizes.insert(c.copy_path.clone(), f.size);
+                }
+            }
+            counter.set_pass_plan(upload_need, download_need, download_targets, known_local_sizes);
+        }
+
         // Batch-prefetch small unchunked blobs not already in cache.
         let prefetch: Vec<String> = to_download
             .iter()
@@ -752,8 +787,8 @@ pub async fn sync_once(
             // Collect candidate objects to check via /v1/objects/missing.
             let mut candidate_shas: Vec<String> = Vec::new();
             let mut small_payloads: HashMap<String, (Kind, Vec<u8>)> = HashMap::new();
-            // Maps blob sha -> (abs_path, optional (offset, len) for chunked blobs)
-            let mut file_blob_sources: HashMap<String, (PathBuf, Option<(u64, usize)>)> = HashMap::new();
+            // Maps blob sha -> (abs_path, size_bytes, optional (offset, len) for chunked blobs)
+            let mut file_blob_sources: HashMap<String, (PathBuf, u64, Option<(u64, usize)>)> = HashMap::new();
 
             for (sha, bytes) in tree_objs {
                 candidate_shas.push(sha.clone());
@@ -801,17 +836,34 @@ pub async fn sync_once(
                         candidate_shas.push(csha.clone());
                         let offset = (idx as u64) * (csize as u64);
                         let len = ((manifest.size - offset).min(csize as u64)) as usize;
-                        file_blob_sources.insert(csha.clone(), (abs.clone(), Some((offset, len))));
+                        file_blob_sources
+                            .insert(csha.clone(), (abs.clone(), len as u64, Some((offset, len))));
                     }
                 } else {
                     candidate_shas.push(f.sha.clone());
-                    file_blob_sources.insert(f.sha.clone(), (abs, None));
+                    file_blob_sources.insert(f.sha.clone(), (abs, f.size, None));
                 }
             }
 
             candidate_shas.sort();
             candidate_shas.dedup();
             let missing = api.missing_objects(&candidate_shas).await?;
+
+            if let Some(counter) = api.transfer_counter() {
+                let exact_upload: u64 = missing
+                    .iter()
+                    .map(|sha| {
+                        if let Some((_, bytes)) = small_payloads.get(sha) {
+                            bytes.len() as u64
+                        } else if let Some((_, size, _)) = file_blob_sources.get(sha) {
+                            *size
+                        } else {
+                            0
+                        }
+                    })
+                    .sum();
+                counter.set_pass_upload_exact(exact_upload);
+            }
 
             // Prepare objects to upload; if everything fits in one framed /commit request, do it in 1 RTT!
             let mut single_frame: Vec<(String, Kind, Vec<u8>)> = Vec::new();
@@ -918,12 +970,12 @@ pub async fn sync_once(
 fn load_upload_object(
     sha: &str,
     small: &HashMap<String, (Kind, Vec<u8>)>,
-    files: &HashMap<String, (PathBuf, Option<(u64, usize)>)>,
+    files: &HashMap<String, (PathBuf, u64, Option<(u64, usize)>)>,
 ) -> Result<(Kind, Vec<u8>)> {
     if let Some((kind, bytes)) = small.get(sha) {
         return Ok((*kind, bytes.clone()));
     }
-    let Some((path, slice)) = files.get(sha) else {
+    let Some((path, _, slice)) = files.get(sha) else {
         bail!("找不到待上传对象 {sha} 的本地来源");
     };
     let bytes = match slice {

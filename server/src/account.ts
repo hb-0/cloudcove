@@ -87,6 +87,21 @@ export interface TreeEntry {
   mtime: number;
 }
 
+export interface SearchHit {
+  path: string;
+  name: string;
+  kind: "file" | "dir";
+  sha: string;
+  size?: number;
+  mtime?: number;
+  chunks?: string;
+}
+
+export interface SearchResult {
+  items: SearchHit[];
+  truncated: boolean;
+}
+
 export type TreeMutation =
   | { op: "put_file"; path: string[]; item: Omit<Item, "name">; createParents?: boolean }
   | { op: "mkdir"; path: string[]; recursive?: boolean }
@@ -392,6 +407,66 @@ export class Account extends DurableObject<Env> {
     };
     walk(segments, resolved.items, maxDepth);
     return out;
+  }
+
+  /**
+   * Case-insensitive substring search by entry name across a directory subtree
+   * inside this Account DO (zero external R2/network I/O).
+   */
+  searchTree(
+    headCommit: string | null,
+    segments: string[],
+    query: string,
+    limit = 200,
+    maxVisited = 10_000,
+  ): SearchResult | null {
+    const resolved = this.resolve(headCommit, segments);
+    if (!resolved || resolved.kind !== "dir") return null;
+    const needle = query.trim().toLowerCase();
+    if (!needle) return { items: [], truncated: false };
+
+    const cap = Math.min(500, Math.max(1, limit));
+    const items: SearchHit[] = [];
+    let visited = 0;
+    let truncated = false;
+
+    const basePrefix = segments.join("/");
+    const queue: Array<{ prefix: string; entries: Item[] | null; sha?: string }> = [
+      { prefix: basePrefix, entries: resolved.items },
+    ];
+    let headIdx = 0;
+
+    while (headIdx < queue.length) {
+      const cur = queue[headIdx++];
+      const entries = cur.entries ?? this.readTree(cur.sha!);
+      for (const it of entries) {
+        visited++;
+        if (visited > maxVisited) {
+          truncated = true;
+          return { items, truncated };
+        }
+        const fullPath = cur.prefix ? `${cur.prefix}/${it.name}` : it.name;
+        if (it.name.toLowerCase().includes(needle)) {
+          if (items.length >= cap) {
+            truncated = true;
+            return { items, truncated };
+          }
+          items.push({
+            path: fullPath,
+            name: it.name,
+            kind: it.kind,
+            sha: it.sha,
+            ...(it.size !== undefined ? { size: it.size } : {}),
+            mtime: it.mtime ?? resolved.mtime,
+            ...(it.chunks ? { chunks: it.chunks } : {}),
+          });
+        }
+        if (it.kind === "dir") {
+          queue.push({ prefix: fullPath, entries: null, sha: it.sha });
+        }
+      }
+    }
+    return { items, truncated };
   }
 
   /**

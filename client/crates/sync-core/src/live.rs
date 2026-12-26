@@ -4,6 +4,8 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -33,8 +35,10 @@ pub async fn run_live_listener(
     token: String,
     library_id: String,
     notify_tx: mpsc::UnboundedSender<()>,
+    connected: Arc<AtomicBool>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    connected.store(false, Ordering::Relaxed);
     let Some(url) = ws_url(&base_url, &library_id) else {
         return;
     };
@@ -63,6 +67,7 @@ pub async fn run_live_listener(
         };
 
         if let Ok((ws_stream, _)) = connect {
+            connected.store(true, Ordering::Relaxed);
             backoff = Duration::from_secs(2);
             let (mut write, mut read) = ws_stream.split();
             let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
@@ -71,6 +76,7 @@ pub async fn run_live_listener(
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
+                        connected.store(false, Ordering::Relaxed);
                         let _ = write.close().await;
                         return;
                     }
@@ -104,6 +110,7 @@ pub async fn run_live_listener(
                     }
                 }
             }
+            connected.store(false, Ordering::Relaxed);
         }
 
         tokio::select! {

@@ -5,13 +5,16 @@
 use crate::i18n::Lang;
 use crate::input::{InputEvent, TextInput};
 use cloudcove_sync_core::api::{
-    ApiClient, LibraryInfo, MeResponse, join_remote_path, parent_remote_path, unique_local_path,
+    ApiClient, LibraryInfo, MeResponse, SearchItem, join_remote_path, parent_remote_path,
+    unique_local_path,
 };
 use cloudcove_sync_core::config::{
     AccountConfig, AppConfig, SyncBinding, SyncMode, SyncState, default_device_name, new_device_id,
 };
-use cloudcove_sync_core::manager::{BindingStatus, ManagerEvent, ManagerLogKind, SyncManager};
-use cloudcove_sync_core::objects::{Item, ItemKind, valid_name};
+use cloudcove_sync_core::manager::{
+    BindingStatus, ManagerEvent, ManagerLogKind, SyncManager, TransferStats,
+};
+use cloudcove_sync_core::objects::{ItemKind, valid_name};
 use cloudcove_sync_core::sync::now_ms;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -38,7 +41,9 @@ struct LogItem {
 struct CloudBrowserState {
     library: LibraryInfo,
     path: String,
-    items: Vec<Item>,
+    items: Vec<SearchItem>,
+    search_query: Option<String>,
+    search_truncated: bool,
     loading: bool,
     error: Option<String>,
     busy_text: Option<String>,
@@ -75,6 +80,12 @@ impl DownloadTarget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameDialogKind {
+    CreateLibrary,
+    CreateFolder,
+}
+
 #[derive(Clone, Debug)]
 struct DownloadDialogState {
     target: Option<DownloadTarget>,
@@ -103,14 +114,15 @@ pub struct CloudCoveApp {
     statuses: HashMap<String, BindingStatus>,
     global_paused: bool,
     loading_libs: bool,
-    new_lib_input: Entity<TextInput>,
     logs: Vec<LogItem>,
     toast: Option<String>,
 
-    // Cloud file browser & download dialog state
+    // Cloud file browser & modal dialog state
     browser: Option<CloudBrowserState>,
-    mkdir_input: Entity<TextInput>,
+    search_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
+    name_dialog: Option<NameDialogKind>,
+    name_dialog_input: Entity<TextInput>,
     download_dialog: Option<DownloadDialogState>,
 }
 
@@ -126,6 +138,59 @@ fn fmt_bytes(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{val:.1} {}", UNITS[i])
+    }
+}
+
+fn fmt_speed(bps: u64) -> String {
+    format!("{}/s", fmt_bytes(bps))
+}
+
+fn format_syncing_badge(lang: Lang, stats: TransferStats) -> String {
+    let mut parts = Vec::new();
+    if stats.upload_bps > 0 {
+        parts.push(format!("↑ {}", fmt_speed(stats.upload_bps)));
+    }
+    if stats.download_bps > 0 {
+        parts.push(format!("↓ {}", fmt_speed(stats.download_bps)));
+    }
+    if let Some(pct) = stats.progress_percent() {
+        parts.push(format!("{pct}%"));
+    }
+    if parts.is_empty() {
+        lang.t("Syncing...", "正在同步...").to_string()
+    } else {
+        format!("{} · {}", lang.t("Syncing", "同步中"), parts.join(" · "))
+    }
+}
+
+fn format_global_speed(statuses: &HashMap<String, BindingStatus>) -> Option<String> {
+    let mut up = 0u64;
+    let mut down = 0u64;
+    let mut done = 0u64;
+    let mut total = 0u64;
+    for st in statuses.values() {
+        if let BindingStatus::Syncing(s) = st {
+            up = up.saturating_add(s.upload_bps);
+            down = down.saturating_add(s.download_bps);
+            done = done.saturating_add(s.transferred_bytes());
+            total = total.saturating_add(s.total_bytes);
+        }
+    }
+    let mut parts = Vec::new();
+    if up > 0 {
+        parts.push(format!("↑ {}", fmt_speed(up)));
+    }
+    if down > 0 {
+        parts.push(format!("↓ {}", fmt_speed(down)));
+    }
+    if total > 0 {
+        let pct = (((done as f64 / total as f64) * 100.0).round() as u64).min(100);
+        parts.push(format!("{pct}%"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("  "))
     }
 }
 
@@ -171,14 +236,8 @@ impl CloudCoveApp {
         let server_input = cx.new(|cx| TextInput::new("http://localhost:8787", false, cx).with_value(default_server));
         let user_input = cx.new(|cx| TextInput::new(lang.t("Username", "用户名"), false, cx));
         let pass_input = cx.new(|cx| TextInput::new(lang.t("Password (at least 6 chars)", "密码（至少 6 位）"), true, cx));
-        let new_lib_input = cx.new(|cx| {
-            TextInput::new(
-                lang.t("New library name (e.g. Work Docs)", "输入新资料库名称（例如：工作文档）"),
-                false,
-                cx,
-            )
-        });
-        let mkdir_input = cx.new(|cx| TextInput::new(lang.t("New cloud folder name", "新建云端文件夹名称"), false, cx));
+        let name_dialog_input = cx.new(|cx| TextInput::new(lang.t("Enter name", "输入名称"), false, cx));
+        let search_input = cx.new(|cx| TextInput::new(lang.t("Search files...", "搜索文件名..."), false, cx));
         let rename_input = cx.new(|cx| TextInput::new(lang.t("Enter new name", "输入新名称"), false, cx));
 
         // Wire Tab & Enter between login form fields
@@ -211,16 +270,16 @@ impl CloudCoveApp {
         })
         .detach();
 
-        cx.subscribe_in(&new_lib_input, window, |this, _, ev: &InputEvent, _window, cx| {
+        cx.subscribe_in(&name_dialog_input, window, |this, _, ev: &InputEvent, _window, cx| {
             if *ev == InputEvent::Submit {
-                this.create_library(cx);
+                this.submit_name_dialog(cx);
             }
         })
         .detach();
 
-        cx.subscribe_in(&mkdir_input, window, |this, _, ev: &InputEvent, _window, cx| {
+        cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _window, cx| {
             if *ev == InputEvent::Submit {
-                this.create_remote_folder(cx);
+                this.submit_browser_search(cx);
             }
         })
         .detach();
@@ -249,12 +308,13 @@ impl CloudCoveApp {
             statuses: HashMap::new(),
             global_paused: false,
             loading_libs: false,
-            new_lib_input,
             logs: Vec::new(),
             toast: None,
             browser: None,
-            mkdir_input,
+            search_input,
             rename_input,
+            name_dialog: None,
+            name_dialog_input,
             download_dialog: None,
         };
 
@@ -368,14 +428,16 @@ impl CloudCoveApp {
         self.pass_input.update(cx, |inp, cx| {
             inp.set_placeholder(lang.t("Password (at least 6 chars)", "密码（至少 6 位）"), cx)
         });
-        self.new_lib_input.update(cx, |inp, cx| {
-            inp.set_placeholder(
-                lang.t("New library name (e.g. Work Docs)", "输入新资料库名称（例如：工作文档）"),
-                cx,
-            )
-        });
-        self.mkdir_input.update(cx, |inp, cx| {
-            inp.set_placeholder(lang.t("New cloud folder name", "新建云端文件夹名称"), cx)
+        let name_placeholder = match self.name_dialog {
+            Some(NameDialogKind::CreateFolder) => {
+                lang.t("New cloud folder name", "输入新建云端文件夹名称")
+            }
+            _ => lang.t("e.g. Work Docs, Photos", "例如：工作文档、照片备份"),
+        };
+        self.name_dialog_input
+            .update(cx, |inp, cx| inp.set_placeholder(name_placeholder, cx));
+        self.search_input.update(cx, |inp, cx| {
+            inp.set_placeholder(lang.t("Search files...", "搜索文件名..."), cx)
         });
         self.rename_input.update(cx, |inp, cx| {
             inp.set_placeholder(lang.t("Enter new name", "输入新名称"), cx)
@@ -530,6 +592,7 @@ impl CloudCoveApp {
         self.libraries.clear();
         self.statuses.clear();
         self.browser = None;
+        self.name_dialog = None;
         self.download_dialog = None;
         cx.notify();
     }
@@ -597,14 +660,60 @@ impl CloudCoveApp {
         .detach();
     }
 
+    fn open_name_dialog(
+        &mut self,
+        kind: NameDialogKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang;
+        let placeholder = match kind {
+            NameDialogKind::CreateLibrary => {
+                lang.t("e.g. Work Docs, Photos", "例如：工作文档、照片备份")
+            }
+            NameDialogKind::CreateFolder => {
+                lang.t("New cloud folder name", "输入新建云端文件夹名称")
+            }
+        };
+        self.name_dialog_input.update(cx, |inp, cx| {
+            inp.clear(cx);
+            inp.set_placeholder(placeholder, cx);
+        });
+        self.name_dialog = Some(kind);
+        let focus = self.name_dialog_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn submit_name_dialog(&mut self, cx: &mut Context<Self>) {
+        match self.name_dialog {
+            Some(NameDialogKind::CreateLibrary) => self.create_library(cx),
+            Some(NameDialogKind::CreateFolder) => self.create_remote_folder(cx),
+            None => {}
+        }
+    }
+
     fn create_library(&mut self, cx: &mut Context<Self>) {
-        let name = self.new_lib_input.read(cx).text().trim().to_string();
+        let name = self.name_dialog_input.read(cx).text().trim().to_string();
         if name.is_empty() {
+            let msg = self.lang.t("Please enter a library name", "请输入资料库名称");
+            self.push_toast(msg, cx);
+            return;
+        }
+        if !valid_name(&name) {
+            let msg = self.lang.t(
+                "Invalid library name (cannot contain / \\ or illegal characters)",
+                "资料库名称不合法（不能包含 / \\ 等非法字符）",
+            );
+            self.push_toast(msg, cx);
             return;
         }
         let Some(api) = self.current_api() else {
             return;
         };
+        self.name_dialog = None;
+        self.name_dialog_input.update(cx, |inp, cx| inp.clear(cx));
+        cx.notify();
 
         let (tx, rx) = async_channel::bounded(1);
         let n = name.clone();
@@ -618,7 +727,6 @@ impl CloudCoveApp {
             };
             let _ = this.update(cx, |app, cx| match res {
                 Ok(lib) => {
-                    app.new_lib_input.update(cx, |inp, cx| inp.clear(cx));
                     app.libraries.push(lib);
                     let msg = match app.lang {
                         Lang::En => format!("Created library \"{name}\""),
@@ -727,12 +835,15 @@ impl CloudCoveApp {
     // ---- Cloud file browser actions ----
 
     fn open_cloud_browser(&mut self, lib: LibraryInfo, cx: &mut Context<Self>) {
-        self.mkdir_input.update(cx, |inp, cx| inp.clear(cx));
+        self.name_dialog = None;
+        self.search_input.update(cx, |inp, cx| inp.clear(cx));
         self.rename_input.update(cx, |inp, cx| inp.clear(cx));
         self.browser = Some(CloudBrowserState {
             library: lib,
             path: String::new(),
             items: Vec::new(),
+            search_query: None,
+            search_truncated: false,
             loading: true,
             error: None,
             busy_text: None,
@@ -745,6 +856,8 @@ impl CloudCoveApp {
 
     fn close_cloud_browser(&mut self, cx: &mut Context<Self>) {
         self.browser = None;
+        self.name_dialog = None;
+        self.search_input.update(cx, |inp, cx| inp.clear(cx));
         self.refresh_account_and_libs(cx);
         cx.notify();
     }
@@ -752,6 +865,33 @@ impl CloudCoveApp {
     fn navigate_browser_path(&mut self, path: String, cx: &mut Context<Self>) {
         if let Some(browser) = self.browser.as_mut() {
             browser.path = path;
+            browser.search_query = None;
+            browser.search_truncated = false;
+            browser.renaming_path = None;
+            browser.confirm_delete = None;
+            browser.error = None;
+        }
+        self.search_input.update(cx, |inp, cx| inp.clear(cx));
+        self.refresh_browser_dir(cx);
+    }
+
+    fn submit_browser_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.search_input.read(cx).text().trim().to_string();
+        if let Some(browser) = self.browser.as_mut() {
+            browser.search_query = if q.is_empty() { None } else { Some(q) };
+            browser.search_truncated = false;
+            browser.renaming_path = None;
+            browser.confirm_delete = None;
+            browser.error = None;
+        }
+        self.refresh_browser_dir(cx);
+    }
+
+    fn clear_browser_search(&mut self, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |inp, cx| inp.clear(cx));
+        if let Some(browser) = self.browser.as_mut() {
+            browser.search_query = None;
+            browser.search_truncated = false;
             browser.renaming_path = None;
             browser.confirm_delete = None;
             browser.error = None;
@@ -768,15 +908,39 @@ impl CloudCoveApp {
         };
         let lib_id = browser.library.id.clone();
         let req_path = browser.path.clone();
+        let req_query = browser.search_query.clone();
         browser.loading = true;
         browser.error = None;
         cx.notify();
 
-        let (tx, rx) = async_channel::bounded(1);
+        let (tx, rx) = async_channel::bounded::<anyhow::Result<(Vec<SearchItem>, bool)>>(1);
         let lid = lib_id.clone();
         let p = req_path.clone();
+        let q = req_query.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(api.list_dir(&lid, &p).await).await;
+            let res = match q {
+                Some(query) => api
+                    .search_entries(&lid, &p, &query, 200)
+                    .await
+                    .map(|r| (r.items, r.truncated)),
+                None => api.list_dir(&lid, &p).await.map(|r| {
+                    let items = r
+                        .items
+                        .into_iter()
+                        .map(|it| SearchItem {
+                            path: join_remote_path(&p, &it.name),
+                            name: it.name,
+                            kind: it.kind,
+                            sha: it.sha,
+                            size: it.size,
+                            mtime: it.mtime,
+                            chunks: it.chunks,
+                        })
+                        .collect();
+                    (items, false)
+                }),
+            };
+            let _ = tx.send(res).await;
         });
 
         cx.spawn(async move |this, cx| {
@@ -787,23 +951,27 @@ impl CloudCoveApp {
                 let Some(browser) = app.browser.as_mut() else {
                     return;
                 };
-                if browser.library.id != lib_id || browser.path != req_path {
+                if browser.library.id != lib_id
+                    || browser.path != req_path
+                    || browser.search_query != req_query
+                {
                     return;
                 }
                 browser.loading = false;
                 match res {
-                    Ok(mut listing) => {
-                        listing.items.sort_by(|a, b| {
+                    Ok((mut items, truncated)) => {
+                        items.sort_by(|a, b| {
                             let dir_ord = (b.kind == ItemKind::Dir).cmp(&(a.kind == ItemKind::Dir));
-                            dir_ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                            dir_ord.then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
                         });
-                        browser.items = listing.items;
+                        browser.items = items;
+                        browser.search_truncated = truncated;
                     }
                     Err(err) => {
                         let lang = app.lang;
                         browser.error = Some(match lang {
-                            Lang::En => format!("Failed to load cloud directory: {err:#}"),
-                            Lang::Zh => format!("加载云端目录失败：{err:#}"),
+                            Lang::En => format!("Failed to load cloud files: {err:#}"),
+                            Lang::Zh => format!("加载云端文件失败：{err:#}"),
                         });
                     }
                 }
@@ -814,8 +982,10 @@ impl CloudCoveApp {
     }
 
     fn create_remote_folder(&mut self, cx: &mut Context<Self>) {
-        let name = self.mkdir_input.read(cx).text().trim().to_string();
+        let name = self.name_dialog_input.read(cx).text().trim().to_string();
         if name.is_empty() {
+            let msg = self.lang.t("Please enter a folder name", "请输入文件夹名称");
+            self.push_toast(msg, cx);
             return;
         }
         if !valid_name(&name) {
@@ -848,12 +1018,15 @@ impl CloudCoveApp {
             Lang::En => format!("Creating folder \"{name}\"..."),
             Lang::Zh => format!("正在新建文件夹「{name}」..."),
         });
+        self.name_dialog = None;
+        self.name_dialog_input.update(cx, |inp, cx| inp.clear(cx));
         cx.notify();
 
         let (tx, rx) = async_channel::bounded(1);
         let t = target.clone();
+        let lib_id_bg = lib_id.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(api.create_dir(&lib_id, &t, false).await).await;
+            let _ = tx.send(api.create_dir(&lib_id_bg, &t, false).await).await;
         });
 
         cx.spawn(async move |this, cx| {
@@ -866,7 +1039,6 @@ impl CloudCoveApp {
                 }
                 match res {
                     Ok(_) => {
-                        app.mkdir_input.update(cx, |inp, cx| inp.clear(cx));
                         let (log_msg, toast_msg) = match app.lang {
                             Lang::En => (
                                 format!("Created cloud folder: {target}"),
@@ -880,6 +1052,7 @@ impl CloudCoveApp {
                         app.append_log(&lib_name, log_msg, false);
                         app.push_toast(toast_msg, cx);
                         app.refresh_browser_dir(cx);
+                        app.manager.trigger_now(&lib_id);
                     }
                     Err(err) => {
                         let msg = match app.lang {
@@ -960,8 +1133,9 @@ impl CloudCoveApp {
         let (tx, rx) = async_channel::bounded(1);
         let f = from_path.clone();
         let t = to_path.clone();
+        let lib_id_bg = lib_id.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(api.rename_entry(&lib_id, &f, &t, false).await).await;
+            let _ = tx.send(api.rename_entry(&lib_id_bg, &f, &t, false).await).await;
         });
 
         cx.spawn(async move |this, cx| {
@@ -991,6 +1165,7 @@ impl CloudCoveApp {
                         app.append_log(&lib_name, log_msg, false);
                         app.push_toast(toast_msg, cx);
                         app.refresh_browser_dir(cx);
+                        app.manager.trigger_now(&lib_id);
                     }
                     Err(err) => {
                         let msg = match app.lang {
@@ -1034,8 +1209,9 @@ impl CloudCoveApp {
 
         let (tx, rx) = async_channel::bounded(1);
         let target = full_path.clone();
+        let lib_id_bg = lib_id.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(api.delete_entry(&lib_id, &target).await).await;
+            let _ = tx.send(api.delete_entry(&lib_id_bg, &target).await).await;
         });
 
         cx.spawn(async move |this, cx| {
@@ -1062,6 +1238,7 @@ impl CloudCoveApp {
                         app.push_toast(toast_msg, cx);
                         app.refresh_browser_dir(cx);
                         app.refresh_account_and_libs(cx);
+                        app.manager.trigger_now(&lib_id);
                     }
                     Err(err) => {
                         let msg = match app.lang {
@@ -1165,6 +1342,7 @@ impl CloudCoveApp {
         let (tx, rx) = async_channel::unbounded::<UploadMsg>();
         let tx_bg = tx.clone();
         let remote_dir_bg = remote_dir.clone();
+        let lib_id_bg = lib_id.clone();
         self.rt.spawn(async move {
             let res: anyhow::Result<usize> = async {
                 let mut total_files = 0usize;
@@ -1191,7 +1369,7 @@ impl CloudCoveApp {
                             }))
                             .await;
                         let n = api
-                            .upload_dir(&lib_id, &target, &local_path, |rel| {
+                            .upload_dir(&lib_id_bg, &target, &local_path, |rel| {
                                 let _ = tx_bg.try_send(UploadMsg::Progress(match lang {
                                     Lang::En => format!("Uploading {rel}..."),
                                     Lang::Zh => format!("正在上传 {rel}..."),
@@ -1206,7 +1384,7 @@ impl CloudCoveApp {
                                 Lang::Zh => format!("正在上传 {name} ({}/{count})...", idx + 1),
                             }))
                             .await;
-                        api.upload_file(&lib_id, &target, &local_path, true).await?;
+                        api.upload_file(&lib_id_bg, &target, &local_path, true).await?;
                         total_files += 1;
                     }
                 }
@@ -1251,6 +1429,7 @@ impl CloudCoveApp {
                                     app.push_toast(toast_msg, cx);
                                     app.refresh_browser_dir(cx);
                                     app.refresh_account_and_libs(cx);
+                                    app.manager.trigger_now(&lib_id);
                                 }
                                 Err(err) => {
                                     let text = match app.lang {
@@ -1690,14 +1869,12 @@ impl CloudCoveApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .w(px(380.))
-                                .child(self.new_lib_input.clone())
                                 .child(action_btn(
                                     "btn-create-lib",
                                     lang.t("+ New Library", "+ 新建资料库"),
                                     true,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.create_library(cx);
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_name_dialog(NameDialogKind::CreateLibrary, window, cx);
                                     }),
                                 )),
                         )
@@ -1756,8 +1933,8 @@ impl CloudCoveApp {
                                     lang.t("Loading cloud libraries...", "正在加载云端资料库...")
                                 } else {
                                     lang.t(
-                                        "No libraries yet — enter a name above to create one",
-                                        "暂无资料库，请在上方输入名称创建一个资料库",
+                                        "No libraries yet — click \"+ New Library\" above to create one",
+                                        "暂无资料库，点击上方「+ 新建资料库」创建一个资料库",
                                     )
                                 })
                                 .into_any_element()
@@ -1767,6 +1944,8 @@ impl CloudCoveApp {
                 )
                 .into_any_element()
         };
+
+        let global_speed = format_global_speed(&self.statuses);
 
         div()
             .size_full()
@@ -1800,6 +1979,9 @@ impl CloudCoveApp {
                             .flex()
                             .items_center()
                             .gap(px(10.))
+                            .when_some(global_speed, |el, speed| {
+                                el.child(badge(&speed, rgb(0xeff6ff), rgb(0x1d4ed8)))
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -1940,6 +2122,10 @@ impl CloudCoveApp {
                             }),
                     ),
             )
+            // Create library / folder modal dialog
+            .when_some(self.name_dialog, |el, kind| {
+                el.child(self.render_name_dialog(kind, cx))
+            })
             // Download directory modal dialog
             .when_some(self.download_dialog.clone(), |el, dlg| {
                 el.child(self.render_download_dialog(dlg, cx))
@@ -2031,6 +2217,8 @@ impl CloudCoveApp {
             (None, Lang::Zh) => "下载目录：每次询问".to_string(),
         };
 
+        let is_searching = browser.search_query.is_some();
+
         // Build file/folder rows
         let rows: Vec<AnyElement> = browser
             .items
@@ -2038,7 +2226,8 @@ impl CloudCoveApp {
             .enumerate()
             .map(|(idx, item)| {
                 let is_dir = item.kind == ItemKind::Dir;
-                let full_path = join_remote_path(&cur_path, &item.name);
+                let full_path = item.path.clone();
+                let item_parent = parent_remote_path(&full_path);
                 let is_renaming = browser.renaming_path.as_deref() == Some(full_path.as_str());
                 let is_confirm_del = browser
                     .confirm_delete
@@ -2061,16 +2250,37 @@ impl CloudCoveApp {
                         .id(SharedString::from(format!("row-name-{idx}")))
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(13.5))
-                        .font_weight(if is_dir {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_dir { rgb(0x1d4ed8) } else { rgb(0x1f2329) })
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
                         .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(label);
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(if is_dir {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_dir { rgb(0x1d4ed8) } else { rgb(0x1f2329) })
+                                .whitespace_nowrap()
+                                .child(label),
+                        )
+                        .when(is_searching, |el| {
+                            let loc = if item_parent.is_empty() {
+                                "/".to_string()
+                            } else {
+                                format!("/{item_parent}")
+                            };
+                            el.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(0x98a2b3))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(loc),
+                            )
+                        });
                     if is_dir {
                         el = el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                             this.navigate_browser_path(nav_path.clone(), cx);
@@ -2293,7 +2503,7 @@ impl CloudCoveApp {
                             }),
                     ),
             )
-            // Browser action toolbar: mkdir + upload file/folder + reveal last download
+            // Browser action toolbar: mkdir + search + upload file/folder + reveal last download
             .child(
                 div()
                     .px(px(20.))
@@ -2307,11 +2517,18 @@ impl CloudCoveApp {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .w(px(330.))
-                            .child(self.mkdir_input.clone())
-                            .child(action_btn("btn-mkdir", lang.t("+ New Folder", "+ 新建文件夹"), false, cx.listener(|this, _, _, cx| {
-                                this.create_remote_folder(cx);
-                            }))),
+                            .child(action_btn("btn-mkdir", lang.t("+ New Folder", "+ 新建文件夹"), false, cx.listener(|this, _, window, cx| {
+                                this.open_name_dialog(NameDialogKind::CreateFolder, window, cx);
+                            })))
+                            .child(div().w(px(210.)).child(self.search_input.clone()))
+                            .child(action_btn("btn-search", lang.t("Search", "搜索"), false, cx.listener(|this, _, _, cx| {
+                                this.submit_browser_search(cx);
+                            })))
+                            .when(is_searching, |el| {
+                                el.child(action_btn("btn-clear-search", lang.t("Clear", "清除"), false, cx.listener(|this, _, _, cx| {
+                                    this.clear_browser_search(cx);
+                                })))
+                            }),
                     )
                     .child(
                         div()
@@ -2331,6 +2548,34 @@ impl CloudCoveApp {
                             }))),
                     ),
             )
+            // Search banner
+            .when_some(browser.search_query.clone(), |el, q| {
+                let count = browser.items.len();
+                let summary = match (lang, browser.search_truncated) {
+                    (Lang::En, false) => format!("Search results for \"{q}\" ({count})"),
+                    (Lang::En, true) => format!("Search results for \"{q}\" (first {count} matches)"),
+                    (Lang::Zh, false) => format!("搜索「{q}」的结果（共 {count} 项）"),
+                    (Lang::Zh, true) => format!("搜索「{q}」的结果（仅显示前 {count} 项）"),
+                };
+                el.child(
+                    div()
+                        .mx(px(20.))
+                        .mb(px(8.))
+                        .px(px(12.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xeff6ff))
+                        .border_1()
+                        .border_color(rgb(0xbfdbfe))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(12.5)).text_color(rgb(0x1d4ed8)).child(summary))
+                        .child(small_btn("btn-banner-clear-search", lang.t("Clear", "清除"), false, cx.listener(|this, _, _, cx| {
+                            this.clear_browser_search(cx);
+                        }))),
+                )
+            })
             // Busy / error banner
             .when_some(browser.busy_text.clone(), |el, text| {
                 el.child(
@@ -2428,21 +2673,120 @@ impl CloudCoveApp {
                                             .child(lang.t("Loading cloud files...", "正在加载云端文件列表..."))
                                             .into_any_element()
                                     } else if rows.is_empty() {
+                                        let empty_msg = match (&browser.search_query, lang) {
+                                            (Some(q), Lang::En) => format!("No files or folders matching \"{q}\""),
+                                            (Some(q), Lang::Zh) => format!("未找到包含「{q}」的文件或文件夹"),
+                                            (None, Lang::En) => "This folder is empty — click Upload Files / Upload Folder above, or drag local files here".to_string(),
+                                            (None, Lang::Zh) => "此文件夹为空 — 点击上方「上传文件 / 上传文件夹」，或直接将本地文件拖到此处".to_string(),
+                                        };
                                         div()
                                             .p(px(40.))
                                             .flex()
                                             .justify_center()
                                             .text_size(px(13.))
                                             .text_color(rgb(0x667085))
-                                            .child(lang.t(
-                                                "This folder is empty — click Upload Files / Upload Folder above, or drag local files here",
-                                                "此文件夹为空 — 点击上方「上传文件 / 上传文件夹」，或直接将本地文件拖到此处",
-                                            ))
+                                            .child(empty_msg)
                                             .into_any_element()
                                     } else {
                                         div().flex().flex_col().children(rows).into_any_element()
                                     }),
                             ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_name_dialog(
+        &self,
+        kind: NameDialogKind,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.lang;
+        let (title, subtitle, confirm_label) = match kind {
+            NameDialogKind::CreateLibrary => (
+                lang.t("New Library", "新建资料库"),
+                lang.t("Enter a name for the new cloud library:", "请输入新资料库的名称："),
+                lang.t("Create", "创建"),
+            ),
+            NameDialogKind::CreateFolder => (
+                lang.t("New Folder", "新建文件夹"),
+                lang.t(
+                    "Enter a name for the new folder in the current cloud directory:",
+                    "请输入要在当前云端目录下新建的文件夹名称：",
+                ),
+                lang.t("Create", "创建"),
+            ),
+        };
+
+        div()
+            .id("name-dialog-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x10182880))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.name_dialog = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("name-dialog-card")
+                    .w(px(420.))
+                    .p(px(22.))
+                    .rounded(px(14.))
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(0xe4e7ec))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0x101828))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(0x667085))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(self.name_dialog_input.clone())
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(action_btn(
+                                "btn-name-dlg-cancel",
+                                lang.t("Cancel", "取消"),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.name_dialog = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(action_btn(
+                                "btn-name-dlg-confirm",
+                                confirm_label,
+                                true,
+                                cx.listener(|this, _, _, cx| this.submit_name_dialog(cx)),
+                            )),
                     ),
             )
             .into_any_element()
@@ -2638,8 +2982,8 @@ impl CloudCoveApp {
                 rgb(0xf2f4f7),
                 rgb(0x667085),
             ),
-            (Some(_), Some(BindingStatus::Syncing)) => (
-                lang.t("Syncing...", "正在同步...").to_string(),
+            (Some(_), Some(BindingStatus::Syncing(stats))) => (
+                format_syncing_badge(lang, *stats),
                 rgb(0xeff6ff),
                 rgb(0x2563eb),
             ),
@@ -2992,4 +3336,58 @@ fn small_danger_btn(
         .hover(|s| s.bg(rgb(0xfef2f2)))
         .on_click(on_click)
         .child(label.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BindingStatus, HashMap, Lang, TransferStats, fmt_speed, format_global_speed,
+        format_syncing_badge,
+    };
+
+    #[test]
+    fn formats_sync_speed_badges_in_en_and_zh() {
+        assert_eq!(fmt_speed(0), "0 B/s");
+        assert_eq!(fmt_speed(2 * 1024 * 1024), "2.0 MB/s");
+
+        let idle = TransferStats::default();
+        assert_eq!(format_syncing_badge(Lang::En, idle), "Syncing...");
+        assert_eq!(format_syncing_badge(Lang::Zh, idle), "正在同步...");
+
+        let up_only = TransferStats {
+            upload_bps: 1536 * 1024,
+            uploaded_bytes: 500,
+            total_bytes: 1000,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_syncing_badge(Lang::En, up_only),
+            "Syncing · ↑ 1.5 MB/s · 50%"
+        );
+        assert_eq!(
+            format_syncing_badge(Lang::Zh, up_only),
+            "同步中 · ↑ 1.5 MB/s · 50%"
+        );
+
+        let both = TransferStats {
+            upload_bps: 512 * 1024,
+            download_bps: 3 * 1024 * 1024,
+            uploaded_bytes: 250,
+            downloaded_bytes: 250,
+            total_bytes: 2000,
+        };
+        assert_eq!(
+            format_syncing_badge(Lang::Zh, both),
+            "同步中 · ↑ 512.0 KB/s · ↓ 3.0 MB/s · 25%"
+        );
+
+        let mut statuses = HashMap::new();
+        statuses.insert("a".into(), BindingStatus::Syncing(up_only));
+        statuses.insert("b".into(), BindingStatus::Syncing(both));
+        // Total transferred = 500 + 500 = 1000, total needed = 1000 + 2000 = 3000 -> 33%
+        assert_eq!(
+            format_global_speed(&statuses).as_deref(),
+            Some("↑ 2.0 MB/s  ↓ 3.0 MB/s  33%")
+        );
+    }
 }

@@ -230,7 +230,9 @@ export class Library extends DurableObject<Env> {
     const fed: WebSocket[] = [];
     for (const ws of this.ctx.getWebSockets()) {
       const tags = this.ctx.getTags(ws);
-      if (device && tags.includes(`device:${device}`)) continue;
+      // Only suppress echo for the sync engine's own commits; Web UI / Cloud Browser / WebDAV
+      // mutations must still notify every connected sync client (including the same device).
+      if (v.source === "sync" && device && tags.includes(`device:${device}`)) continue;
       if (tags.includes("caps:changes")) {
         fed.push(ws);
         continue;

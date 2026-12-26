@@ -1,25 +1,62 @@
 //! Multi-folder file-system watcher + WebSocket live push coordinator.
 //! Shared by both the GPUI desktop UI and headless CLI mode.
 
-use crate::api::ApiClient;
+use crate::api::{ApiClient, TransferCounter};
 use crate::config::{SyncBinding, SyncState};
+use crate::ignore::IgnoreRules;
 use crate::live::run_live_listener;
-use crate::sync::{now_ms, sync_once};
+use crate::sync::{SyncSummary, now_ms, sync_once};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, watch};
 
 const DEBOUNCE_MS: u64 = 500;
-const FALLBACK_POLL_SECS: u64 = 60;
+const FALLBACK_POLL_CONNECTED_SECS: u64 = 60;
+const FALLBACK_POLL_DISCONNECTED_SECS: u64 = 10;
+const SPEED_SAMPLE_MS: u64 = 500;
+const MAX_FOLLOWUP_PASSES: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferStats {
+    pub upload_bps: u64,
+    pub download_bps: u64,
+    pub uploaded_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl TransferStats {
+    pub fn transferred_bytes(&self) -> u64 {
+        self.uploaded_bytes.saturating_add(self.downloaded_bytes)
+    }
+
+    pub fn progress_percent(&self) -> Option<u8> {
+        if self.total_bytes == 0 {
+            return None;
+        }
+        let done = self.transferred_bytes();
+        let pct = ((done as f64 / self.total_bytes as f64) * 100.0).round() as u64;
+        Some(pct.min(100) as u8)
+    }
+
+    pub fn has_activity(&self) -> bool {
+        self.upload_bps > 0
+            || self.download_bps > 0
+            || self.uploaded_bytes > 0
+            || self.downloaded_bytes > 0
+            || self.total_bytes > 0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindingStatus {
     Idle,
-    Syncing,
+    Syncing(TransferStats),
     Synced { last_sync_ms: u64 },
     Paused,
     Error(String),
@@ -68,7 +105,7 @@ struct WorkerHandle {
 }
 
 enum Trigger {
-    LocalChange,
+    LocalChange(Vec<PathBuf>),
     Immediate,
 }
 
@@ -167,6 +204,64 @@ impl SyncManager {
     }
 }
 
+fn smooth_bps(prev: u64, inst: u64) -> u64 {
+    if inst == 0 {
+        let decayed = prev / 2;
+        if decayed < 1024 { 0 } else { decayed }
+    } else if prev == 0 {
+        inst
+    } else {
+        (prev.saturating_mul(3) + inst.saturating_mul(7)) / 10
+    }
+}
+
+#[derive(Debug, Default)]
+struct SpeedMeter {
+    prev_up: u64,
+    prev_down: u64,
+    up_bps: u64,
+    down_bps: u64,
+}
+
+impl SpeedMeter {
+    fn sample(
+        &mut self,
+        total_up: u64,
+        total_down: u64,
+        total_bytes: u64,
+        elapsed_secs: f64,
+    ) -> TransferStats {
+        let dt = elapsed_secs.max(0.05);
+        let d_up = total_up.saturating_sub(self.prev_up);
+        let d_down = total_down.saturating_sub(self.prev_down);
+        self.prev_up = total_up;
+        self.prev_down = total_down;
+
+        let inst_up = (d_up as f64 / dt).round() as u64;
+        let inst_down = (d_down as f64 / dt).round() as u64;
+        self.up_bps = smooth_bps(self.up_bps, inst_up);
+        self.down_bps = smooth_bps(self.down_bps, inst_down);
+
+        TransferStats {
+            upload_bps: self.up_bps,
+            download_bps: self.down_bps,
+            uploaded_bytes: total_up,
+            downloaded_bytes: total_down,
+            total_bytes,
+        }
+    }
+
+    fn current(&self, total_up: u64, total_down: u64, total_bytes: u64) -> TransferStats {
+        TransferStats {
+            upload_bps: self.up_bps,
+            download_bps: self.down_bps,
+            uploaded_bytes: total_up,
+            downloaded_bytes: total_down,
+            total_bytes,
+        }
+    }
+}
+
 fn is_relevant_fs_event(event: &Event) -> bool {
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
@@ -178,6 +273,279 @@ fn is_relevant_fs_event(event: &Event) -> bool {
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         !name.starts_with(".cloudcove-tmp-") && name != ".DS_Store" && name != "Thumbs.db"
     })
+}
+
+fn to_rel_forward(root: &Path, canon_root: &Path, path: &Path) -> Option<String> {
+    let rel = path
+        .strip_prefix(canon_root)
+        .or_else(|_| path.strip_prefix(root))
+        .ok()
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::fs::canonicalize(path)
+                .ok()
+                .and_then(|cp| cp.strip_prefix(canon_root).ok().map(Path::to_path_buf))
+        })?;
+    let mut segs = Vec::new();
+    for comp in rel.components() {
+        let s = comp.as_os_str().to_str()?;
+        if !s.is_empty() {
+            segs.push(s);
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs.join("/"))
+    }
+}
+
+fn is_ignored_path(ignore: &IgnoreRules, rel: &str, is_dir: bool) -> bool {
+    // Check ancestor directories first (e.g. `node_modules/`).
+    let mut acc = String::new();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            acc.push('/');
+        }
+        acc.push_str(part);
+        let seg_is_dir = if idx + 1 < parts.len() { true } else { is_dir };
+        if ignore.is_ignored(&acc, seg_is_dir) {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_fs_paths(
+    root: &Path,
+    canon_root: &Path,
+    ignore: &IgnoreRules,
+    counter: &TransferCounter,
+    paths: &[PathBuf],
+) -> bool {
+    let mut changed = false;
+    let mut stack: Vec<PathBuf> = paths.to_vec();
+    while let Some(path) = stack.pop() {
+        let Some(rel) = to_rel_forward(root, canon_root, &path) else {
+            continue;
+        };
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if is_ignored_path(ignore, &rel, true) {
+                        continue;
+                    }
+                    if let Ok(rd) = std::fs::read_dir(&path) {
+                        for entry in rd.flatten() {
+                            stack.push(entry.path());
+                        }
+                    }
+                } else if meta.is_file() {
+                    if is_ignored_path(ignore, &rel, false) {
+                        continue;
+                    }
+                    if counter.record_local_file(rel, Some(meta.len())) {
+                        changed = true;
+                    }
+                }
+            }
+            Err(_) => {
+                if counter.record_local_file(rel, None) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sync_session(
+    api: &ApiClient,
+    config_dir: &Path,
+    binding: &SyncBinding,
+    device_id: &str,
+    device_name: &str,
+    trigger: SyncTriggerKind,
+    trigger_rx: &mut mpsc::UnboundedReceiver<Trigger>,
+    ws_wake_rx: &mut mpsc::UnboundedReceiver<()>,
+    stop_rx: &mut watch::Receiver<bool>,
+    events_tx: &broadcast::Sender<ManagerEvent>,
+) {
+    let lib_id = binding.library_id.clone();
+    let lib_name = binding.library_name.clone();
+    let canon_root = std::fs::canonicalize(&binding.local_dir)
+        .unwrap_or_else(|_| binding.local_dir.clone());
+
+    let counter = Arc::new(TransferCounter::default());
+    let metered_api = api.clone().with_transfer_counter(counter.clone());
+    let mut meter = SpeedMeter::default();
+    let mut last_tick = Instant::now();
+    let mut last_stats = TransferStats::default();
+    let _ = events_tx.send(ManagerEvent::StatusChanged {
+        library_id: lib_id.clone(),
+        status: BindingStatus::Syncing(last_stats),
+    });
+
+    let mut total_summary = SyncSummary::default();
+    let mut pending_remote = false;
+
+    for _pass in 0..MAX_FOLLOWUP_PASSES {
+        let ignore = IgnoreRules::load(&binding.local_dir);
+        let sync_fut = sync_once(&metered_api, config_dir, binding, device_id, device_name);
+        tokio::pin!(sync_fut);
+
+        let mut sample_interval = tokio::time::interval(Duration::from_millis(SPEED_SAMPLE_MS));
+        sample_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        sample_interval.tick().await;
+
+        let pass_res = loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        return;
+                    }
+                }
+                res = &mut sync_fut => break res,
+                _ = sample_interval.tick() => {
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(last_tick).as_secs_f64();
+                    last_tick = now;
+                    let (up, down) = counter.snapshot();
+                    let stats = meter.sample(up, down, counter.total_bytes(), elapsed);
+                    if stats != last_stats {
+                        last_stats = stats;
+                        let _ = events_tx.send(ManagerEvent::StatusChanged {
+                            library_id: lib_id.clone(),
+                            status: BindingStatus::Syncing(stats),
+                        });
+                    }
+                }
+                Some(trig) = trigger_rx.recv() => {
+                    match trig {
+                        Trigger::LocalChange(paths) => {
+                            if record_fs_paths(&binding.local_dir, &canon_root, &ignore, &counter, &paths) {
+                                let (up, down) = counter.snapshot();
+                                let stats = meter.current(up, down, counter.total_bytes());
+                                if stats != last_stats {
+                                    last_stats = stats;
+                                    let _ = events_tx.send(ManagerEvent::StatusChanged {
+                                        library_id: lib_id.clone(),
+                                        status: BindingStatus::Syncing(stats),
+                                    });
+                                }
+                            }
+                        }
+                        Trigger::Immediate => {
+                            pending_remote = true;
+                        }
+                    }
+                }
+                Some(()) = ws_wake_rx.recv() => {
+                    pending_remote = true;
+                }
+            }
+        };
+
+        match pass_res {
+            Ok(summary) => {
+                total_summary.uploaded += summary.uploaded;
+                total_summary.downloaded += summary.downloaded;
+                total_summary.deleted_local += summary.deleted_local;
+                total_summary.deleted_remote += summary.deleted_remote;
+                total_summary.conflicts.extend(summary.conflicts);
+                total_summary.head = summary.head;
+
+                // Inspect any queued FS events so newly added files are picked up,
+                // while echo events from our own downloads are filtered by `download_targets`.
+                while let Ok(trig) = trigger_rx.try_recv() {
+                    match trig {
+                        Trigger::LocalChange(paths) => {
+                            record_fs_paths(
+                                &binding.local_dir,
+                                &canon_root,
+                                &ignore,
+                                &counter,
+                                &paths,
+                            );
+                        }
+                        Trigger::Immediate => {
+                            pending_remote = true;
+                        }
+                    }
+                }
+                while ws_wake_rx.try_recv().is_ok() {
+                    pending_remote = true;
+                }
+
+                if counter.has_pending_extra() || pending_remote {
+                    pending_remote = false;
+                    counter.advance_pass();
+                    let (up, down) = counter.snapshot();
+                    let stats = meter.current(up, down, counter.total_bytes());
+                    if stats != last_stats {
+                        last_stats = stats;
+                        let _ = events_tx.send(ManagerEvent::StatusChanged {
+                            library_id: lib_id.clone(),
+                            status: BindingStatus::Syncing(stats),
+                        });
+                    }
+                    continue;
+                }
+
+                let last_sync_ms = SyncState::load(config_dir, &lib_id)
+                    .map(|s| s.last_sync_ms)
+                    .unwrap_or_else(|_| now_ms());
+                let _ = events_tx.send(ManagerEvent::StatusChanged {
+                    library_id: lib_id.clone(),
+                    status: BindingStatus::Synced { last_sync_ms },
+                });
+                if total_summary.has_changes() || trigger == SyncTriggerKind::Manual {
+                    let _ = events_tx.send(ManagerEvent::Log {
+                        time_ms: now_ms(),
+                        library_name: lib_name,
+                        kind: ManagerLogKind::SyncCompleted {
+                            trigger,
+                            uploaded: total_summary.uploaded,
+                            downloaded: total_summary.downloaded,
+                            deleted_local: total_summary.deleted_local,
+                            deleted_remote: total_summary.deleted_remote,
+                            conflicts: total_summary.conflicts.len(),
+                        },
+                        is_error: false,
+                    });
+                }
+                return;
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let _ = events_tx.send(ManagerEvent::StatusChanged {
+                    library_id: lib_id.clone(),
+                    status: BindingStatus::Error(msg.clone()),
+                });
+                let _ = events_tx.send(ManagerEvent::Log {
+                    time_ms: now_ms(),
+                    library_name: lib_name,
+                    kind: ManagerLogKind::SyncFailed(msg),
+                    is_error: true,
+                });
+                return;
+            }
+        }
+    }
+
+    // Fallback completion after MAX_FOLLOWUP_PASSES continuous passes.
+    let last_sync_ms = SyncState::load(config_dir, &lib_id)
+        .map(|s| s.last_sync_ms)
+        .unwrap_or_else(|_| now_ms());
+    let _ = events_tx.send(ManagerEvent::StatusChanged {
+        library_id: lib_id,
+        status: BindingStatus::Synced { last_sync_ms },
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -205,13 +573,14 @@ async fn run_binding_worker(
 
     // 1. Start OS-native recursive directory watcher (FSEvents on macOS, ReadDirectoryChangesW on Windows).
     let fs_tx = trigger_tx.clone();
-    let watcher_res: notify::Result<RecommendedWatcher> = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(event) = res
-            && is_relevant_fs_event(&event)
-        {
-            let _ = fs_tx.send(Trigger::LocalChange);
-        }
-    });
+    let watcher_res: notify::Result<RecommendedWatcher> =
+        notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if let Ok(event) = res
+                && is_relevant_fs_event(&event)
+            {
+                let _ = fs_tx.send(Trigger::LocalChange(event.paths));
+            }
+        });
     let mut _watcher = match watcher_res {
         Ok(mut w) => {
             if let Err(e) = w.watch(&binding.local_dir, RecursiveMode::Recursive) {
@@ -239,81 +608,28 @@ async fn run_binding_worker(
 
     // 2. Start remote WebSocket live feed task.
     let (ws_wake_tx, mut ws_wake_rx) = mpsc::unbounded_channel();
+    let ws_connected = Arc::new(AtomicBool::new(false));
     if let Some(tok) = api.token() {
         let base = api.base_url().to_string();
         let token = tok.to_string();
         let lid = lib_id.clone();
         let ws_stop = stop_rx.clone();
+        let ws_conn = ws_connected.clone();
         tokio::spawn(async move {
-            run_live_listener(base, token, lid, ws_wake_tx, ws_stop).await;
+            run_live_listener(base, token, lid, ws_wake_tx, ws_conn, ws_stop).await;
         });
     }
 
     // 3. Kick off an immediate initial sync on startup.
     let _ = trigger_tx.send(Trigger::Immediate);
 
-    let mut poll_interval = tokio::time::interval(Duration::from_secs(FALLBACK_POLL_SECS));
+    let mut poll_interval = tokio::time::interval(Duration::from_secs(FALLBACK_POLL_DISCONNECTED_SECS));
     poll_interval.tick().await;
+    let mut last_sync_at = Instant::now();
 
     let mut pending_local = false;
     let debounce_sleep = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(debounce_sleep);
-
-    let run_sync = |trigger: SyncTriggerKind| {
-        let api = api.clone();
-        let config_dir = config_dir.clone();
-        let binding = binding.clone();
-        let device_id = device_id.clone();
-        let device_name = device_name.clone();
-        let events_tx = events_tx.clone();
-        let lib_id = lib_id.clone();
-        let lib_name = lib_name.clone();
-        async move {
-            let _ = events_tx.send(ManagerEvent::StatusChanged {
-                library_id: lib_id.clone(),
-                status: BindingStatus::Syncing,
-            });
-            match sync_once(&api, &config_dir, &binding, &device_id, &device_name).await {
-                Ok(summary) => {
-                    let last_sync_ms = SyncState::load(&config_dir, &lib_id)
-                        .map(|s| s.last_sync_ms)
-                        .unwrap_or_else(|_| now_ms());
-                    let _ = events_tx.send(ManagerEvent::StatusChanged {
-                        library_id: lib_id.clone(),
-                        status: BindingStatus::Synced { last_sync_ms },
-                    });
-                    if summary.has_changes() || trigger == SyncTriggerKind::Manual {
-                        let _ = events_tx.send(ManagerEvent::Log {
-                            time_ms: now_ms(),
-                            library_name: lib_name,
-                            kind: ManagerLogKind::SyncCompleted {
-                                trigger,
-                                uploaded: summary.uploaded,
-                                downloaded: summary.downloaded,
-                                deleted_local: summary.deleted_local,
-                                deleted_remote: summary.deleted_remote,
-                                conflicts: summary.conflicts.len(),
-                            },
-                            is_error: false,
-                        });
-                    }
-                }
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    let _ = events_tx.send(ManagerEvent::StatusChanged {
-                        library_id: lib_id.clone(),
-                        status: BindingStatus::Error(msg.clone()),
-                    });
-                    let _ = events_tx.send(ManagerEvent::Log {
-                        time_ms: now_ms(),
-                        library_name: lib_name,
-                        kind: ManagerLogKind::SyncFailed(msg),
-                        is_error: true,
-                    });
-                }
-            }
-        }
-    };
 
     loop {
         tokio::select! {
@@ -324,34 +640,171 @@ async fn run_binding_worker(
             }
             Some(trig) = trigger_rx.recv() => {
                 match trig {
-                    Trigger::LocalChange => {
+                    Trigger::LocalChange(_) => {
                         pending_local = true;
                         debounce_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(DEBOUNCE_MS));
                     }
                     Trigger::Immediate => {
                         pending_local = false;
-                        run_sync(SyncTriggerKind::Manual).await;
-                        // Drain any echo events generated by our own downloads during sync.
-                        while trigger_rx.try_recv().is_ok() {}
+                        run_sync_session(
+                            &api,
+                            &config_dir,
+                            &binding,
+                            &device_id,
+                            &device_name,
+                            SyncTriggerKind::Manual,
+                            &mut trigger_rx,
+                            &mut ws_wake_rx,
+                            &mut stop_rx,
+                            &events_tx,
+                        )
+                        .await;
+                        last_sync_at = Instant::now();
                     }
                 }
             }
             Some(()) = ws_wake_rx.recv() => {
                 pending_local = false;
-                run_sync(SyncTriggerKind::RemotePush).await;
-                while trigger_rx.try_recv().is_ok() {}
+                run_sync_session(
+                    &api,
+                    &config_dir,
+                    &binding,
+                    &device_id,
+                    &device_name,
+                    SyncTriggerKind::RemotePush,
+                    &mut trigger_rx,
+                    &mut ws_wake_rx,
+                    &mut stop_rx,
+                    &events_tx,
+                )
+                .await;
+                last_sync_at = Instant::now();
             }
             _ = &mut debounce_sleep, if pending_local => {
                 pending_local = false;
-                run_sync(SyncTriggerKind::LocalChange).await;
-                while trigger_rx.try_recv().is_ok() {}
+                run_sync_session(
+                    &api,
+                    &config_dir,
+                    &binding,
+                    &device_id,
+                    &device_name,
+                    SyncTriggerKind::LocalChange,
+                    &mut trigger_rx,
+                    &mut ws_wake_rx,
+                    &mut stop_rx,
+                    &events_tx,
+                )
+                .await;
+                last_sync_at = Instant::now();
             }
             _ = poll_interval.tick() => {
-                if !pending_local {
-                    run_sync(SyncTriggerKind::Periodic).await;
-                    while trigger_rx.try_recv().is_ok() {}
+                let required = if ws_connected.load(Ordering::Relaxed) {
+                    Duration::from_secs(FALLBACK_POLL_CONNECTED_SECS)
+                } else {
+                    Duration::from_secs(FALLBACK_POLL_DISCONNECTED_SECS)
+                };
+                if !pending_local && last_sync_at.elapsed() >= required {
+                    run_sync_session(
+                        &api,
+                        &config_dir,
+                        &binding,
+                        &device_id,
+                        &device_name,
+                        SyncTriggerKind::Periodic,
+                        &mut trigger_rx,
+                        &mut ws_wake_rx,
+                        &mut stop_rx,
+                        &events_tx,
+                    )
+                    .await;
+                    last_sync_at = Instant::now();
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn speed_meter_tracks_upload_download_progress_and_decays_to_zero() {
+        let mut meter = SpeedMeter::default();
+        let total = 4 * 1024 * 1024;
+
+        // First 0.5s: 512 KiB uploaded, 1 MiB downloaded -> 1 MiB/s up, 2 MiB/s down, 38% (1.5 / 4)
+        let s1 = meter.sample(512 * 1024, 1024 * 1024, total, 0.5);
+        assert_eq!(s1.upload_bps, 1024 * 1024);
+        assert_eq!(s1.download_bps, 2 * 1024 * 1024);
+        assert_eq!(s1.uploaded_bytes, 512 * 1024);
+        assert_eq!(s1.downloaded_bytes, 1024 * 1024);
+        assert_eq!(s1.progress_percent(), Some(38));
+        assert!(s1.has_activity());
+
+        // Next 0.5s: 1 MiB uploaded + 1 MiB downloaded = 2 MiB / 4 MiB = 50%
+        let s2 = meter.sample(1024 * 1024, 1024 * 1024, total, 0.5);
+        assert_eq!(s2.upload_bps, 1024 * 1024);
+        assert_eq!(s2.download_bps, 1024 * 1024);
+        assert_eq!(s2.progress_percent(), Some(50));
+
+        // Idle ticks decay speed to zero cleanly while keeping progress intact
+        let mut last = s2;
+        for _ in 0..16 {
+            last = meter.sample(1024 * 1024, 1024 * 1024, total, 0.5);
+        }
+        assert_eq!(last.upload_bps, 0);
+        assert_eq!(last.download_bps, 0);
+        assert_eq!(last.progress_percent(), Some(50));
+    }
+
+    #[test]
+    fn adding_new_file_mid_sync_updates_total_and_recalculates_percentage() {
+        let counter = TransferCounter::default();
+        let mut known = HashMap::new();
+        known.insert("a.bin".to_string(), 100);
+        let mut dl_targets = HashSet::new();
+        dl_targets.insert("remote.bin".to_string());
+
+        // Pass 1 starts with 100 B to upload
+        counter.set_pass_plan(100, 0, dl_targets, known);
+        counter.add_uploaded(50);
+
+        let mut meter = SpeedMeter::default();
+        let s1 = meter.sample(50, 0, counter.total_bytes(), 1.0);
+        assert_eq!(s1.total_bytes, 100);
+        assert_eq!(s1.progress_percent(), Some(50));
+
+        // Self-downloaded file event is ignored
+        assert!(!counter.record_local_file("remote.bin".to_string(), Some(200)));
+        assert_eq!(counter.total_bytes(), 100);
+
+        // User drops a new 100 B file `b.bin` mid-sync -> total becomes 200 B, progress drops to 25%
+        assert!(counter.record_local_file("b.bin".to_string(), Some(100)));
+        assert!(counter.has_pending_extra());
+        let s2 = meter.current(50, 0, counter.total_bytes());
+        assert_eq!(s2.total_bytes, 200);
+        assert_eq!(s2.progress_percent(), Some(25));
+
+        // Pass 1 finishes uploading `a.bin` (100/200 = 50%), then seamlessly advances to Pass 2
+        counter.add_uploaded(50);
+        counter.advance_pass();
+        assert_eq!(counter.total_bytes(), 200);
+        let s3 = meter.current(100, 0, counter.total_bytes());
+        assert_eq!(s3.progress_percent(), Some(50));
+
+        // Pass 2 scans both `a.bin` and `b.bin`, plans 100 B upload for `b.bin`
+        let mut known2 = HashMap::new();
+        known2.insert("a.bin".to_string(), 100);
+        known2.insert("b.bin".to_string(), 100);
+        counter.set_pass_plan(100, 0, HashSet::new(), known2);
+        assert_eq!(counter.total_bytes(), 200);
+
+        // Pass 2 uploads 50 B -> 150/200 = 75%, then remaining 50 B -> 200/200 = 100%
+        counter.add_uploaded(50);
+        assert_eq!(meter.current(150, 0, counter.total_bytes()).progress_percent(), Some(75));
+        counter.add_uploaded(50);
+        assert_eq!(meter.current(200, 0, counter.total_bytes()).progress_percent(), Some(100));
     }
 }

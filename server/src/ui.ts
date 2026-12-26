@@ -70,7 +70,12 @@ aside{background:var(--card);border-right:1px solid var(--border);padding:14px;d
 .crumbs{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:14px}
 .crumbs a{color:var(--accent);text-decoration:none;cursor:pointer}
 .crumbs a:hover{text-decoration:underline}
-.actions{display:flex;gap:8px;flex-wrap:wrap}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.search-box{display:flex;align-items:center;gap:6px}
+.search-input{width:190px;padding:4px 9px;border:1px solid var(--border);border-radius:8px;background:var(--card);font-size:12px;outline:none}
+.search-input:focus{border-color:var(--accent)}
+.search-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-radius:8px;background:rgba(37,99,235,.08);color:var(--accent);font-size:12.5px}
+.sub-path{font-size:11.5px;color:var(--muted);margin-left:6px}
 .dropzone{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;flex:1;min-height:260px;transition:.15s}
 .dropzone.drag{border:2px dashed var(--accent);background:rgba(37,99,235,.05)}
 table{width:100%;border-collapse:collapse}
@@ -134,12 +139,21 @@ code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;wo
       <div class="toolbar">
         <div class="crumbs" id="crumbs"></div>
         <div class="actions" id="fileActions">
+          <div class="search-box">
+            <input type="search" id="searchInput" class="search-input">
+            <button class="sm" id="btnSearch" type="button" data-i18n="btnSearch"></button>
+            <button class="sm hidden" id="btnClearSearch" type="button" data-i18n="btnClearSearch"></button>
+          </div>
           <input type="file" id="fileInput" multiple class="hidden">
           <button class="primary sm" id="btnUpload" type="button" data-i18n="btnUpload"></button>
           <button class="sm" id="btnMkdir" type="button" data-i18n="btnMkdir"></button>
           <button class="sm" id="btnLibHistory" type="button" data-i18n="btnLibHistory"></button>
           <button class="sm" id="btnRefresh" type="button" data-i18n="btnRefresh"></button>
         </div>
+      </div>
+      <div id="searchBanner" class="search-banner hidden">
+        <span id="searchSummary"></span>
+        <button class="sm" id="btnBannerClear" type="button" data-i18n="btnClearSearch"></button>
       </div>
       <div class="dropzone" id="dropzone">
         <table>
@@ -187,6 +201,12 @@ const I18N = {
     btnMkdir: "New folder",
     btnLibHistory: "Snapshots",
     btnRefresh: "Refresh",
+    searchPlaceholder: "Search files...",
+    btnSearch: "Search",
+    btnClearSearch: "Clear",
+    searchSummary: 'Search results for "{q}" ({count})',
+    searchSummaryTruncated: 'Search results for "{q}" (first {count} matches)',
+    searchEmpty: 'No files or folders matching "{q}"',
     thName: "Name",
     thSize: "Size",
     thMtime: "Modified",
@@ -262,6 +282,12 @@ const I18N = {
     btnMkdir: "新建文件夹",
     btnLibHistory: "快照历史",
     btnRefresh: "刷新",
+    searchPlaceholder: "搜索文件名...",
+    btnSearch: "搜索",
+    btnClearSearch: "清除",
+    searchSummary: "搜索「{q}」的结果（共 {count} 项）",
+    searchSummaryTruncated: "搜索「{q}」的结果（仅显示前 {count} 项）",
+    searchEmpty: "未找到包含「{q}」的文件或文件夹",
     thName: "名称",
     thSize: "大小",
     thMtime: "修改时间",
@@ -336,6 +362,8 @@ const state = {
   lib: null,
   path: "",
   items: [],
+  searchQuery: "",
+  searchTruncated: false,
   status: null,
   modalRenderer: null,
 };
@@ -376,6 +404,7 @@ function applyI18n() {
   });
   $("authHint").textContent = state.status?.bootstrap ? t("authHintBootstrap") : t("authHint");
   $("authSubmit").textContent = state.mode === "login" ? t("btnSignIn") : t("btnCreateAccount");
+  $("searchInput").placeholder = t("searchPlaceholder");
   updateLangButtons();
   renderLibs();
   renderFiles();
@@ -454,7 +483,8 @@ $("authForm").onsubmit = async (e) => {
 
 $("btnLogout").onclick = async () => {
   await api("/v1/auth/logout", { method: "POST" }).catch(() => {});
-  state.me = null; state.lib = null; state.items = [];
+  state.me = null; state.lib = null; state.items = []; state.searchQuery = ""; state.searchTruncated = false;
+  $("searchInput").value = "";
   $("appView").classList.add("hidden");
   $("authView").classList.remove("hidden");
 };
@@ -506,7 +536,7 @@ function renderLibs() {
     const row = document.createElement("div");
     row.className = "lib-item" + (state.lib?.id === lib.id ? " active" : "");
     const name = document.createElement("span"); name.className = "lib-name"; name.textContent = "📁 " + lib.name;
-    name.onclick = () => { state.lib = lib; state.path = ""; renderLibs(); refreshFiles(); };
+    name.onclick = () => { state.lib = lib; state.path = ""; clearSearchState(); renderLibs(); refreshFiles(); };
     const ops = document.createElement("span");
     const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = t("btnRenameShort");
     ren.onclick = async (e) => {
@@ -520,7 +550,7 @@ function renderLibs() {
     del.onclick = async (e) => {
       e.stopPropagation();
       if (!confirm(t("confirmDeleteLib", { name: lib.name }))) return;
-      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; } await refreshLibs(); await refreshMe(); toast(t("toastDeletedLib")); } catch (err) { toast(err.message); }
+      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; clearSearchState(); } await refreshLibs(); await refreshMe(); toast(t("toastDeletedLib")); } catch (err) { toast(err.message); }
     };
     ops.append(ren, del); row.append(name, ops); list.append(row);
   }
@@ -531,16 +561,27 @@ $("btnNewLib").onclick = async () => {
   if (!name || !name.trim()) return;
   try {
     const lib = await api("/v1/libraries", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name.trim() }) });
-    state.lib = lib; state.path = "";
+    state.lib = lib; state.path = ""; clearSearchState();
     await refreshLibs(); toast(t("toastLibCreated"));
   } catch (err) { toast(err.message); }
 };
+
+function clearSearchState() {
+  state.searchQuery = "";
+  state.searchTruncated = false;
+  $("searchInput").value = "";
+}
+
+function parentDirOf(fullPath) {
+  const idx = fullPath.lastIndexOf("/");
+  return idx >= 0 ? fullPath.slice(0, idx) : "";
+}
 
 function renderCrumbs() {
   const el = $("crumbs"); el.innerHTML = "";
   if (!state.lib) { el.textContent = t("selectOrCreateLib"); return; }
   const root = document.createElement("a"); root.textContent = state.lib.name;
-  root.onclick = () => { state.path = ""; refreshFiles(); };
+  root.onclick = () => { state.path = ""; clearSearchState(); refreshFiles(); };
   el.append(root);
   const segs = state.path ? state.path.split("/") : [];
   let acc = "";
@@ -549,7 +590,7 @@ function renderCrumbs() {
     const sep = document.createElement("span"); sep.textContent = " / "; sep.className = "muted";
     const link = document.createElement("a"); link.textContent = s;
     const target = acc;
-    link.onclick = () => { state.path = target; refreshFiles(); };
+    link.onclick = () => { state.path = target; clearSearchState(); refreshFiles(); };
     el.append(sep, link);
   }
 }
@@ -557,28 +598,54 @@ function renderCrumbs() {
 function renderFiles() {
   renderCrumbs();
   const tbody = $("fileBody"); tbody.innerHTML = "";
-  $("fileActions").classList.toggle("hidden", !state.lib);
+  const hasLib = !!state.lib;
+  const searching = hasLib && !!state.searchQuery;
+  $("fileActions").classList.toggle("hidden", !hasLib);
+  $("btnClearSearch").classList.toggle("hidden", !searching);
+  $("searchBanner").classList.toggle("hidden", !searching);
+  if (searching) {
+    $("searchSummary").textContent = t(
+      state.searchTruncated ? "searchSummaryTruncated" : "searchSummary",
+      { q: state.searchQuery, count: state.items.length },
+    );
+  }
   if (!state.lib) {
     const tr = document.createElement("tr");
     const td = document.createElement("td"); td.colSpan = 4; td.className = "empty"; td.textContent = t("selectOrCreateLibLeft");
     tr.append(td); tbody.append(tr);
     return;
   }
-  const sorted = [...state.items].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "dir" ? -1 : 1));
+  const sorted = [...state.items].sort((a, b) =>
+    a.kind === b.kind
+      ? (a.path || a.name).localeCompare(b.path || b.name)
+      : a.kind === "dir"
+        ? -1
+        : 1,
+  );
   if (!sorted.length) {
     const tr = document.createElement("tr");
-    const td = document.createElement("td"); td.colSpan = 4; td.className = "empty"; td.textContent = t("emptyFolder");
+    const td = document.createElement("td"); td.colSpan = 4; td.className = "empty";
+    td.textContent = searching ? t("searchEmpty", { q: state.searchQuery }) : t("emptyFolder");
     tr.append(td); tbody.append(tr);
     return;
   }
   for (const it of sorted) {
-    const fullPath = state.path ? state.path + "/" + it.name : it.name;
+    const fullPath = it.path || (state.path ? state.path + "/" + it.name : it.name);
+    const parentDir = parentDirOf(fullPath);
     const tr = document.createElement("tr");
     const tdName = document.createElement("td");
     const wrap = document.createElement("div"); wrap.className = "name-cell";
-    wrap.textContent = (it.kind === "dir" ? "📁 " : "📄 ") + it.name;
+    const label = document.createElement("span");
+    label.textContent = (it.kind === "dir" ? "📁 " : "📄 ") + it.name;
+    wrap.append(label);
+    if (searching) {
+      const sub = document.createElement("span");
+      sub.className = "sub-path";
+      sub.textContent = parentDir ? "/" + parentDir : "/";
+      wrap.append(sub);
+    }
     wrap.onclick = () => {
-      if (it.kind === "dir") { state.path = fullPath; refreshFiles(); }
+      if (it.kind === "dir") { state.path = fullPath; clearSearchState(); refreshFiles(); }
       else previewFile(fullPath, it.name);
     };
     tdName.append(wrap);
@@ -599,7 +666,7 @@ function renderFiles() {
     ren.onclick = async () => {
       const nextName = prompt(t("promptNewName"), it.name);
       if (!nextName || nextName.trim() === it.name) return;
-      const dst = state.path ? state.path + "/" + nextName.trim() : nextName.trim();
+      const dst = parentDir ? parentDir + "/" + nextName.trim() : nextName.trim();
       try {
         await api("/v1/libraries/" + state.lib.id + "/fs/move", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from: fullPath, to: dst }),
@@ -628,11 +695,37 @@ async function refreshFiles() {
     return;
   }
   try {
-    const data = await api("/v1/libraries/" + state.lib.id + "/fs/list?path=" + encodeURIComponent(state.path));
-    state.items = data.items;
+    if (state.searchQuery) {
+      const data = await api(
+        "/v1/libraries/" + state.lib.id + "/fs/search?q=" + encodeURIComponent(state.searchQuery) + "&path=" + encodeURIComponent(state.path),
+      );
+      state.items = data.items;
+      state.searchTruncated = !!data.truncated;
+    } else {
+      const data = await api("/v1/libraries/" + state.lib.id + "/fs/list?path=" + encodeURIComponent(state.path));
+      state.items = data.items;
+      state.searchTruncated = false;
+    }
     renderFiles();
   } catch (err) { toast(err.message); }
 }
+
+function runSearch() {
+  const q = $("searchInput").value.trim();
+  state.searchQuery = q;
+  state.searchTruncated = false;
+  refreshFiles();
+}
+$("btnSearch").onclick = runSearch;
+$("btnClearSearch").onclick = () => { clearSearchState(); refreshFiles(); };
+$("btnBannerClear").onclick = () => { clearSearchState(); refreshFiles(); };
+$("searchInput").onkeydown = (e) => {
+  if (e.key === "Enter") { e.preventDefault(); runSearch(); }
+  else if (e.key === "Escape") { clearSearchState(); refreshFiles(); }
+};
+$("searchInput").onsearch = () => {
+  if (!$("searchInput").value.trim() && state.searchQuery) { clearSearchState(); refreshFiles(); }
+};
 
 async function previewFile(fullPath, name) {
   const url = "/v1/libraries/" + state.lib.id + "/fs/file?path=" + encodeURIComponent(fullPath);

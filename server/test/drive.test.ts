@@ -129,6 +129,35 @@ describe("Drive file API, Range downloads, chunked large files & Web UI", () => 
     const del = await call(u.token, "DELETE", `/v1/libraries/${lib.id}/fs/entry?path=docs/hello-moved.txt`);
     expect(del.status).toBe(200);
     expect((await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=docs/hello-moved.txt`)).status).toBe(404);
+
+    // Recursive filename search (case-insensitive, Chinese + English, subtree scoping & limit)
+    await call(u.token, "PUT", `/v1/libraries/${lib.id}/fs/file?path=${encodeURIComponent("notes/项目报告.md")}&parents=1`, "report");
+    await call(u.token, "PUT", `/v1/libraries/${lib.id}/fs/file?path=${encodeURIComponent("docs/2026/Report-Final.txt")}`, "final");
+
+    const sAll = (await (
+      await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/search?q=report`)
+    ).json()) as any;
+    expect(sAll.items.map((i: any) => i.path)).toEqual(["docs/2026/Report-Final.txt"]);
+    expect(sAll.truncated).toBe(false);
+
+    const sZh = (await (
+      await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/search?q=${encodeURIComponent("报告")}`)
+    ).json()) as any;
+    expect(sZh.items.map((i: any) => i.path)).toEqual(["notes/项目报告.md"]);
+
+    const sScoped = (await (
+      await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/search?q=hello&path=docs`)
+    ).json()) as any;
+    expect(sScoped.items.map((i: any) => i.path)).toEqual(["docs/2026/hello.txt"]);
+
+    const sCapped = (await (
+      await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/search?q=o&limit=1`)
+    ).json()) as any;
+    expect(sCapped.items).toHaveLength(1);
+    expect(sCapped.truncated).toBe(true);
+
+    const sEmpty = await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/search?q=`);
+    expect(sEmpty.status).toBe(400);
   });
 
   it("transparently reassembles chunked files across chunk boundaries for full and Range reads", async () => {

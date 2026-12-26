@@ -401,6 +401,20 @@ async function routeLibrary(
     return json({ path: segs!.join("/"), head, items: node!.items });
   }
 
+  if (m === "GET" && r === "fs/search") {
+    const q = (url.searchParams.get("q") ?? "").trim();
+    if (!q) fail("bad_request", "搜索关键词不能为空");
+    if (q.length > 200) fail("bad_request", "搜索关键词过长");
+    const segs = splitPath(url.searchParams.get("path") ?? "");
+    if (!segs) fail("bad_request", "路径不合法");
+    const rawLimit = Number(url.searchParams.get("limit") ?? 200);
+    const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.trunc(rawLimit))) : 200;
+    const head = await lib.head();
+    const res = await account.searchTree(head.commit, segs!, q, limit);
+    if (!res) fail("not_found", "路径不存在或不是目录");
+    return json({ path: segs!.join("/"), query: q, head, items: res!.items, truncated: res!.truncated });
+  }
+
   if ((m === "GET" || m === "HEAD") && r === "fs/file") {
     const segs = splitPath(url.searchParams.get("path") ?? "");
     if (!segs || segs.length === 0) fail("bad_request", "文件路径不合法");

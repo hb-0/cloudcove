@@ -11,10 +11,151 @@ use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub const HEADER_OBJECT: &str = "CloudCove-Object";
+const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Default)]
+struct TransferPlanState {
+    /// Bytes already transferred in completed earlier passes of the same sync session.
+    session_base_bytes: u64,
+    /// Planned upload bytes for the current pass (refined after `/objects/missing`).
+    pass_upload_bytes: u64,
+    /// Planned download bytes for the current pass.
+    pass_download_bytes: u64,
+    /// Extra bytes carried over from the previous pass until the new pass publishes its plan.
+    carryover_bytes: u64,
+    /// Relative paths being written by our own remote downloads in this pass (ignored as local additions).
+    download_targets: HashSet<String>,
+    /// Relative path -> file size already accounted for in the current pass's local scan.
+    known_local_sizes: HashMap<String, u64>,
+    /// Relative path -> file size for files newly added or modified locally while syncing.
+    extra_local_files: HashMap<String, u64>,
+}
+
+/// Lock-free cumulative byte counter + progress denominator tracker attached to [`ApiClient`].
+#[derive(Debug, Default)]
+pub struct TransferCounter {
+    uploaded: AtomicU64,
+    downloaded: AtomicU64,
+    plan: Mutex<TransferPlanState>,
+}
+
+impl TransferCounter {
+    pub fn add_uploaded(&self, n: u64) {
+        self.uploaded.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn add_downloaded(&self, n: u64) {
+        self.downloaded.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.uploaded.load(Ordering::Relaxed),
+            self.downloaded.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Record the planned upload/download bytes and scanned local files for the current sync pass.
+    pub fn set_pass_plan(
+        &self,
+        upload_bytes: u64,
+        download_bytes: u64,
+        download_targets: HashSet<String>,
+        known_local_sizes: HashMap<String, u64>,
+    ) {
+        let mut p = self.plan.lock().unwrap();
+        p.pass_upload_bytes = upload_bytes;
+        p.pass_download_bytes = download_bytes;
+        p.carryover_bytes = 0;
+        p.download_targets = download_targets;
+        // Drop any extra files that are now included with the same size in this pass's scan.
+        p.extra_local_files
+            .retain(|rel, sz| known_local_sizes.get(rel).copied() != Some(*sz));
+        p.known_local_sizes = known_local_sizes;
+    }
+
+    /// Refine the current pass's upload denominator once `/v1/objects/missing` returns exact missing sizes.
+    pub fn set_pass_upload_exact(&self, exact_upload_bytes: u64) {
+        let mut p = self.plan.lock().unwrap();
+        p.pass_upload_bytes = exact_upload_bytes;
+    }
+
+    /// Record a newly added, modified, or removed local file observed during an active sync.
+    /// Returns `true` if the extra-file set changed.
+    pub fn record_local_file(&self, rel: String, size: Option<u64>) -> bool {
+        let mut p = self.plan.lock().unwrap();
+        if p.download_targets.contains(&rel) {
+            return false;
+        }
+        match size {
+            Some(sz) => {
+                if p.known_local_sizes.get(&rel).copied() == Some(sz) {
+                    return p.extra_local_files.remove(&rel).is_some();
+                }
+                p.extra_local_files.insert(rel, sz) != Some(sz)
+            }
+            None => p.extra_local_files.remove(&rel).is_some(),
+        }
+    }
+
+    /// Whether any local file was added/modified during the current pass and needs a follow-up pass.
+    pub fn has_pending_extra(&self) -> bool {
+        !self.plan.lock().unwrap().extra_local_files.is_empty()
+    }
+
+    /// Transition seamlessly into a follow-up pass within the same sync session without resetting progress.
+    pub fn advance_pass(&self) {
+        let (up, down) = self.snapshot();
+        let mut p = self.plan.lock().unwrap();
+        let pending_extra: u64 = p.extra_local_files.values().copied().sum();
+        p.session_base_bytes = up.saturating_add(down);
+        p.pass_upload_bytes = 0;
+        p.pass_download_bytes = 0;
+        p.carryover_bytes = pending_extra;
+        p.download_targets.clear();
+        p.extra_local_files.clear();
+    }
+
+    /// Total bytes expected to be transferred across the current sync session.
+    pub fn total_bytes(&self) -> u64 {
+        let p = self.plan.lock().unwrap();
+        let extra: u64 = p.extra_local_files.values().copied().sum();
+        p.session_base_bytes
+            .saturating_add(p.pass_upload_bytes)
+            .saturating_add(p.pass_download_bytes)
+            .saturating_add(p.carryover_bytes)
+            .saturating_add(extra)
+    }
+}
+
+fn metered_body(bytes: Vec<u8>, counter: Option<&Arc<TransferCounter>>) -> (u64, reqwest::Body) {
+    let total = bytes.len() as u64;
+    let Some(counter) = counter.cloned() else {
+        return (total, reqwest::Body::from(bytes));
+    };
+    if bytes.is_empty() {
+        return (0, reqwest::Body::from(bytes));
+    }
+    let stream = futures_util::stream::unfold(
+        (bytes, 0usize, counter),
+        |(buf, pos, counter)| async move {
+            if pos >= buf.len() {
+                return None;
+            }
+            let end = (pos + UPLOAD_CHUNK_BYTES).min(buf.len());
+            let chunk = buf[pos..end].to_vec();
+            counter.add_uploaded(chunk.len() as u64);
+            Some((Ok::<Vec<u8>, std::io::Error>(chunk), (buf, end, counter)))
+        },
+    );
+    (total, reqwest::Body::wrap_stream(stream))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Head {
@@ -86,6 +227,27 @@ pub struct DirListResponse {
     pub path: String,
     pub head: Head,
     pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SearchItem {
+    pub path: String,
+    pub name: String,
+    pub kind: ItemKind,
+    pub sha: String,
+    pub size: Option<u64>,
+    pub mtime: Option<u64>,
+    pub chunks: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SearchResponse {
+    pub path: String,
+    pub query: String,
+    pub head: Head,
+    pub items: Vec<SearchItem>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Join a cloud folder path (`""` for root) and an entry name using `/`.
@@ -162,6 +324,7 @@ pub struct ApiClient {
     base_url: String,
     token: Option<String>,
     accept_language: Option<String>,
+    transfer_counter: Option<Arc<TransferCounter>>,
 }
 
 impl ApiClient {
@@ -179,6 +342,7 @@ impl ApiClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             accept_language: None,
+            transfer_counter: None,
         })
     }
 
@@ -186,6 +350,31 @@ impl ApiClient {
         let l = lang.into();
         self.accept_language = if l.trim().is_empty() { None } else { Some(l) };
         self
+    }
+
+    pub fn with_transfer_counter(mut self, counter: Arc<TransferCounter>) -> Self {
+        self.transfer_counter = Some(counter);
+        self
+    }
+
+    pub fn transfer_counter(&self) -> Option<&Arc<TransferCounter>> {
+        self.transfer_counter.as_ref()
+    }
+
+    async fn read_metered_bytes(&self, resp: reqwest::Response) -> Result<Vec<u8>> {
+        let mut out = match resp.content_length() {
+            Some(len) if len <= 64 * 1024 * 1024 => Vec::with_capacity(len as usize),
+            _ => Vec::new(),
+        };
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            if let Some(counter) = &self.transfer_counter {
+                counter.add_downloaded(bytes.len() as u64);
+            }
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
     }
 
     fn is_zh(&self) -> bool {
@@ -401,11 +590,13 @@ impl ApiClient {
     }
 
     pub async fn put_object(&self, sha: &str, kind: Kind, bytes: Vec<u8>) -> Result<()> {
+        let (len, body) = metered_body(bytes, self.transfer_counter.as_ref());
         let resp = self
             .req(Method::PUT, &format!("/v1/objects/{sha}"))
             .header(HEADER_OBJECT, kind.as_str())
             .header("Content-Type", "application/octet-stream")
-            .body(bytes)
+            .header(reqwest::header::CONTENT_LENGTH, len)
+            .body(body)
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -428,7 +619,7 @@ impl ApiClient {
             .and_then(|v| v.to_str().ok())
             .and_then(Kind::parse)
             .unwrap_or(Kind::Blob);
-        let bytes = resp.bytes().await?.to_vec();
+        let bytes = self.read_metered_bytes(resp).await?;
         Ok((kind, bytes))
     }
 
@@ -436,10 +627,11 @@ impl ApiClient {
         if objects.is_empty() {
             return Ok(());
         }
-        let body = encode_batch(objects);
+        let (len, body) = metered_body(encode_batch(objects), self.transfer_counter.as_ref());
         let resp = self
             .req(Method::POST, "/v1/objects/upload")
             .header("Content-Type", "application/octet-stream")
+            .header(reqwest::header::CONTENT_LENGTH, len)
             .body(body)
             .send()
             .await?;
@@ -461,7 +653,7 @@ impl ApiClient {
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
-        let bytes = resp.bytes().await?;
+        let bytes = self.read_metered_bytes(resp).await?;
         decode_batch(&bytes)
     }
 
@@ -491,10 +683,14 @@ impl ApiClient {
             expect: Option<&'a str>,
             commit: &'a str,
         }
-        let body = encode_framed(&PushHead { expect, commit }, objects);
+        let (len, body) = metered_body(
+            encode_framed(&PushHead { expect, commit }, objects),
+            self.transfer_counter.as_ref(),
+        );
         let resp = self
             .req(Method::POST, &format!("/v1/libraries/{library_id}/commit"))
             .header("Content-Type", "application/octet-stream")
+            .header(reqwest::header::CONTENT_LENGTH, len)
             .body(body)
             .send()
             .await?;
@@ -534,7 +730,7 @@ impl ApiClient {
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
-        let bytes = resp.bytes().await?;
+        let bytes = self.read_metered_bytes(resp).await?;
         decode_framed(&bytes)
     }
 
@@ -547,6 +743,26 @@ impl ApiClient {
             .send()
             .await
             .context(self.msg("Failed to list remote directory", "请求云端目录失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn search_entries(
+        &self,
+        library_id: &str,
+        path: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<SearchResponse> {
+        let limit_str = limit.to_string();
+        let resp = self
+            .req(Method::GET, &format!("/v1/libraries/{library_id}/fs/search"))
+            .query(&[("q", query), ("path", path), ("limit", &limit_str)])
+            .send()
+            .await
+            .context(self.msg("Failed to search cloud files", "搜索云端文件失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }
@@ -1104,6 +1320,132 @@ mod tests {
         // 5. delete_entry
         let h4 = api.delete_entry("l_1", "docs/renamed.txt").await.unwrap();
         assert_eq!(h4.seq, 4);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metered_put_and_get_object_update_transfer_counter() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![b'x'; 150 * 1024]; // > 64 KiB to exercise multi-chunk metered_body
+        let expected = payload.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).await.unwrap();
+                }
+
+                let mut stream = reader.into_inner();
+                if req_line.starts_with("PUT /v1/objects/") {
+                    assert_eq!(body.len(), expected.len());
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else if req_line.starts_with("GET /v1/objects/") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nCloudCove-Object: blob\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        expected.len()
+                    );
+                    stream.write_all(header.as_bytes()).await.unwrap();
+                    stream.write_all(&expected).await.unwrap();
+                } else {
+                    panic!("unexpected request: {req_line}");
+                }
+            }
+        });
+
+        let counter = Arc::new(TransferCounter::default());
+        let api = ApiClient::new(&format!("http://{addr}"), Some("tok".into()))
+            .unwrap()
+            .with_transfer_counter(counter.clone());
+
+        api.put_object(&"a".repeat(64), Kind::Blob, payload.clone())
+            .await
+            .unwrap();
+        let (kind, downloaded) = api.get_object(&"a".repeat(64)).await.unwrap();
+        assert_eq!(kind, Kind::Blob);
+        assert_eq!(downloaded.len(), payload.len());
+
+        let (up, down) = counter.snapshot();
+        assert_eq!(up, payload.len() as u64);
+        assert_eq!(down, payload.len() as u64);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn search_entries_queries_fs_search_endpoint() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            assert!(req_line.starts_with("GET /v1/libraries/l_1/fs/search?"));
+            assert!(req_line.contains("q=report"));
+            assert!(req_line.contains("path=docs"));
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = serde_json::json!({
+                "path": "docs",
+                "query": "report",
+                "head": { "commit": null, "seq": 1 },
+                "items": [{
+                    "path": "docs/2026/Report.pdf",
+                    "name": "Report.pdf",
+                    "kind": "file",
+                    "sha": "a".repeat(64),
+                    "size": 42,
+                    "mtime": 1000
+                }],
+                "truncated": false
+            })
+            .to_string();
+            let mut stream = reader.into_inner();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let api = ApiClient::new(&format!("http://{addr}"), Some("tok".into())).unwrap();
+        let res = api.search_entries("l_1", "docs", "report", 50).await.unwrap();
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].path, "docs/2026/Report.pdf");
+        assert!(!res.truncated);
 
         server.await.unwrap();
     }
