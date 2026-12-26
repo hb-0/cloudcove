@@ -11,21 +11,21 @@ Cross-platform native desktop sync client built with Rust and GPUI 0.3 for **mac
 
 ## Prebuilt Downloads
 
-Download prebuilt macOS (`CloudCove-macos-arm64.zip`) and Windows (`CloudCove-windows-x64.zip`) binaries from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
+Download prebuilt macOS (`CloudCove-macos-arm64.dmg`) and Windows (`CloudCove-windows-x64.zip`) packages from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
 
-> **macOS Gatekeeper Note**: Prebuilt macOS bundles use ad-hoc signing (`codesign --sign -`). If macOS warns that the app is damaged or from an unidentified developer after downloading, remove the quarantine attribute once:
+> **macOS First-Launch Note**: Open `CloudCove-macos-arm64.dmg` and drag `CloudCove.app` into **Applications**. Prebuilt macOS bundles use free ad-hoc signing (`codesign --sign -`, not Apple Developer notarized). If macOS Gatekeeper blocks the first launch, run once in Terminal (or click **Open Anyway** in **System Settings → Privacy & Security**):
 > ```bash
-> xattr -cr /path/to/CloudCove.app
+> xattr -cr /Applications/CloudCove.app
 > ```
 
 ## Building from Source
 
-### macOS (packages into `CloudCove.app` with no Terminal window)
+### macOS (packages into `CloudCove.app` / `.dmg` with no Terminal window)
 
 ```bash
 cd client
-./scripts/bundle-macos.sh
-# Output: client/dist/CloudCove.app (drag into /Applications to install)
+./scripts/bundle-macos.sh        # Output: client/dist/CloudCove.app
+./scripts/bundle-macos.sh --dmg  # Output: client/dist/CloudCove-macos-<arch>.dmg
 ```
 
 > Note: `gpui_platform` is configured with `runtime_shaders`, so only macOS Command Line Tools are required (no full Xcode installation needed).

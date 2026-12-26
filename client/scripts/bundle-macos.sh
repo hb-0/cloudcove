@@ -3,15 +3,21 @@ set -euo pipefail
 
 # Build and package CloudCove into a native macOS .app bundle (no Terminal window on double-click).
 # Usage:
-#   ./scripts/bundle-macos.sh            # release build (default)
+#   ./scripts/bundle-macos.sh            # release .app bundle (default)
+#   ./scripts/bundle-macos.sh --dmg      # also package a drag-to-Applications .dmg image
 #   ./scripts/bundle-macos.sh --debug    # fast debug build
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CLIENT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROFILE="release"
-if [[ "${1:-}" == "--debug" ]]; then
-  PROFILE="debug"
-fi
+MAKE_DMG=0
+for arg in "$@"; do
+  case "$arg" in
+    --debug) PROFILE="debug" ;;
+    --dmg) MAKE_DMG=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+  esac
+done
 
 cd "$CLIENT_DIR"
 if [[ "$PROFILE" == "release" ]]; then
@@ -73,3 +79,16 @@ EOF
 codesign --force --deep --sign - "$APP_DIR"
 
 echo "打包完成: $APP_DIR"
+
+if [[ "$MAKE_DMG" -eq 1 ]]; then
+  ARCH="$(uname -m)"
+  DMG_STAGE="$OUT_DIR/.dmg-stage"
+  DMG_OUT="$OUT_DIR/CloudCove-macos-${ARCH}.dmg"
+  rm -rf "$DMG_STAGE" "$DMG_OUT"
+  mkdir -p "$DMG_STAGE"
+  cp -R "$APP_DIR" "$DMG_STAGE/CloudCove.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  hdiutil create -volname "CloudCove" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  rm -rf "$DMG_STAGE"
+  echo "DMG 打包完成: $DMG_OUT"
+fi
