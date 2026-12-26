@@ -60,6 +60,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     placeholder: SharedString,
     masked: bool,
+    dark: bool,
+    pill: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -79,6 +81,8 @@ impl TextInput {
             marked_range: None,
             placeholder: placeholder.into(),
             masked,
+            dark: false,
+            pill: false,
         }
     }
 
@@ -87,6 +91,23 @@ impl TextInput {
         let len = self.value.len();
         self.selected_range = len..len;
         self
+    }
+
+    pub fn with_dark(mut self, dark: bool) -> Self {
+        self.dark = dark;
+        self
+    }
+
+    pub fn with_pill(mut self, pill: bool) -> Self {
+        self.pill = pill;
+        self
+    }
+
+    pub fn set_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if self.dark != dark {
+            self.dark = dark;
+            cx.notify();
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -381,6 +402,26 @@ impl Render for TextInput {
             )
         };
 
+        let (bg, border, text_col, ph_col, sel_bg, caret_col) = if self.dark {
+            (
+                if focused { rgb(0x171b26) } else { rgb(0x1c212e) },
+                if focused { rgb(0x6e9bff) } else { rgb(0x2b3347) },
+                rgb(0xe6e8f2),
+                rgb(0x8c93a8),
+                rgb(0x1a3366),
+                rgb(0x6e9bff),
+            )
+        } else {
+            (
+                if focused { rgb(0xffffff) } else { rgb(0xf7f8fd) },
+                if focused { rgb(0x0050cb) } else { rgb(0xe2e6f2) },
+                rgb(0x191b24),
+                rgb(0x727687),
+                rgb(0xe3ecff),
+                rgb(0x0050cb),
+            )
+        };
+
         div()
             .id(ElementId::Name(format!("input-{}", entity.entity_id()).into()))
             .key_context("CloudCoveInput")
@@ -406,14 +447,14 @@ impl Render for TextInput {
             .relative()
             .flex()
             .items_center()
-            .h(px(36.))
-            .px(px(10.))
+            .h(if self.pill { px(32.) } else { px(38.) })
+            .px(if self.pill { px(14.) } else { px(12.) })
             .w_full()
-            .rounded(px(8.))
-            .bg(rgb(0xffffff))
+            .rounded(if self.pill { px(999.) } else { px(12.) })
+            .bg(bg)
             .border_1()
-            .border_color(if focused { rgb(0x2563eb) } else { rgb(0xd0d5dd) })
-            .text_size(px(13.5))
+            .border_color(border)
+            .text_size(if self.pill { px(12.5) } else { px(13.5) })
             .cursor_text()
             .overflow_hidden()
             .child(
@@ -431,27 +472,27 @@ impl Render for TextInput {
                     .flex()
                     .items_center()
                     .child(if focused {
-                        div().w(px(1.5)).h(px(16.)).bg(rgb(0x2563eb)).mr(px(1.))
+                        div().w(px(1.5)).h(px(16.)).bg(caret_col).mr(px(1.))
                     } else {
                         div()
                     })
-                    .child(div().text_color(rgb(0x98a2b3)).child(self.placeholder.clone()))
+                    .child(div().text_color(ph_col).child(self.placeholder.clone()))
             } else if selected_all && focused {
                 div()
                     .px(px(2.))
-                    .rounded(px(3.))
-                    .bg(rgb(0xdbeafe))
-                    .text_color(rgb(0x1f2329))
+                    .rounded(px(4.))
+                    .bg(sel_bg)
+                    .text_color(text_col)
                     .child(format!("{before}{after}"))
             } else {
                 div()
                     .flex()
                     .items_center()
-                    .text_color(rgb(0x1f2329))
+                    .text_color(text_col)
                     .whitespace_nowrap()
                     .child(before)
                     .child(if focused {
-                        div().w(px(1.5)).h(px(16.)).bg(rgb(0x2563eb))
+                        div().w(px(1.5)).h(px(16.)).bg(caret_col)
                     } else {
                         div()
                     })

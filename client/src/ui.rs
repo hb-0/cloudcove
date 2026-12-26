@@ -93,11 +93,170 @@ struct DownloadDialogState {
     remember_default: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeMode {
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    fn resolve(saved: Option<&str>, appearance: WindowAppearance) -> Self {
+        match saved {
+            Some("dark") => Self::Dark,
+            Some("light") => Self::Light,
+            _ => match appearance {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::Dark,
+                _ => Self::Light,
+            },
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn toggle(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Light,
+        }
+    }
+
+    fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
+    }
+
+    fn palette(self) -> ThemePalette {
+        match self {
+            Self::Light => ThemePalette::light(),
+            Self::Dark => ThemePalette::dark(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThemePalette {
+    is_dark: bool,
+    bg: Rgba,
+    surface: Rgba,
+    surface_low: Rgba,
+    surface_container: Rgba,
+    surface_high: Rgba,
+    hover: Rgba,
+    border: Rgba,
+    text: Rgba,
+    muted: Rgba,
+    outline: Rgba,
+    primary: Rgba,
+    primary_h: Rgba,
+    on_primary: Rgba,
+    primary_c: Rgba,
+    on_primary_c: Rgba,
+    secondary: Rgba,
+    tertiary: Rgba,
+    tertiary_c: Rgba,
+    on_tertiary_c: Rgba,
+    success_c: Rgba,
+    on_success_c: Rgba,
+    danger: Rgba,
+    danger_c: Rgba,
+    on_danger_c: Rgba,
+    backdrop: Rgba,
+    toast_bg: Rgba,
+    toast_fg: Rgba,
+}
+
+impl ThemePalette {
+    fn light() -> Self {
+        Self {
+            is_dark: false,
+            bg: rgb(0xf5f7fc),
+            surface: rgb(0xffffff),
+            surface_low: rgb(0xf7f8fd),
+            surface_container: rgb(0xeff2fa),
+            surface_high: rgb(0xe6e9f4),
+            hover: rgb(0xf2f5fc),
+            border: rgb(0xe2e6f2),
+            text: rgb(0x191b24),
+            muted: rgb(0x5a5e6e),
+            outline: rgb(0x727687),
+            primary: rgb(0x0050cb),
+            primary_h: rgb(0x003fa3),
+            on_primary: rgb(0xffffff),
+            primary_c: rgb(0xe3ecff),
+            on_primary_c: rgb(0x003b99),
+            secondary: rgb(0x425ca0),
+            tertiary: rgb(0xa33200),
+            tertiary_c: rgb(0xffede6),
+            on_tertiary_c: rgb(0x7a2500),
+            success_c: rgb(0xe0f4f1),
+            on_success_c: rgb(0x0a4f4a),
+            danger: rgb(0xba1a1a),
+            danger_c: rgb(0xffdad6),
+            on_danger_c: rgb(0x93000a),
+            backdrop: rgba(0x10131c66),
+            toast_bg: rgb(0x191b24),
+            toast_fg: rgb(0xffffff),
+        }
+    }
+
+    fn dark() -> Self {
+        Self {
+            is_dark: true,
+            bg: rgb(0x10131c),
+            surface: rgb(0x171b26),
+            surface_low: rgb(0x1c212e),
+            surface_container: rgb(0x222838),
+            surface_high: rgb(0x2b3245),
+            hover: rgb(0x1e2433),
+            border: rgb(0x2b3347),
+            text: rgb(0xe6e8f2),
+            muted: rgb(0xa6aec4),
+            outline: rgb(0x8c93a8),
+            primary: rgb(0x6e9bff),
+            primary_h: rgb(0x8cb0ff),
+            on_primary: rgb(0x002360),
+            primary_c: rgb(0x1a3366),
+            on_primary_c: rgb(0xdce6ff),
+            secondary: rgb(0xa9bdf8),
+            tertiary: rgb(0xffb59d),
+            tertiary_c: rgb(0x4d2518),
+            on_tertiary_c: rgb(0xffdbd0),
+            success_c: rgb(0x133a37),
+            on_success_c: rgb(0xccfbf1),
+            danger: rgb(0xffb4ab),
+            danger_c: rgb(0x4b1518),
+            on_danger_c: rgb(0xffdad6),
+            backdrop: rgba(0x07090eb0),
+            toast_bg: rgb(0xe6e8f2),
+            toast_fg: rgb(0x10131c),
+        }
+    }
+
+    fn card_shadow(self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: if self.is_dark {
+                rgba(0x00000048).into()
+            } else {
+                rgba(0x0f172a0d).into()
+            },
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(20.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    }
+}
+
 pub struct CloudCoveApp {
     rt: Arc<Runtime>,
     config_dir: PathBuf,
     config: AppConfig,
     lang: Lang,
+    theme: ThemeMode,
     manager: SyncManager,
 
     // Auth form state
@@ -227,18 +386,37 @@ impl CloudCoveApp {
     ) -> Self {
         let config = AppConfig::load(&config_dir).unwrap_or_default();
         let lang = Lang::resolve(config.language.as_deref());
+        let theme = ThemeMode::resolve(config.theme.as_deref(), window.appearance());
+        let is_dark = theme.is_dark();
         let default_server = config
             .account
             .as_ref()
             .map(|a| a.server_url.clone())
             .unwrap_or_else(|| "http://localhost:8787".to_string());
 
-        let server_input = cx.new(|cx| TextInput::new("http://localhost:8787", false, cx).with_value(default_server));
-        let user_input = cx.new(|cx| TextInput::new(lang.t("Username", "用户名"), false, cx));
-        let pass_input = cx.new(|cx| TextInput::new(lang.t("Password (at least 6 chars)", "密码（至少 6 位）"), true, cx));
-        let name_dialog_input = cx.new(|cx| TextInput::new(lang.t("Enter name", "输入名称"), false, cx));
-        let search_input = cx.new(|cx| TextInput::new(lang.t("Search files...", "搜索文件名..."), false, cx));
-        let rename_input = cx.new(|cx| TextInput::new(lang.t("Enter new name", "输入新名称"), false, cx));
+        let server_input = cx.new(|cx| {
+            TextInput::new("http://localhost:8787", false, cx)
+                .with_value(default_server)
+                .with_dark(is_dark)
+        });
+        let user_input = cx.new(|cx| {
+            TextInput::new(lang.t("Username", "用户名"), false, cx).with_dark(is_dark)
+        });
+        let pass_input = cx.new(|cx| {
+            TextInput::new(lang.t("Password (at least 6 chars)", "密码（至少 6 位）"), true, cx)
+                .with_dark(is_dark)
+        });
+        let name_dialog_input = cx.new(|cx| {
+            TextInput::new(lang.t("Enter name", "输入名称"), false, cx).with_dark(is_dark)
+        });
+        let search_input = cx.new(|cx| {
+            TextInput::new(lang.t("Search files...", "搜索文件名..."), false, cx)
+                .with_dark(is_dark)
+                .with_pill(true)
+        });
+        let rename_input = cx.new(|cx| {
+            TextInput::new(lang.t("Enter new name", "输入新名称"), false, cx).with_dark(is_dark)
+        });
 
         // Wire Tab & Enter between login form fields
         let u_clone = user_input.clone();
@@ -296,6 +474,7 @@ impl CloudCoveApp {
             config_dir,
             config,
             lang,
+            theme,
             manager,
             register_mode: false,
             auth_busy: false,
@@ -444,6 +623,25 @@ impl CloudCoveApp {
         });
 
         self.apply_watchers();
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme = self.theme.toggle();
+        self.config.theme = Some(self.theme.code().to_string());
+        let _ = self.config.save(&self.config_dir);
+
+        let dark = self.theme.is_dark();
+        for inp in [
+            &self.server_input,
+            &self.user_input,
+            &self.pass_input,
+            &self.name_dialog_input,
+            &self.search_input,
+            &self.rename_input,
+        ] {
+            inp.update(cx, |i, cx| i.set_dark(dark, cx));
+        }
         cx.notify();
     }
 
@@ -1691,32 +1889,45 @@ impl CloudCoveApp {
     fn render_auth(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_reg = self.register_mode;
         let lang = self.lang;
+        let t = self.theme.palette();
         div()
             .relative()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0xf4f6f9))
+            .bg(t.bg)
+            .text_color(t.text)
             .child(
                 div()
                     .absolute()
-                    .top(px(16.))
-                    .right(px(20.))
+                    .top(px(18.))
+                    .right(px(22.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(theme_toggle_btn(
+                        "btn-theme-auth",
+                        lang,
+                        t,
+                        cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
+                    ))
                     .child(lang_toggle_btn(
                         "btn-lang-auth",
                         lang,
+                        t,
                         cx.listener(|this, _, _, cx| this.toggle_language(cx)),
                     )),
             )
             .child(
                 div()
-                    .w(px(410.))
-                    .p(px(28.))
-                    .rounded(px(14.))
-                    .bg(rgb(0xffffff))
+                    .w(px(420.))
+                    .p(px(32.))
+                    .rounded(px(24.))
+                    .bg(t.surface)
                     .border_1()
-                    .border_color(rgb(0xe4e7ec))
+                    .border_color(t.border)
+                    .shadow(t.card_shadow())
                     .flex()
                     .flex_col()
                     .gap(px(14.))
@@ -1724,31 +1935,52 @@ impl CloudCoveApp {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
-                            .child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(rgb(0x101828)).child("CloudCove"))
-                            .child(div().text_size(px(13.)).text_color(rgb(0x667085)).child(lang.t(
-                                "Private cloud desktop sync client (macOS / Windows)",
-                                "私有云盘桌面同步客户端（支持 macOS / Windows）",
-                            ))),
+                            .items_center()
+                            .gap(px(8.))
+                            .pb(px(4.))
+                            .child(brand_mark(t, true))
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child("CloudCove"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(t.muted)
+                                    .child(lang.t(
+                                        "Private cloud desktop sync client (macOS / Windows)",
+                                        "私有云盘桌面同步客户端（支持 macOS / Windows）",
+                                    )),
+                            ),
                     )
                     .child(
                         div()
+                            .p(px(4.))
+                            .rounded_full()
+                            .bg(t.surface_container)
                             .flex()
-                            .gap(px(8.))
+                            .gap(px(4.))
                             .child(
                                 div()
                                     .id("tab-login")
                                     .flex_1()
                                     .h(px(34.))
-                                    .rounded(px(8.))
+                                    .rounded_full()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .bg(if !is_reg { rgb(0x2563eb) } else { rgb(0xf2f4f7) })
-                                    .text_color(if !is_reg { rgb(0xffffff) } else { rgb(0x344054) })
+                                    .font_weight(if !is_reg {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .bg(if !is_reg { t.surface } else { t.surface_container })
+                                    .text_color(if !is_reg { t.primary } else { t.muted })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.register_mode = false;
                                         this.auth_error = None;
@@ -1761,15 +1993,19 @@ impl CloudCoveApp {
                                     .id("tab-register")
                                     .flex_1()
                                     .h(px(34.))
-                                    .rounded(px(8.))
+                                    .rounded_full()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .bg(if is_reg { rgb(0x2563eb) } else { rgb(0xf2f4f7) })
-                                    .text_color(if is_reg { rgb(0xffffff) } else { rgb(0x344054) })
+                                    .font_weight(if is_reg {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .bg(if is_reg { t.surface } else { t.surface_container })
+                                    .text_color(if is_reg { t.primary } else { t.muted })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.register_mode = true;
                                         this.auth_error = None;
@@ -1778,30 +2014,30 @@ impl CloudCoveApp {
                                     .child(lang.t("Register", "注册新账号")),
                             ),
                     )
-                    .child(field_block(lang.t("Server URL", "服务器地址"), self.server_input.clone()))
-                    .child(field_block(lang.t("Username", "用户名"), self.user_input.clone()))
-                    .child(field_block(lang.t("Password", "密码"), self.pass_input.clone()))
+                    .child(field_block(lang.t("Server URL", "服务器地址"), self.server_input.clone(), t))
+                    .child(field_block(lang.t("Username", "用户名"), self.user_input.clone(), t))
+                    .child(field_block(lang.t("Password", "密码"), self.pass_input.clone(), t))
                     .when_some(self.auth_error.clone(), |el, err| {
                         el.child(
                             div()
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(px(8.))
-                                .bg(rgb(0xfef2f2))
-                                .border_1()
-                                .border_color(rgb(0xfecaca))
+                                .px(px(12.))
+                                .py(px(9.))
+                                .rounded(px(12.))
+                                .bg(t.danger_c)
                                 .text_size(px(12.5))
-                                .text_color(rgb(0xdc2626))
+                                .text_color(t.on_danger_c)
                                 .child(err),
                         )
                     })
                     .child(
                         div()
                             .id("btn-auth-submit")
-                            .h(px(38.))
-                            .rounded(px(8.))
-                            .bg(if self.auth_busy { rgb(0x93c5fd) } else { rgb(0x2563eb) })
-                            .text_color(rgb(0xffffff))
+                            .mt(px(4.))
+                            .h(px(40.))
+                            .rounded_full()
+                            .bg(if self.auth_busy { t.primary_c } else { t.primary })
+                            .hover(move |s| s.bg(t.primary_h))
+                            .text_color(if self.auth_busy { t.on_primary_c } else { t.on_primary })
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
@@ -1822,6 +2058,7 @@ impl CloudCoveApp {
 
     fn render_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
+        let t = self.theme.palette();
         let acct = self.config.account.clone().unwrap();
         let (used_bytes, quota_bytes, storage_label, webdav_url) = match &self.me {
             Some(m) => (
@@ -1842,13 +2079,13 @@ impl CloudCoveApp {
             .collect();
 
         let body = if self.browser.is_some() {
-            self.render_cloud_browser(&bindings_by_id, cx)
+            self.render_cloud_browser(&bindings_by_id, t, cx)
         } else {
             let mut cards = Vec::new();
             for lib in &self.libraries {
                 let binding = bindings_by_id.get(&lib.id).cloned();
                 let status = self.statuses.get(&lib.id).cloned();
-                cards.push(self.render_library_card(lib.clone(), binding, status, cx));
+                cards.push(self.render_library_card(lib.clone(), binding, status, t, cx));
             }
             div()
                 .flex_1()
@@ -1859,7 +2096,7 @@ impl CloudCoveApp {
                 .child(
                     div()
                         .px(px(20.))
-                        .py(px(12.))
+                        .py(px(14.))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1873,6 +2110,7 @@ impl CloudCoveApp {
                                     "btn-create-lib",
                                     lang.t("+ New Library", "+ 新建资料库"),
                                     true,
+                                    t,
                                     cx.listener(|this, _, window, cx| {
                                         this.open_name_dialog(NameDialogKind::CreateLibrary, window, cx);
                                     }),
@@ -1883,10 +2121,10 @@ impl CloudCoveApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(action_btn(
+                                .child(soft_btn(
                                     "btn-sync-all",
                                     lang.t("Sync All", "全部立即同步"),
-                                    true,
+                                    t,
                                     cx.listener(|this, _, _, cx| {
                                         this.manager.trigger_all();
                                         let msg = this.lang.t(
@@ -1904,6 +2142,7 @@ impl CloudCoveApp {
                                         lang.t("Pause Sync", "暂停自动同步")
                                     },
                                     false,
+                                    t,
                                     cx.listener(|this, _, _, cx| this.toggle_global_pause(cx)),
                                 )),
                         ),
@@ -1918,17 +2157,18 @@ impl CloudCoveApp {
                         .pb(px(12.))
                         .flex()
                         .flex_col()
-                        .gap(px(10.))
+                        .gap(px(12.))
                         .child(if cards.is_empty() {
                             div()
-                                .p(px(40.))
-                                .rounded(px(12.))
-                                .bg(rgb(0xffffff))
+                                .p(px(44.))
+                                .rounded(px(18.))
+                                .bg(t.surface)
                                 .border_1()
-                                .border_color(rgb(0xe4e7ec))
+                                .border_color(t.border)
+                                .shadow(t.card_shadow())
                                 .flex()
                                 .justify_center()
-                                .text_color(rgb(0x667085))
+                                .text_color(t.muted)
                                 .child(if self.loading_libs {
                                     lang.t("Loading cloud libraries...", "正在加载云端资料库...")
                                 } else {
@@ -1939,7 +2179,7 @@ impl CloudCoveApp {
                                 })
                                 .into_any_element()
                         } else {
-                            div().flex().flex_col().gap(px(10.)).children(cards).into_any_element()
+                            div().flex().flex_col().gap(px(12.)).children(cards).into_any_element()
                         }),
                 )
                 .into_any_element()
@@ -1951,57 +2191,96 @@ impl CloudCoveApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0xf4f6f9))
-            .text_color(rgb(0x1f2329))
+            .bg(t.bg)
+            .text_color(t.text)
             .relative()
             // Top bar
             .child(
                 div()
-                    .h(px(56.))
+                    .h(px(58.))
                     .px(px(20.))
-                    .bg(rgb(0xffffff))
+                    .bg(t.surface)
                     .border_b_1()
-                    .border_color(rgb(0xe4e7ec))
+                    .border_color(t.border)
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child("CloudCove"))
-                            .child(badge(storage_label, rgb(0xeff6ff), rgb(0x1d4ed8)))
-                            .child(div().text_size(px(12.5)).text_color(rgb(0x667085)).child(format!("{} · {}", acct.username, acct.server_url))),
+                            .min_w_0()
+                            .child(brand_mark(t, false))
+                            .child(
+                                div()
+                                    .text_size(px(16.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child("CloudCove"),
+                            )
+                            .child(badge(storage_label, t.primary_c, t.on_primary_c))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(t.muted)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(format!("{} · {}", acct.username, acct.server_url)),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .when_some(global_speed, |el, speed| {
-                                el.child(badge(&speed, rgb(0xeff6ff), rgb(0x1d4ed8)))
+                                el.child(badge(&speed, t.success_c, t.on_success_c))
                             })
                             .child(
                                 div()
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded_full()
+                                    .bg(t.surface_low)
+                                    .border_1()
+                                    .border_color(t.border)
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(div().text_size(px(12.)).text_color(rgb(0x667085)).child(format!("{} / {}", fmt_bytes(used_bytes), fmt_bytes(quota_bytes))))
                                     .child(
                                         div()
-                                            .w(px(84.))
+                                            .text_size(px(12.))
+                                            .text_color(t.muted)
+                                            .whitespace_nowrap()
+                                            .child(format!(
+                                                "{} / {}",
+                                                fmt_bytes(used_bytes),
+                                                fmt_bytes(quota_bytes)
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(72.))
                                             .h(px(6.))
-                                            .rounded(px(99.))
-                                            .bg(rgb(0xe4e7ec))
+                                            .rounded_full()
+                                            .bg(t.surface_high)
                                             .overflow_hidden()
-                                            .child(div().h_full().w(px(84. * ratio / 100.0)).bg(rgb(0x2563eb))),
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .rounded_full()
+                                                    .w(px(72. * ratio / 100.0))
+                                                    .bg(t.primary),
+                                            ),
                                     ),
                             )
                             .child(action_btn(
                                 "btn-copy-dav",
                                 lang.t("Copy WebDAV", "复制 WebDAV"),
                                 false,
+                                t,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(webdav_url.clone()));
                                     let msg = this.lang.t("WebDAV URL copied", "已复制 WebDAV 挂载地址");
@@ -2016,6 +2295,7 @@ impl CloudCoveApp {
                                     lang.t("Refresh", "刷新")
                                 },
                                 false,
+                                t,
                                 cx.listener(|this, _, _, cx| {
                                     this.refresh_account_and_libs(cx);
                                     if this.browser.is_some() {
@@ -2023,38 +2303,52 @@ impl CloudCoveApp {
                                     }
                                 }),
                             ))
-                            .child(action_btn(
-                                "btn-logout",
-                                lang.t("Sign out", "退出"),
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.logout(cx);
-                                }),
+                            .child(theme_toggle_btn(
+                                "btn-theme-workspace",
+                                lang,
+                                t,
+                                cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
                             ))
                             .child(lang_toggle_btn(
                                 "btn-lang-workspace",
                                 lang,
+                                t,
                                 cx.listener(|this, _, _, cx| this.toggle_language(cx)),
+                            ))
+                            .child(action_btn(
+                                "btn-logout",
+                                lang.t("Sign out", "退出"),
+                                false,
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.logout(cx);
+                                }),
                             )),
                     ),
             )
             // Main body (either library list or cloud file browser)
             .child(body)
-            // Live activity log panel
+            // Live activity log panel (elevated rounded card)
             .child(
                 div()
-                    .h(px(145.))
-                    .bg(rgb(0xffffff))
-                    .border_t_1()
-                    .border_color(rgb(0xe4e7ec))
+                    .mx(px(20.))
+                    .mb(px(14.))
+                    .h(px(142.))
+                    .rounded(px(16.))
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow(t.card_shadow())
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
-                            .px(px(20.))
+                            .px(px(16.))
                             .py(px(8.))
                             .border_b_1()
-                            .border_color(rgb(0xf2f4f7))
+                            .border_color(t.border)
+                            .bg(t.surface_low)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2062,16 +2356,17 @@ impl CloudCoveApp {
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x475467))
+                                    .text_color(t.text)
                                     .child(lang.t(
                                         "Live Activity (Sync & Cloud Transfer Log)",
                                         "实时动态（同步记录与云端上传/下载日志）",
                                     )),
                             )
-                            .child(action_btn(
+                            .child(small_btn(
                                 "btn-clear-log",
                                 lang.t("Clear Log", "清空日志"),
                                 false,
+                                t,
                                 cx.listener(|this, _, _, cx| {
                                     this.logs.clear();
                                     cx.notify();
@@ -2083,15 +2378,15 @@ impl CloudCoveApp {
                             .id("log-scroll")
                             .flex_1()
                             .overflow_y_scroll()
-                            .px(px(20.))
-                            .py(px(6.))
+                            .px(px(16.))
+                            .py(px(8.))
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(5.))
                             .children(if self.logs.is_empty() {
                                 vec![div()
                                     .text_size(px(12.))
-                                    .text_color(rgb(0x98a2b3))
+                                    .text_color(t.outline)
                                     .child(lang.t(
                                         "No activity yet — click Browse Cloud to manage/transfer files, or link a local folder for auto bidirectional sync.",
                                         "暂无记录 — 可直接点击「浏览云端」管理/上传/下载文件，或绑定本地目录自动双向同步。",
@@ -2109,11 +2404,11 @@ impl CloudCoveApp {
                                             .flex()
                                             .gap(px(8.))
                                             .text_size(px(12.))
-                                            .child(div().text_color(rgb(0x98a2b3)).child(format!("[{}]", log.time_text)))
-                                            .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(0x344054)).child(log.library_name.clone()))
+                                            .child(div().text_color(t.outline).child(format!("[{}]", log.time_text)))
+                                            .child(div().font_weight(FontWeight::MEDIUM).text_color(t.text).child(log.library_name.clone()))
                                             .child(
                                                 div()
-                                                    .text_color(if log.is_error { rgb(0xdc2626) } else { rgb(0x475467) })
+                                                    .text_color(if log.is_error { t.danger } else { t.muted })
                                                     .child(text),
                                             )
                                             .into_any_element()
@@ -2124,25 +2419,27 @@ impl CloudCoveApp {
             )
             // Create library / folder modal dialog
             .when_some(self.name_dialog, |el, kind| {
-                el.child(self.render_name_dialog(kind, cx))
+                el.child(self.render_name_dialog(kind, t, cx))
             })
             // Download directory modal dialog
             .when_some(self.download_dialog.clone(), |el, dlg| {
-                el.child(self.render_download_dialog(dlg, cx))
+                el.child(self.render_download_dialog(dlg, t, cx))
             })
             // Floating toast
             .when_some(self.toast.clone(), |el, msg| {
                 el.child(
                     div()
                         .absolute()
-                        .right(px(20.))
-                        .bottom(px(20.))
-                        .px(px(14.))
+                        .right(px(22.))
+                        .bottom(px(22.))
+                        .px(px(16.))
                         .py(px(9.))
-                        .rounded(px(10.))
-                        .bg(rgb(0x101828))
-                        .text_color(rgb(0xffffff))
+                        .rounded_full()
+                        .bg(t.toast_bg)
+                        .text_color(t.toast_fg)
+                        .shadow(t.card_shadow())
                         .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
                         .child(msg),
                 )
             })
@@ -2151,6 +2448,7 @@ impl CloudCoveApp {
     fn render_cloud_browser(
         &self,
         bindings_by_id: &HashMap<String, SyncBinding>,
+        t: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.lang;
@@ -2167,10 +2465,10 @@ impl CloudCoveApp {
             div()
                 .id("crumb-root")
                 .cursor_pointer()
-                .text_size(px(13.5))
+                .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if cur_path.is_empty() { rgb(0x101828) } else { rgb(0x2563eb) })
-                .hover(|s| s.text_color(rgb(0x1d4ed8)))
+                .text_color(if cur_path.is_empty() { t.text } else { t.primary })
+                .hover(move |s| s.text_color(t.primary_h))
                 .on_click(cx.listener(|this, _, _, cx| this.navigate_browser_path(String::new(), cx)))
                 .child(lib.name.clone())
                 .into_any_element(),
@@ -2185,7 +2483,7 @@ impl CloudCoveApp {
                 crumbs.push(
                     div()
                         .text_size(px(13.))
-                        .text_color(rgb(0x98a2b3))
+                        .text_color(t.outline)
                         .child("/")
                         .into_any_element(),
                 );
@@ -2193,14 +2491,14 @@ impl CloudCoveApp {
                     div()
                         .id(SharedString::from(format!("crumb-{idx}")))
                         .cursor_pointer()
-                        .text_size(px(13.5))
+                        .text_size(px(14.))
                         .font_weight(if idx == last_idx {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(if idx == last_idx { rgb(0x101828) } else { rgb(0x2563eb) })
-                        .hover(|s| s.text_color(rgb(0x1d4ed8)))
+                        .text_color(if idx == last_idx { t.text } else { t.primary })
+                        .hover(move |s| s.text_color(t.primary_h))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.navigate_browser_path(target.clone(), cx);
                         }))
@@ -2239,32 +2537,32 @@ impl CloudCoveApp {
                         .flex_1()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .child(div().text_size(px(14.)).child(if is_dir { "📁" } else { "📄" }))
+                        .gap(px(10.))
+                        .child(file_type_chip(is_dir, &item.name, t))
                         .child(div().w(px(280.)).child(self.rename_input.clone()))
                         .into_any_element()
                 } else {
                     let nav_path = full_path.clone();
-                    let label = format!("{} {}", if is_dir { "📁" } else { "📄" }, item.name);
                     let mut el = div()
                         .id(SharedString::from(format!("row-name-{idx}")))
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(10.))
                         .overflow_hidden()
+                        .child(file_type_chip(is_dir, &item.name, t))
                         .child(
                             div()
                                 .text_size(px(13.5))
                                 .font_weight(if is_dir {
-                                    FontWeight::MEDIUM
+                                    FontWeight::SEMIBOLD
                                 } else {
-                                    FontWeight::NORMAL
+                                    FontWeight::MEDIUM
                                 })
-                                .text_color(if is_dir { rgb(0x1d4ed8) } else { rgb(0x1f2329) })
+                                .text_color(t.text)
                                 .whitespace_nowrap()
-                                .child(label),
+                                .child(item.name.clone()),
                         )
                         .when(is_searching, |el| {
                             let loc = if item_parent.is_empty() {
@@ -2275,16 +2573,19 @@ impl CloudCoveApp {
                             el.child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0x98a2b3))
+                                    .text_color(t.outline)
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .child(loc),
                             )
                         });
                     if is_dir {
-                        el = el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate_browser_path(nav_path.clone(), cx);
-                        }));
+                        el = el
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(t.primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate_browser_path(nav_path.clone(), cx);
+                            }));
                     }
                     el.into_any_element()
                 };
@@ -2298,12 +2599,14 @@ impl CloudCoveApp {
                             SharedString::from(format!("ren-ok-{idx}")),
                             lang.t("Save", "保存"),
                             true,
+                            t,
                             cx.listener(|this, _, _, cx| this.submit_rename(cx)),
                         ))
                         .child(small_btn(
                             SharedString::from(format!("ren-cancel-{idx}")),
                             lang.t("Cancel", "取消"),
                             false,
+                            t,
                             cx.listener(|this, _, _, cx| this.cancel_rename(cx)),
                         ))
                         .into_any_element()
@@ -2317,6 +2620,7 @@ impl CloudCoveApp {
                         .child(small_danger_btn(
                             SharedString::from(format!("del-yes-{idx}")),
                             lang.t("Confirm Delete", "确认删除"),
+                            t,
                             cx.listener(move |this, _, _, cx| {
                                 this.execute_delete_entry(del_path.clone(), del_name.clone(), cx);
                             }),
@@ -2325,6 +2629,7 @@ impl CloudCoveApp {
                             SharedString::from(format!("del-no-{idx}")),
                             lang.t("Cancel", "取消"),
                             false,
+                            t,
                             cx.listener(|this, _, _, cx| {
                                 if let Some(b) = this.browser.as_mut() {
                                     b.confirm_delete = None;
@@ -2358,10 +2663,10 @@ impl CloudCoveApp {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(small_btn(
+                        .child(small_soft_btn(
                             SharedString::from(format!("dl-{idx}")),
                             lang.t("Download", "下载"),
-                            false,
+                            t,
                             cx.listener(move |this, _, _, cx| {
                                 this.request_download(dl_target.clone(), cx);
                             }),
@@ -2370,6 +2675,7 @@ impl CloudCoveApp {
                             SharedString::from(format!("ren-{idx}")),
                             lang.t("Rename", "重命名"),
                             false,
+                            t,
                             cx.listener(move |this, _, window, cx| {
                                 this.start_rename(ren_path.clone(), ren_name.clone(), window, cx);
                             }),
@@ -2377,6 +2683,7 @@ impl CloudCoveApp {
                         .child(small_danger_btn(
                             SharedString::from(format!("del-{idx}")),
                             lang.t("Delete", "删除"),
+                            t,
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(b) = this.browser.as_mut() {
                                     b.renaming_path = None;
@@ -2389,34 +2696,34 @@ impl CloudCoveApp {
                 };
 
                 div()
-                    .px(px(14.))
+                    .px(px(16.))
                     .py(px(10.))
                     .border_b_1()
-                    .border_color(rgb(0xf2f4f7))
+                    .border_color(t.border)
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .hover(|s| s.bg(rgb(0xf8fafc)))
+                    .hover(move |s| s.bg(t.hover))
                     .child(name_cell)
                     .child(
                         div()
                             .w(px(86.))
                             .text_size(px(12.))
-                            .text_color(rgb(0x667085))
+                            .text_color(t.muted)
                             .child(if is_dir {
-                                "-".to_string()
+                                "—".to_string()
                             } else {
                                 fmt_bytes(item.size.unwrap_or(0))
                             }),
                     )
                     .child(
                         div()
-                            .w(px(128.))
+                            .w(px(132.))
                             .text_size(px(12.))
-                            .text_color(rgb(0x667085))
-                            .child(item.mtime.map(fmt_datetime).unwrap_or_else(|| "-".to_string())),
+                            .text_color(t.muted)
+                            .child(item.mtime.map(fmt_datetime).unwrap_or_else(|| "—".to_string())),
                     )
-                    .child(div().w(px(195.)).flex().justify_end().child(actions_cell))
+                    .child(div().w(px(210.)).flex().justify_end().child(actions_cell))
                     .into_any_element()
             })
             .collect();
@@ -2434,9 +2741,9 @@ impl CloudCoveApp {
                 div()
                     .px(px(20.))
                     .py(px(10.))
-                    .bg(rgb(0xffffff))
+                    .bg(t.surface)
                     .border_b_1()
-                    .border_color(rgb(0xe4e7ec))
+                    .border_color(t.border)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2447,13 +2754,25 @@ impl CloudCoveApp {
                             .items_center()
                             .gap(px(8.))
                             .min_w_0()
-                            .child(action_btn("btn-back-libs", lang.t("← Libraries", "← 返回资料库"), false, cx.listener(|this, _, _, cx| {
-                                this.close_cloud_browser(cx);
-                            })))
+                            .child(action_btn(
+                                "btn-back-libs",
+                                lang.t("← Libraries", "← 返回资料库"),
+                                false,
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.close_cloud_browser(cx);
+                                }),
+                            ))
                             .when(!cur_path.is_empty(), |el| {
-                                el.child(action_btn("btn-up-dir", lang.t("Up", "上级目录"), false, cx.listener(move |this, _, _, cx| {
-                                    this.navigate_browser_path(parent_path.clone(), cx);
-                                })))
+                                el.child(action_btn(
+                                    "btn-up-dir",
+                                    lang.t("Up", "上级目录"),
+                                    false,
+                                    t,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.navigate_browser_path(parent_path.clone(), cx);
+                                    }),
+                                ))
                             })
                             .child(
                                 div()
@@ -2472,11 +2791,11 @@ impl CloudCoveApp {
                             .child(
                                 div()
                                     .id("btn-dl-dir-settings")
-                                    .px(px(10.))
-                                    .h(px(30.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(0xf2f4f7))
-                                    .hover(|s| s.bg(rgb(0xe4e7ec)))
+                                    .px(px(12.))
+                                    .h(px(32.))
+                                    .rounded_full()
+                                    .bg(t.surface_container)
+                                    .hover(move |s| s.bg(t.surface_high))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -2484,21 +2803,32 @@ impl CloudCoveApp {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_size(px(12.))
-                                    .text_color(rgb(0x344054))
+                                    .text_color(t.muted)
                                     .on_click(cx.listener(|this, _, _, cx| this.open_download_dir_settings(cx)))
                                     .child(download_dir_label),
                             )
                             .child(match binding {
                                 Some(b) => {
                                     let open_dir = b.local_dir.clone();
-                                    action_btn("btn-browser-open-local", lang.t("Open Sync Folder", "打开同步目录"), false, cx.listener(move |_, _, _, cx| {
-                                        cx.reveal_path(&open_dir);
-                                    }))
+                                    action_btn(
+                                        "btn-browser-open-local",
+                                        lang.t("Open Sync Folder", "打开同步目录"),
+                                        false,
+                                        t,
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.reveal_path(&open_dir);
+                                        }),
+                                    )
                                     .into_any_element()
                                 }
-                                None => action_btn("btn-browser-bind", lang.t("Link Local Sync", "绑定本地同步"), false, cx.listener(move |this, _, _, cx| {
-                                    this.pick_folder_for_library(lib_for_bind.clone(), cx);
-                                }))
+                                None => soft_btn(
+                                    "btn-browser-bind",
+                                    lang.t("Link Local Sync", "绑定本地同步"),
+                                    t,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pick_folder_for_library(lib_for_bind.clone(), cx);
+                                    }),
+                                )
                                 .into_any_element(),
                             }),
                     ),
@@ -2507,7 +2837,7 @@ impl CloudCoveApp {
             .child(
                 div()
                     .px(px(20.))
-                    .py(px(10.))
+                    .py(px(12.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2517,17 +2847,35 @@ impl CloudCoveApp {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(action_btn("btn-mkdir", lang.t("+ New Folder", "+ 新建文件夹"), false, cx.listener(|this, _, window, cx| {
-                                this.open_name_dialog(NameDialogKind::CreateFolder, window, cx);
-                            })))
-                            .child(div().w(px(210.)).child(self.search_input.clone()))
-                            .child(action_btn("btn-search", lang.t("Search", "搜索"), false, cx.listener(|this, _, _, cx| {
-                                this.submit_browser_search(cx);
-                            })))
+                            .child(action_btn(
+                                "btn-mkdir",
+                                lang.t("+ New Folder", "+ 新建文件夹"),
+                                false,
+                                t,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_name_dialog(NameDialogKind::CreateFolder, window, cx);
+                                }),
+                            ))
+                            .child(div().w(px(220.)).child(self.search_input.clone()))
+                            .child(action_btn(
+                                "btn-search",
+                                lang.t("Search", "搜索"),
+                                false,
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.submit_browser_search(cx);
+                                }),
+                            ))
                             .when(is_searching, |el| {
-                                el.child(action_btn("btn-clear-search", lang.t("Clear", "清除"), false, cx.listener(|this, _, _, cx| {
-                                    this.clear_browser_search(cx);
-                                })))
+                                el.child(action_btn(
+                                    "btn-clear-search",
+                                    lang.t("Clear", "清除"),
+                                    false,
+                                    t,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.clear_browser_search(cx);
+                                    }),
+                                ))
                             }),
                     )
                     .child(
@@ -2536,16 +2884,33 @@ impl CloudCoveApp {
                             .items_center()
                             .gap(px(8.))
                             .when_some(browser.last_downloaded_path.clone(), |el, saved| {
-                                el.child(action_btn("btn-reveal-dl", lang.t("Show Last Download", "打开上次下载位置"), false, cx.listener(move |_, _, _, cx| {
-                                    cx.reveal_path(&saved);
-                                })))
+                                el.child(soft_btn(
+                                    "btn-reveal-dl",
+                                    lang.t("Show Last Download", "打开上次下载位置"),
+                                    t,
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.reveal_path(&saved);
+                                    }),
+                                ))
                             })
-                            .child(action_btn("btn-upload-files", lang.t("Upload Files", "上传文件"), true, cx.listener(|this, _, _, cx| {
-                                this.pick_and_upload_files(cx);
-                            })))
-                            .child(action_btn("btn-upload-folder", lang.t("Upload Folder", "上传文件夹"), false, cx.listener(|this, _, _, cx| {
-                                this.pick_and_upload_folder(cx);
-                            }))),
+                            .child(action_btn(
+                                "btn-upload-folder",
+                                lang.t("Upload Folder", "上传文件夹"),
+                                false,
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pick_and_upload_folder(cx);
+                                }),
+                            ))
+                            .child(action_btn(
+                                "btn-upload-files",
+                                lang.t("Upload Files", "上传文件"),
+                                true,
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pick_and_upload_files(cx);
+                                }),
+                            )),
                     ),
             )
             // Search banner
@@ -2561,19 +2926,23 @@ impl CloudCoveApp {
                     div()
                         .mx(px(20.))
                         .mb(px(8.))
-                        .px(px(12.))
-                        .py(px(7.))
-                        .rounded(px(8.))
-                        .bg(rgb(0xeff6ff))
-                        .border_1()
-                        .border_color(rgb(0xbfdbfe))
+                        .px(px(14.))
+                        .py(px(8.))
+                        .rounded(px(12.))
+                        .bg(t.primary_c)
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(12.5)).text_color(rgb(0x1d4ed8)).child(summary))
-                        .child(small_btn("btn-banner-clear-search", lang.t("Clear", "清除"), false, cx.listener(|this, _, _, cx| {
-                            this.clear_browser_search(cx);
-                        }))),
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.on_primary_c).child(summary))
+                        .child(small_btn(
+                            "btn-banner-clear-search",
+                            lang.t("Clear", "清除"),
+                            false,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_browser_search(cx);
+                            }),
+                        )),
                 )
             })
             // Busy / error banner
@@ -2582,14 +2951,12 @@ impl CloudCoveApp {
                     div()
                         .mx(px(20.))
                         .mb(px(8.))
-                        .px(px(12.))
+                        .px(px(14.))
                         .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(rgb(0xeff6ff))
-                        .border_1()
-                        .border_color(rgb(0xbfdbfe))
+                        .rounded(px(12.))
+                        .bg(t.primary_c)
                         .text_size(px(12.5))
-                        .text_color(rgb(0x1d4ed8))
+                        .text_color(t.on_primary_c)
                         .child(text),
                 )
             })
@@ -2598,14 +2965,12 @@ impl CloudCoveApp {
                     div()
                         .mx(px(20.))
                         .mb(px(8.))
-                        .px(px(12.))
+                        .px(px(14.))
                         .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(rgb(0xfef2f2))
-                        .border_1()
-                        .border_color(rgb(0xfecaca))
+                        .rounded(px(12.))
+                        .bg(t.danger_c)
                         .text_size(px(12.5))
-                        .text_color(rgb(0xdc2626))
+                        .text_color(t.on_danger_c)
                         .child(err),
                 )
             })
@@ -2623,10 +2988,11 @@ impl CloudCoveApp {
                             .id("cloud-dropzone")
                             .flex_1()
                             .min_h_0()
-                            .rounded(px(12.))
-                            .bg(rgb(0xffffff))
+                            .rounded(px(18.))
+                            .bg(t.surface)
                             .border_1()
-                            .border_color(rgb(0xe4e7ec))
+                            .border_color(t.border)
+                            .shadow(t.card_shadow())
                             .flex()
                             .flex_col()
                             .overflow_hidden()
@@ -2636,24 +3002,24 @@ impl CloudCoveApp {
                             // Table header
                             .child(
                                 div()
-                                    .px(px(14.))
-                                    .py(px(8.))
-                                    .bg(rgb(0xf9fafb))
+                                    .px(px(16.))
+                                    .py(px(10.))
+                                    .bg(t.surface_low)
                                     .border_b_1()
-                                    .border_color(rgb(0xe4e7ec))
+                                    .border_color(t.border)
                                     .flex()
                                     .items_center()
                                     .gap(px(12.))
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x667085))
+                                    .text_color(t.muted)
                                     .child(div().flex_1().child(lang.t(
                                         "Name (drag & drop local files or folders here to upload)",
                                         "名称（支持直接拖入本地文件或文件夹上传）",
                                     )))
                                     .child(div().w(px(86.)).child(lang.t("Size", "大小")))
-                                    .child(div().w(px(128.)).child(lang.t("Modified", "修改时间")))
-                                    .child(div().w(px(195.)).flex().justify_end().child(lang.t("Actions", "操作"))),
+                                    .child(div().w(px(132.)).child(lang.t("Modified", "修改时间")))
+                                    .child(div().w(px(210.)).flex().justify_end().child(lang.t("Actions", "操作"))),
                             )
                             // Table rows
                             .child(
@@ -2669,7 +3035,7 @@ impl CloudCoveApp {
                                             .flex()
                                             .justify_center()
                                             .text_size(px(13.))
-                                            .text_color(rgb(0x667085))
+                                            .text_color(t.muted)
                                             .child(lang.t("Loading cloud files...", "正在加载云端文件列表..."))
                                             .into_any_element()
                                     } else if rows.is_empty() {
@@ -2684,7 +3050,7 @@ impl CloudCoveApp {
                                             .flex()
                                             .justify_center()
                                             .text_size(px(13.))
-                                            .text_color(rgb(0x667085))
+                                            .text_color(t.muted)
                                             .child(empty_msg)
                                             .into_any_element()
                                     } else {
@@ -2699,6 +3065,7 @@ impl CloudCoveApp {
     fn render_name_dialog(
         &self,
         kind: NameDialogKind,
+        t: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.lang;
@@ -2722,7 +3089,7 @@ impl CloudCoveApp {
             .id("name-dialog-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x10182880))
+            .bg(t.backdrop)
             .flex()
             .items_center()
             .justify_center()
@@ -2733,12 +3100,13 @@ impl CloudCoveApp {
             .child(
                 div()
                     .id("name-dialog-card")
-                    .w(px(420.))
-                    .p(px(22.))
-                    .rounded(px(14.))
-                    .bg(rgb(0xffffff))
+                    .w(px(430.))
+                    .p(px(24.))
+                    .rounded(px(20.))
+                    .bg(t.surface)
                     .border_1()
-                    .border_color(rgb(0xe4e7ec))
+                    .border_color(t.border)
+                    .shadow(t.card_shadow())
                     .flex()
                     .flex_col()
                     .gap(px(14.))
@@ -2752,15 +3120,15 @@ impl CloudCoveApp {
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(16.))
+                                    .text_size(px(16.5))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0x101828))
+                                    .text_color(t.text)
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.5))
-                                    .text_color(rgb(0x667085))
+                                    .text_color(t.muted)
                                     .child(subtitle),
                             ),
                     )
@@ -2776,6 +3144,7 @@ impl CloudCoveApp {
                                 "btn-name-dlg-cancel",
                                 lang.t("Cancel", "取消"),
                                 false,
+                                t,
                                 cx.listener(|this, _, _, cx| {
                                     this.name_dialog = None;
                                     cx.notify();
@@ -2785,6 +3154,7 @@ impl CloudCoveApp {
                                 "btn-name-dlg-confirm",
                                 confirm_label,
                                 true,
+                                t,
                                 cx.listener(|this, _, _, cx| this.submit_name_dialog(cx)),
                             )),
                     ),
@@ -2795,6 +3165,7 @@ impl CloudCoveApp {
     fn render_download_dialog(
         &self,
         dlg: DownloadDialogState,
+        t: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.lang;
@@ -2829,7 +3200,7 @@ impl CloudCoveApp {
             .id("dl-dialog-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x10182880))
+            .bg(t.backdrop)
             .flex()
             .items_center()
             .justify_center()
@@ -2840,12 +3211,13 @@ impl CloudCoveApp {
             .child(
                 div()
                     .id("dl-dialog-card")
-                    .w(px(460.))
-                    .p(px(22.))
-                    .rounded(px(14.))
-                    .bg(rgb(0xffffff))
+                    .w(px(470.))
+                    .p(px(24.))
+                    .rounded(px(20.))
+                    .bg(t.surface)
                     .border_1()
-                    .border_color(rgb(0xe4e7ec))
+                    .border_color(t.border)
+                    .shadow(t.card_shadow())
                     .flex()
                     .flex_col()
                     .gap(px(14.))
@@ -2857,8 +3229,8 @@ impl CloudCoveApp {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(rgb(0x101828)).child(title))
-                            .child(div().text_size(px(12.5)).text_color(rgb(0x667085)).child(subtitle)),
+                            .child(div().text_size(px(16.5)).font_weight(FontWeight::BOLD).text_color(t.text).child(title))
+                            .child(div().text_size(px(12.5)).text_color(t.muted).child(subtitle)),
                     )
                     // Selected folder path + browse button
                     .child(
@@ -2869,23 +3241,29 @@ impl CloudCoveApp {
                             .child(
                                 div()
                                     .flex_1()
-                                    .h(px(36.))
-                                    .px(px(10.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(0xf9fafb))
+                                    .h(px(38.))
+                                    .px(px(12.))
+                                    .rounded(px(12.))
+                                    .bg(t.surface_low)
                                     .border_1()
-                                    .border_color(rgb(0xd0d5dd))
+                                    .border_color(t.border)
                                     .flex()
                                     .items_center()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_size(px(12.5))
-                                    .text_color(rgb(0x344054))
+                                    .text_color(t.text)
                                     .child(dlg.chosen_dir.display().to_string()),
                             )
-                            .child(action_btn("btn-dlg-pick-dir", lang.t("Choose Folder...", "选择文件夹..."), false, cx.listener(|this, _, _, cx| {
-                                this.pick_dialog_download_dir(cx);
-                            }))),
+                            .child(action_btn(
+                                "btn-dlg-pick-dir",
+                                lang.t("Choose Folder...", "选择文件夹..."),
+                                false,
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pick_dialog_download_dir(cx);
+                                }),
+                            )),
                     )
                     // Checkbox: remember as default download folder
                     .when(!is_settings_only, |el| {
@@ -2906,21 +3284,21 @@ impl CloudCoveApp {
                                     div()
                                         .w(px(16.))
                                         .h(px(16.))
-                                        .rounded(px(4.))
+                                        .rounded(px(5.))
                                         .border_1()
-                                        .border_color(if dlg.remember_default { rgb(0x2563eb) } else { rgb(0x98a2b3) })
-                                        .bg(if dlg.remember_default { rgb(0x2563eb) } else { rgb(0xffffff) })
+                                        .border_color(if dlg.remember_default { t.primary } else { t.outline })
+                                        .bg(if dlg.remember_default { t.primary } else { t.surface_low })
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .text_size(px(11.))
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(t.on_primary)
                                         .child(if dlg.remember_default { "✓" } else { "" }),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(13.))
-                                        .text_color(rgb(0x344054))
+                                        .text_color(t.text)
                                         .child(lang.t(
                                             "Always download to this folder by default (don't ask again)",
                                             "以后默认下载到此文件夹（不再每次弹窗）",
@@ -2936,9 +3314,14 @@ impl CloudCoveApp {
                             .items_center()
                             .justify_between()
                             .child(if is_settings_only && has_saved_default {
-                                danger_btn("btn-dlg-clear-default", lang.t("Ask Every Time", "恢复每次询问"), cx.listener(|this, _, _, cx| {
-                                    this.clear_default_download_dir(cx);
-                                }))
+                                danger_btn(
+                                    "btn-dlg-clear-default",
+                                    lang.t("Ask Every Time", "恢复每次询问"),
+                                    t,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.clear_default_download_dir(cx);
+                                    }),
+                                )
                                 .into_any_element()
                             } else {
                                 div().into_any_element()
@@ -2948,10 +3331,16 @@ impl CloudCoveApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(action_btn("btn-dlg-cancel", lang.t("Cancel", "取消"), false, cx.listener(|this, _, _, cx| {
-                                        this.download_dialog = None;
-                                        cx.notify();
-                                    })))
+                                    .child(action_btn(
+                                        "btn-dlg-cancel",
+                                        lang.t("Cancel", "取消"),
+                                        false,
+                                        t,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.download_dialog = None;
+                                            cx.notify();
+                                        }),
+                                    ))
                                     .child(action_btn(
                                         "btn-dlg-confirm",
                                         if is_settings_only {
@@ -2960,6 +3349,7 @@ impl CloudCoveApp {
                                             lang.t("Download", "开始下载")
                                         },
                                         true,
+                                        t,
                                         cx.listener(|this, _, _, cx| this.confirm_download_dialog(cx)),
                                     )),
                             ),
@@ -2973,45 +3363,46 @@ impl CloudCoveApp {
         lib: LibraryInfo,
         binding: Option<SyncBinding>,
         status: Option<BindingStatus>,
+        t: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.lang;
         let (status_label, st_bg, st_fg) = match (&binding, &status) {
             (None, _) => (
                 lang.t("Not linked locally", "未绑定本地目录").to_string(),
-                rgb(0xf2f4f7),
-                rgb(0x667085),
+                t.surface_container,
+                t.muted,
             ),
             (Some(_), Some(BindingStatus::Syncing(stats))) => (
                 format_syncing_badge(lang, *stats),
-                rgb(0xeff6ff),
-                rgb(0x2563eb),
+                t.primary_c,
+                t.on_primary_c,
             ),
             (Some(_), Some(BindingStatus::Synced { last_sync_ms })) => (
                 match lang {
                     Lang::En => format!("Synced {}", fmt_clock(*last_sync_ms)),
                     Lang::Zh => format!("已同步 {}", fmt_clock(*last_sync_ms)),
                 },
-                rgb(0xecfdf3),
-                rgb(0x027a48),
+                t.success_c,
+                t.on_success_c,
             ),
             (Some(_), Some(BindingStatus::Paused)) => (
                 lang.t("Paused", "已暂停").to_string(),
-                rgb(0xfffaeb),
-                rgb(0xb54708),
+                t.tertiary_c,
+                t.on_tertiary_c,
             ),
             (Some(_), Some(BindingStatus::Error(e))) => (
                 match lang {
                     Lang::En => format!("Sync error: {}", e.chars().take(36).collect::<String>()),
                     Lang::Zh => format!("同步异常: {}", e.chars().take(36).collect::<String>()),
                 },
-                rgb(0xfef2f2),
-                rgb(0xdc2626),
+                t.danger_c,
+                t.on_danger_c,
             ),
             (Some(_), _) => (
                 lang.t("Watching", "监听中").to_string(),
-                rgb(0xecfdf3),
-                rgb(0x027a48),
+                t.success_c,
+                t.on_success_c,
             ),
         };
 
@@ -3024,17 +3415,19 @@ impl CloudCoveApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(action_btn(
                         SharedString::from(format!("browse-{lib_id}")),
                         lang.t("Browse Cloud", "浏览云端"),
-                        true,
+                        false,
+                        t,
                         cx.listener(move |this, _, _, cx| this.open_cloud_browser(lib_for_browse.clone(), cx)),
                     ))
                     .child(action_btn(
                         SharedString::from(format!("pick-{lib_id}")),
-                        lang.t("Link Local Sync", "绑定本地同步"),
-                        false,
+                        lang.t("Link Local Sync", "绑定本地目录"),
+                        true,
+                        t,
                         cx.listener(move |this, _, _, cx| this.pick_folder_for_library(lib_for_pick.clone(), cx)),
                     ))
                     .into_any_element()
@@ -3051,24 +3444,26 @@ impl CloudCoveApp {
                     .child(action_btn(
                         SharedString::from(format!("browse-{lib_id}")),
                         lang.t("Browse Cloud", "浏览云端"),
-                        true,
+                        false,
+                        t,
                         cx.listener(move |this, _, _, cx| this.open_cloud_browser(lib_for_browse.clone(), cx)),
                     ))
-                    .child(action_btn(
-                        SharedString::from(format!("open-{lib_id}")),
-                        lang.t("Open Folder", "打开目录"),
-                        false,
-                        cx.listener(move |_this, _, _, cx| cx.reveal_path(&open_path)),
-                    ))
-                    .child(action_btn(
+                    .child(soft_btn(
                         SharedString::from(format!("sync-{lib_id}")),
                         lang.t("Sync Now", "立即同步"),
-                        false,
+                        t,
                         cx.listener(move |this, _, _, cx| {
                             this.manager.trigger_now(&id_sync);
                             let msg = this.lang.t("Sync triggered", "已触发同步");
                             this.push_toast(msg, cx);
                         }),
+                    ))
+                    .child(action_btn(
+                        SharedString::from(format!("open-{lib_id}")),
+                        lang.t("Open Folder", "打开目录"),
+                        false,
+                        t,
+                        cx.listener(move |_this, _, _, cx| cx.reveal_path(&open_path)),
                     ))
                     .child(action_btn(
                         SharedString::from(format!("pause-{lib_id}")),
@@ -3078,71 +3473,108 @@ impl CloudCoveApp {
                             lang.t("Pause", "暂停")
                         },
                         false,
+                        t,
                         cx.listener(move |this, _, _, cx| this.toggle_binding_pause(&id_pause, cx)),
                     ))
                     .child(danger_btn(
                         SharedString::from(format!("unbind-{lib_id}")),
                         lang.t("Unlink", "解绑"),
+                        t,
                         cx.listener(move |this, _, _, cx| this.unbind_library(&id_unbind, cx)),
                     ))
                     .into_any_element()
             }
         };
 
+        let mode_badge = binding.as_ref().map(|b| {
+            let label = match b.mode {
+                SyncMode::Bidirectional => lang.t("Bidirectional", "双向同步"),
+                SyncMode::UploadOnly => lang.t("Upload only", "仅上传"),
+            };
+            badge(label, t.surface_container, t.muted)
+        });
+
         div()
-            .p(px(14.))
-            .rounded(px(12.))
-            .bg(rgb(0xffffff))
+            .px(px(18.))
+            .py(px(15.))
+            .rounded(px(18.))
+            .bg(t.surface)
             .border_1()
-            .border_color(rgb(0xe4e7ec))
+            .border_color(t.border)
+            .shadow(t.card_shadow())
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.))
+            .gap(px(14.))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(5.))
+                    .items_center()
+                    .gap(px(14.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .rounded(px(12.))
+                            .bg(t.primary_c)
+                            .text_color(t.primary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("▤"),
+                    )
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(8.))
+                            .flex_col()
+                            .gap(px(4.))
+                            .min_w_0()
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("lib-title-{lib_id}")))
-                                    .cursor_pointer()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .hover(|s| s.text_color(rgb(0x2563eb)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_cloud_browser(lib_for_title.clone(), cx);
-                                    }))
-                                    .child(lib.name.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("lib-title-{lib_id}")))
+                                            .cursor_pointer()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text)
+                                            .hover(move |s| s.text_color(t.primary))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_cloud_browser(lib_for_title.clone(), cx);
+                                            }))
+                                            .child(lib.name.clone()),
+                                    )
+                                    .child(badge(&status_label, st_bg, st_fg))
+                                    .when_some(mode_badge, |el, b| el.child(b)),
                             )
-                            .child(badge(&status_label, st_bg, st_fg)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(0x667085))
-                            .child(match lang {
-                                Lang::En => format!("{} file(s) · {}", lib.files, fmt_bytes(lib.bytes)),
-                                Lang::Zh => format!("{} 个文件 · {}", lib.files, fmt_bytes(lib.bytes)),
-                            }),
-                    )
-                    .when_some(binding, |el, b| {
-                        el.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(0x344054))
-                                .child(match lang {
-                                    Lang::En => format!("Local folder: {}", b.local_dir.display()),
-                                    Lang::Zh => format!("本地路径：{}", b.local_dir.display()),
-                                }),
-                        )
-                    }),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .text_size(px(12.))
+                                    .text_color(t.muted)
+                                    .child(match lang {
+                                        Lang::En => format!("{} file(s) · {}", lib.files, fmt_bytes(lib.bytes)),
+                                        Lang::Zh => format!("{} 个文件 · {}", lib.files, fmt_bytes(lib.bytes)),
+                                    })
+                                    .when_some(binding, |el, b| {
+                                        el.child(
+                                            div()
+                                                .text_color(t.outline)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(b.local_dir.display().to_string()),
+                                        )
+                                    }),
+                            ),
+                    ),
             )
             .child(right_actions)
             .into_any_element()
@@ -3159,38 +3591,135 @@ impl Render for CloudCoveApp {
     }
 }
 
-fn field_block(label: &'static str, input: Entity<TextInput>) -> impl IntoElement {
+fn brand_mark(t: ThemePalette, large: bool) -> impl IntoElement {
+    let size = if large { px(50.) } else { px(32.) };
+    let radius = if large { px(14.) } else { px(10.) };
+    let font_size = if large { px(22.) } else { px(15.) };
+    div()
+        .w(size)
+        .h(size)
+        .rounded(radius)
+        .bg(t.primary)
+        .text_color(t.on_primary)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(font_size)
+        .font_weight(FontWeight::BOLD)
+        .child("☁")
+}
+
+fn file_type_chip(is_dir: bool, name: &str, t: ThemePalette) -> impl IntoElement {
+    let (bg, fg, glyph) = if is_dir {
+        (t.primary_c, t.primary, "▤")
+    } else {
+        let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "pdf" => (t.danger_c, t.danger, "PDF"),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "heic" | "avif" => {
+                (t.primary_c, t.primary, "IMG")
+            }
+            "zip" | "tar" | "gz" | "tgz" | "rar" | "7z" | "bz2" | "xz" => {
+                (t.tertiary_c, t.tertiary, "ZIP")
+            }
+            "md" | "txt" | "json" | "xml" | "csv" | "yaml" | "yml" | "js" | "ts" | "rs"
+            | "py" | "css" | "html" | "log" | "toml" | "sh" | "doc" | "docx" => {
+                (t.surface_container, t.secondary, "DOC")
+            }
+            _ => (t.surface_container, t.muted, "FILE"),
+        }
+    };
+    let text_sz = if is_dir { px(13.) } else { px(9.5) };
+    div()
+        .w(px(30.))
+        .h(px(30.))
+        .rounded(px(9.))
+        .bg(bg)
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(text_sz)
+        .font_weight(FontWeight::BOLD)
+        .child(glyph)
+}
+
+fn field_block(label: &'static str, input: Entity<TextInput>, t: ThemePalette) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .child(div().text_size(px(12.5)).text_color(rgb(0x475467)).child(label))
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.muted)
+                .child(label),
+        )
         .child(input)
 }
 
 fn badge(text: &str, bg: Rgba, fg: Rgba) -> impl IntoElement {
     div()
-        .px(px(8.))
-        .py(px(2.))
-        .rounded(px(99.))
+        .px(px(10.))
+        .py(px(3.))
+        .rounded_full()
         .bg(bg)
         .text_color(fg)
         .text_size(px(11.5))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
         .child(text.to_string())
+}
+
+fn theme_toggle_btn(
+    id: impl Into<ElementId>,
+    lang: Lang,
+    t: ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label = if t.is_dark {
+        lang.t("☾ Dark", "☾ 深色")
+    } else {
+        lang.t("☀ Light", "☀ 浅色")
+    };
+    let bg = if t.is_dark { t.primary_c } else { t.surface };
+    let fg = if t.is_dark { t.on_primary_c } else { t.text };
+    let border = if t.is_dark { t.primary_c } else { t.border };
+    let hover_bg = if t.is_dark { t.surface_high } else { t.hover };
+    div()
+        .id(id.into())
+        .px(px(12.))
+        .h(px(32.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .bg(bg)
+        .text_color(fg)
+        .border_1()
+        .border_color(border)
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(on_click)
+        .child(label)
 }
 
 fn lang_toggle_btn(
     id: impl Into<ElementId>,
     lang: Lang,
+    t: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let en_active = lang == Lang::En;
     div()
         .id(id.into())
-        .px(px(10.))
+        .px(px(12.))
         .h(px(32.))
-        .rounded(px(8.))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
@@ -3198,10 +3727,10 @@ fn lang_toggle_btn(
         .cursor_pointer()
         .text_size(px(12.))
         .whitespace_nowrap()
-        .bg(rgb(0xffffff))
+        .bg(t.surface)
         .border_1()
-        .border_color(rgb(0xd0d5dd))
-        .hover(|s| s.bg(rgb(0xf2f4f7)))
+        .border_color(t.border)
+        .hover(move |s| s.bg(t.hover))
         .on_click(on_click)
         .child(
             div()
@@ -3210,14 +3739,10 @@ fn lang_toggle_btn(
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if en_active {
-                    rgb(0x2563eb)
-                } else {
-                    rgb(0x667085)
-                })
+                .text_color(if en_active { t.primary } else { t.muted })
                 .child("EN"),
         )
-        .child(div().text_color(rgb(0xd0d5dd)).child("/"))
+        .child(div().text_color(t.border).child("/"))
         .child(
             div()
                 .font_weight(if !en_active {
@@ -3225,11 +3750,7 @@ fn lang_toggle_btn(
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if !en_active {
-                    rgb(0x2563eb)
-                } else {
-                    rgb(0x667085)
-                })
+                .text_color(if !en_active { t.primary } else { t.muted })
                 .child("中文"),
         )
 }
@@ -3238,25 +3759,55 @@ fn action_btn(
     id: impl Into<ElementId>,
     label: &str,
     primary: bool,
+    t: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id.into())
-        .px(px(12.))
+        .px(px(14.))
         .h(px(32.))
-        .rounded(px(8.))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .text_size(px(12.5))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
         .whitespace_nowrap()
-        .bg(if primary { rgb(0x2563eb) } else { rgb(0xffffff) })
-        .text_color(if primary { rgb(0xffffff) } else { rgb(0x344054) })
+        .bg(if primary { t.primary } else { t.surface })
+        .text_color(if primary { t.on_primary } else { t.text })
         .border_1()
-        .border_color(if primary { rgb(0x2563eb) } else { rgb(0xd0d5dd) })
-        .hover(move |s| s.bg(if primary { rgb(0x1d4ed8) } else { rgb(0xf2f4f7) }))
+        .border_color(if primary { t.primary } else { t.border })
+        .hover(move |s| s.bg(if primary { t.primary_h } else { t.hover }))
+        .on_click(on_click)
+        .child(label.to_string())
+}
+
+fn soft_btn(
+    id: impl Into<ElementId>,
+    label: &str,
+    t: ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .px(px(14.))
+        .h(px(32.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .bg(t.primary_c)
+        .text_color(t.on_primary_c)
+        .hover(move |s| s.bg(t.surface_high))
         .on_click(on_click)
         .child(label.to_string())
 }
@@ -3264,24 +3815,26 @@ fn action_btn(
 fn danger_btn(
     id: impl Into<ElementId>,
     label: &str,
+    t: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id.into())
-        .px(px(10.))
+        .px(px(12.))
         .h(px(32.))
-        .rounded(px(8.))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .bg(rgb(0xffffff))
-        .text_color(rgb(0xdc2626))
+        .bg(t.surface)
+        .text_color(t.danger)
         .border_1()
-        .border_color(rgb(0xfecaca))
-        .hover(|s| s.bg(rgb(0xfef2f2)))
+        .border_color(t.border)
+        .hover(move |s| s.bg(t.danger_c).text_color(t.on_danger_c).border_color(t.danger_c))
         .on_click(on_click)
         .child(label.to_string())
 }
@@ -3290,13 +3843,14 @@ fn small_btn(
     id: impl Into<ElementId>,
     label: &str,
     primary: bool,
+    t: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id.into())
-        .px(px(8.))
-        .h(px(26.))
-        .rounded(px(6.))
+        .px(px(11.))
+        .h(px(27.))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
@@ -3304,11 +3858,36 @@ fn small_btn(
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .bg(if primary { rgb(0x2563eb) } else { rgb(0xffffff) })
-        .text_color(if primary { rgb(0xffffff) } else { rgb(0x344054) })
+        .bg(if primary { t.primary } else { t.surface })
+        .text_color(if primary { t.on_primary } else { t.text })
         .border_1()
-        .border_color(if primary { rgb(0x2563eb) } else { rgb(0xd0d5dd) })
-        .hover(move |s| s.bg(if primary { rgb(0x1d4ed8) } else { rgb(0xf2f4f7) }))
+        .border_color(if primary { t.primary } else { t.border })
+        .hover(move |s| s.bg(if primary { t.primary_h } else { t.hover }))
+        .on_click(on_click)
+        .child(label.to_string())
+}
+
+fn small_soft_btn(
+    id: impl Into<ElementId>,
+    label: &str,
+    t: ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .px(px(11.))
+        .h(px(27.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .bg(t.primary_c)
+        .text_color(t.on_primary_c)
+        .hover(move |s| s.bg(t.surface_high))
         .on_click(on_click)
         .child(label.to_string())
 }
@@ -3316,24 +3895,26 @@ fn small_btn(
 fn small_danger_btn(
     id: impl Into<ElementId>,
     label: &str,
+    t: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id.into())
-        .px(px(8.))
-        .h(px(26.))
-        .rounded(px(6.))
+        .px(px(11.))
+        .h(px(27.))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .bg(rgb(0xffffff))
-        .text_color(rgb(0xdc2626))
+        .bg(t.surface)
+        .text_color(t.danger)
         .border_1()
-        .border_color(rgb(0xfecaca))
-        .hover(|s| s.bg(rgb(0xfef2f2)))
+        .border_color(t.border)
+        .hover(move |s| s.bg(t.danger_c).text_color(t.on_danger_c).border_color(t.danger_c))
         .on_click(on_click)
         .child(label.to_string())
 }
@@ -3341,9 +3922,20 @@ fn small_danger_btn(
 #[cfg(test)]
 mod tests {
     use super::{
-        BindingStatus, HashMap, Lang, TransferStats, fmt_speed, format_global_speed,
-        format_syncing_badge,
+        BindingStatus, HashMap, Lang, ThemeMode, TransferStats, WindowAppearance, fmt_speed,
+        format_global_speed, format_syncing_badge,
     };
+
+    #[test]
+    fn resolves_and_toggles_theme_mode() {
+        assert_eq!(ThemeMode::resolve(Some("dark"), WindowAppearance::Light), ThemeMode::Dark);
+        assert_eq!(ThemeMode::resolve(Some("light"), WindowAppearance::Dark), ThemeMode::Light);
+        assert_eq!(ThemeMode::resolve(None, WindowAppearance::Dark), ThemeMode::Dark);
+        assert_eq!(ThemeMode::resolve(None, WindowAppearance::Light), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.toggle(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Dark.code(), "dark");
+    }
 
     #[test]
     fn formats_sync_speed_badges_in_en_and_zh() {

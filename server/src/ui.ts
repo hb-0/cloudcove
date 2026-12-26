@@ -1,7 +1,8 @@
 // Zero-build embedded Web Drive UI served directly by the Worker at `/`.
 // Supports login/register, library management, drag-and-drop file upload,
 // folder creation, inline preview, download, rename/delete, WebDAV mount info,
-// snapshot / per-file version history with one-click restore, and EN/ZH i18n.
+// snapshot / per-file version history with one-click restore, Light/Dark theme
+// switching, and EN/ZH i18n.
 
 import type { Env } from "./env";
 import { LANG_COOKIE, type Lang } from "./i18n";
@@ -19,89 +20,417 @@ export function renderUi(_env: Env, initialLang: Lang = "en"): Response {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${pageTitle}</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--text:#1f2329;--muted:#646a73;--border:#e5e6eb;--accent:#2563eb;--accent-h:#1d4ed8;--danger:#dc2626;--hover:#f2f4f7;--shadow:0 2px 10px rgba(0,0,0,.06)}
-@media(prefers-color-scheme:dark){:root{--bg:#121316;--card:#1b1d22;--text:#e6e8ec;--muted:#9aa0a9;--border:#2b2f38;--accent:#3b82f6;--accent-h:#60a5fa;--danger:#ef4444;--hover:#23262e;--shadow:0 2px 12px rgba(0,0,0,.35)}}
+:root{
+  --bg:#F5F7FC;
+  --surface:#FFFFFF;
+  --surface-low:#F7F8FD;
+  --surface-container:#EFF2FA;
+  --surface-high:#E6E9F4;
+  --text:#191B24;
+  --muted:#5A5E6E;
+  --outline:#727687;
+  --border:#E2E6F2;
+  --primary:#0050CB;
+  --primary-h:#003FA3;
+  --on-primary:#FFFFFF;
+  --primary-c:#E3ECFF;
+  --on-primary-c:#003B99;
+  --secondary:#425CA0;
+  --tertiary:#A33200;
+  --tertiary-c:#FFEDE6;
+  --success:#0F766E;
+  --success-c:#E0F4F1;
+  --on-success-c:#0A4F4A;
+  --danger:#BA1A1A;
+  --danger-c:#FFDAD6;
+  --on-danger-c:#93000A;
+  --hover:#F2F5FC;
+  --shadow:0 4px 20px rgba(15,23,42,.05);
+  --shadow-lg:0 12px 36px rgba(15,23,42,.09);
+  --ease:cubic-bezier(.2,0,0,1);
+}
+:root[data-theme="dark"]{
+  --bg:#10131C;
+  --surface:#171B26;
+  --surface-low:#1C212E;
+  --surface-container:#222838;
+  --surface-high:#2B3245;
+  --text:#E6E8F2;
+  --muted:#A6AEC4;
+  --outline:#8C93A8;
+  --border:#2B3347;
+  --primary:#6E9BFF;
+  --primary-h:#8CB0FF;
+  --on-primary:#002360;
+  --primary-c:#1A3366;
+  --on-primary-c:#DCE6FF;
+  --secondary:#A9BDF8;
+  --tertiary:#FFB59D;
+  --tertiary-c:#4D2518;
+  --success:#5EEAD4;
+  --success-c:#133A37;
+  --on-success-c:#CCFBF1;
+  --danger:#FFB4AB;
+  --danger-c:#4B1518;
+  --on-danger-c:#FFDAD6;
+  --hover:#1E2433;
+  --shadow:0 6px 24px rgba(0,0,0,.28);
+  --shadow-lg:0 16px 42px rgba(0,0,0,.44);
+}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#10131C;
+  --surface:#171B26;
+  --surface-low:#1C212E;
+  --surface-container:#222838;
+  --surface-high:#2B3245;
+  --text:#E6E8F2;
+  --muted:#A6AEC4;
+  --outline:#8C93A8;
+  --border:#2B3347;
+  --primary:#6E9BFF;
+  --primary-h:#8CB0FF;
+  --on-primary:#002360;
+  --primary-c:#1A3366;
+  --on-primary-c:#DCE6FF;
+  --secondary:#A9BDF8;
+  --tertiary:#FFB59D;
+  --tertiary-c:#4D2518;
+  --success:#5EEAD4;
+  --success-c:#133A37;
+  --on-success-c:#CCFBF1;
+  --danger:#FFB4AB;
+  --danger-c:#4B1518;
+  --on-danger-c:#FFDAD6;
+  --hover:#1E2433;
+  --shadow:0 6px 24px rgba(0,0,0,.28);
+  --shadow-lg:0 16px 42px rgba(0,0,0,.44);
+}}
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;background:var(--bg);color:var(--text)}
+body{
+  margin:0;
+  font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Noto Sans SC","Segoe UI","Hiragino Sans GB",sans-serif;
+  background:var(--bg);
+  color:var(--text);
+  -webkit-font-smoothing:antialiased;
+  transition:background .18s var(--ease),color .18s var(--ease);
+}
 button,input{font:inherit;color:inherit}
-button{cursor:pointer;border:1px solid var(--border);background:var(--card);border-radius:8px;padding:6px 12px;transition:.15s}
-button:hover{background:var(--hover)}
-button.primary{background:var(--accent);color:#fff;border-color:transparent}
-button.primary:hover{background:var(--accent-h)}
-button.danger{color:var(--danger);border-color:rgba(220,38,38,.35)}
-button.sm{padding:4px 8px;font-size:12px}
-.lang-btn{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:4px 9px}
+svg.ico{width:15px;height:15px;flex-shrink:0;display:inline-block;vertical-align:middle}
+button{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  cursor:pointer;
+  border:1px solid var(--border);
+  background:var(--surface);
+  color:var(--text);
+  border-radius:9999px;
+  padding:7px 15px;
+  font-weight:500;
+  white-space:nowrap;
+  transition:background .18s var(--ease),border-color .18s var(--ease),color .18s var(--ease),box-shadow .18s var(--ease);
+}
+button:hover{background:var(--hover);border-color:var(--border)}
+button.primary{background:var(--primary);color:var(--on-primary);border-color:transparent;font-weight:600}
+button.primary:hover{background:var(--primary-h)}
+button.soft{background:var(--primary-c);color:var(--on-primary-c);border-color:transparent;font-weight:600}
+button.soft:hover{filter:brightness(.96)}
+button.ghost{background:transparent;border-color:transparent;color:var(--muted)}
+button.ghost:hover{background:var(--surface-container);color:var(--text)}
+button.danger{color:var(--danger);border-color:transparent;background:transparent}
+button.danger:hover{background:var(--danger-c);color:var(--on-danger-c)}
+button.sm{padding:5px 12px;font-size:12.5px}
+button.xs{padding:4px 10px;font-size:12px}
+button.icon-btn{padding:5px;width:28px;height:28px;border-color:transparent;background:transparent;color:var(--muted)}
+button.icon-btn:hover{background:var(--surface-container);color:var(--text)}
+button.icon-btn.danger:hover{background:var(--danger-c);color:var(--on-danger-c)}
+.theme-btn{background:var(--surface);border-color:var(--border)}
+:root[data-theme="dark"] .theme-btn{background:var(--primary-c);color:var(--on-primary-c);border-color:transparent}
+.lang-btn{gap:4px;font-size:12.5px;padding:5px 12px}
 .lang-btn .lang-opt{color:var(--muted);font-weight:400}
-.lang-btn .lang-opt.on{color:var(--accent);font-weight:700}
+.lang-btn .lang-opt.on{color:var(--primary);font-weight:700}
 .lang-btn .lang-sep{color:var(--border)}
-.auth-lang{position:fixed;top:16px;right:20px;z-index:20}
-input[type=text],input[type=password]{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);outline:none}
-input:focus{border-color:var(--accent)}
+input[type=text],input[type=password]{
+  width:100%;
+  padding:10px 14px;
+  border:1px solid var(--border);
+  border-radius:12px;
+  background:var(--surface-low);
+  color:var(--text);
+  outline:none;
+  transition:border-color .18s var(--ease),background .18s var(--ease),box-shadow .18s var(--ease);
+}
+input[type=text]:focus,input[type=password]:focus{
+  border-color:var(--primary);
+  background:var(--surface);
+  box-shadow:0 0 0 3px var(--primary-c);
+}
 .hidden{display:none!important}
-.auth-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
-.auth-card{width:100%;max-width:380px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:28px;box-shadow:var(--shadow)}
-.auth-card h1{margin:0 0 4px;font-size:22px}
 .muted{color:var(--muted)}
-.tabs{display:flex;gap:6px;margin:16px 0}
-.tabs button{flex:1}
-.tabs button.active{background:var(--accent);color:#fff;border-color:transparent}
-.field{margin-bottom:12px}
-.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
-.err{color:var(--danger);font-size:13px;min-height:20px;margin:6px 0}
-.app{display:grid;grid-template-rows:56px 1fr;min-height:100vh}
-header{display:flex;align-items:center;justify-content:space-between;padding:0 20px;background:var(--card);border-bottom:1px solid var(--border);gap:12px}
-.brand{font-weight:700;font-size:16px;display:flex;align-items:center;gap:8px}
-.badge{font-size:11px;padding:2px 7px;border-radius:99px;background:var(--hover);color:var(--muted);font-weight:500}
-.header-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.quota{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px}
-.bar{width:96px;height:6px;background:var(--border);border-radius:99px;overflow:hidden}
-.bar>i{display:block;height:100%;background:var(--accent);width:0%}
-.main{display:grid;grid-template-columns:250px 1fr;min-height:0}
-@media(max-width:760px){.main{grid-template-columns:1fr}}
-aside{background:var(--card);border-right:1px solid var(--border);padding:14px;display:flex;flex-direction:column;gap:10px}
-.side-head{display:flex;align-items:center;justify-content:space-between}
+.mono{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+
+/* Auth view */
+.auth-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;position:relative}
+.auth-top-controls{position:fixed;top:18px;right:22px;z-index:20;display:flex;align-items:center;gap:8px}
+.auth-card{
+  width:100%;
+  max-width:410px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:24px;
+  padding:36px 32px 32px;
+  box-shadow:var(--shadow-lg);
+}
+.auth-brand{display:flex;flex-direction:column;align-items:center;text-align:center;margin-bottom:22px}
+.brand-mark{
+  width:34px;height:34px;border-radius:10px;
+  background:var(--primary);color:var(--on-primary);
+  display:inline-flex;align-items:center;justify-content:center;
+  flex-shrink:0;
+}
+.brand-mark.lg{width:50px;height:50px;border-radius:14px;margin-bottom:14px;box-shadow:0 6px 18px rgba(0,80,203,.24)}
+.brand-mark svg{width:20px;height:20px}
+.brand-mark.lg svg{width:26px;height:26px}
+.auth-card h1{margin:0 0 6px;font-size:22px;font-weight:700;letter-spacing:-.2px}
+.auth-card .muted{margin:0;font-size:13px}
+.tabs{
+  display:flex;gap:4px;margin:20px 0;padding:4px;
+  background:var(--surface-container);
+  border-radius:9999px;
+}
+.tabs button{
+  flex:1;border-color:transparent;background:transparent;color:var(--muted);
+  padding:8px 14px;font-size:13.5px;
+}
+.tabs button:hover{color:var(--text);background:transparent}
+.tabs button.active{
+  background:var(--surface);
+  color:var(--primary);
+  font-weight:600;
+  box-shadow:0 2px 8px rgba(15,23,42,.07);
+}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:12.5px;font-weight:500;color:var(--muted);margin-bottom:6px}
+.err{color:var(--danger);font-size:12.5px;min-height:20px;margin:4px 0 8px}
+.auth-submit{width:100%;padding:10px 18px;font-size:14px}
+
+/* Main workspace shell */
+.app{display:grid;grid-template-rows:60px 1fr;min-height:100vh}
+header{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:0 22px;
+  background:var(--surface);
+  border-bottom:1px solid var(--border);
+  gap:12px;
+  position:sticky;top:0;z-index:15;
+}
+.brand{font-weight:700;font-size:17px;letter-spacing:-.2px;display:flex;align-items:center;gap:10px}
+.badge{
+  font-size:11.5px;padding:3px 10px;border-radius:9999px;
+  background:var(--primary-c);color:var(--on-primary-c);
+  font-weight:600;letter-spacing:.1px;
+}
+.header-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.quota-pill{
+  display:inline-flex;align-items:center;gap:9px;
+  padding:5px 13px;border-radius:9999px;
+  background:var(--surface-low);border:1px solid var(--border);
+  font-size:12px;color:var(--muted);
+}
+.bar{width:76px;height:6px;background:var(--surface-high);border-radius:9999px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--primary);width:0%;border-radius:9999px;transition:width .25s var(--ease)}
+.user-pill{
+  display:inline-flex;align-items:center;gap:7px;
+  padding:4px 12px 4px 5px;border-radius:9999px;
+  background:var(--surface-low);border:1px solid var(--border);
+  font-size:12.5px;font-weight:500;color:var(--text);
+}
+.avatar{
+  width:22px;height:22px;border-radius:9999px;
+  background:var(--primary-c);color:var(--on-primary-c);
+  display:inline-flex;align-items:center;justify-content:center;
+  font-size:11.5px;font-weight:700;text-transform:uppercase;
+}
+
+.main{display:grid;grid-template-columns:248px 1fr;min-height:0}
+@media(max-width:860px){.main{grid-template-columns:1fr}}
+
+/* Left Sidebar */
+aside{
+  background:var(--bg);
+  padding:18px 14px;
+  display:flex;flex-direction:column;gap:12px;
+}
+.side-head{display:flex;align-items:center;justify-content:space-between;padding:0 6px}
+.side-head strong{font-size:13px;font-weight:600;color:var(--muted);letter-spacing:.2px}
 .lib-list{display:flex;flex-direction:column;gap:4px}
-.lib-item{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:8px;cursor:pointer;gap:6px}
-.lib-item:hover{background:var(--hover)}
-.lib-item.active{background:rgba(37,99,235,.12);color:var(--accent);font-weight:600}
-.lib-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-.content{padding:18px 22px;display:flex;flex-direction:column;gap:12px;min-width:0}
-.toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.crumbs{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:14px}
-.crumbs a{color:var(--accent);text-decoration:none;cursor:pointer}
-.crumbs a:hover{text-decoration:underline}
+.lib-item{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:9px 10px 9px 12px;
+  border-radius:12px;cursor:pointer;gap:6px;
+  color:var(--text);
+  transition:background .16s var(--ease),color .16s var(--ease);
+}
+.lib-item:hover{background:var(--surface-container)}
+.lib-item.active{background:var(--primary-c);color:var(--on-primary-c);font-weight:600}
+.lib-name{display:flex;align-items:center;gap:9px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;font-size:13.5px}
+.lib-name span{overflow:hidden;text-overflow:ellipsis}
+.lib-ops{display:inline-flex;align-items:center;gap:2px;opacity:.65;transition:opacity .15s}
+.lib-item:hover .lib-ops,.lib-item.active .lib-ops{opacity:1}
+
+/* Workspace Card */
+.content{padding:16px 22px 20px 8px;display:flex;flex-direction:column;min-width:0}
+@media(max-width:860px){.content{padding:12px 14px 20px}}
+.workspace-card{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:20px;
+  box-shadow:var(--shadow);
+  display:flex;flex-direction:column;
+  flex:1;min-height:0;overflow:hidden;
+}
+.toolbar{
+  display:flex;align-items:center;justify-content:space-between;
+  gap:12px;flex-wrap:wrap;
+  padding:16px 20px;
+  border-bottom:1px solid var(--border);
+}
+.crumbs-wrap{display:flex;align-items:center;gap:10px;min-width:0}
+.crumb-ico{
+  width:32px;height:32px;border-radius:10px;
+  background:var(--primary-c);color:var(--primary);
+  display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;
+}
+.crumbs{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:15px;font-weight:600}
+.crumbs a{color:var(--text);text-decoration:none;cursor:pointer;padding:2px 6px;border-radius:8px;transition:background .15s,color .15s}
+.crumbs a:hover{background:var(--surface-container);color:var(--primary)}
+.crumbs .sep{color:var(--outline);font-weight:400}
 .actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.search-box{display:flex;align-items:center;gap:6px}
-.search-input{width:190px;padding:4px 9px;border:1px solid var(--border);border-radius:8px;background:var(--card);font-size:12px;outline:none}
-.search-input:focus{border-color:var(--accent)}
-.search-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-radius:8px;background:rgba(37,99,235,.08);color:var(--accent);font-size:12.5px}
-.sub-path{font-size:11.5px;color:var(--muted);margin-left:6px}
-.dropzone{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;flex:1;min-height:260px;transition:.15s}
-.dropzone.drag{border:2px dashed var(--accent);background:rgba(37,99,235,.05)}
+.search-box{position:relative;display:flex;align-items:center;gap:6px}
+.search-ico{position:absolute;left:12px;color:var(--muted);pointer-events:none}
+.search-input{
+  width:210px;
+  padding:6px 14px 6px 33px;
+  border:1px solid var(--border);
+  border-radius:9999px;
+  background:var(--surface-low);
+  color:var(--text);
+  font-size:12.5px;
+  outline:none;
+  transition:border-color .18s var(--ease),background .18s var(--ease),width .18s var(--ease);
+}
+.search-input:focus{border-color:var(--primary);background:var(--surface);box-shadow:0 0 0 3px var(--primary-c)}
+.search-banner{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  margin:12px 20px 0;padding:9px 14px;border-radius:12px;
+  background:var(--primary-c);color:var(--on-primary-c);font-size:12.5px;font-weight:500;
+}
+.sub-path{font-size:11.5px;color:var(--muted);margin-left:8px;font-weight:400}
+
+.dropzone{
+  display:flex;flex-direction:column;flex:1;min-height:260px;
+  transition:background .18s var(--ease);
+}
+.dropzone.drag{background:var(--primary-c);outline:2px dashed var(--primary);outline-offset:-6px;border-radius:14px}
+.table-wrap{flex:1;overflow:auto}
 table{width:100%;border-collapse:collapse}
-th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--border)}
-th{font-size:12px;color:var(--muted);font-weight:600;background:var(--hover)}
-tr:hover td{background:var(--hover)}
-.name-cell{display:flex;align-items:center;gap:8px;cursor:pointer}
-.row-actions{display:flex;gap:6px;justify-content:flex-end;white-space:nowrap}
-.empty{padding:48px 20px;text-align:center;color:var(--muted)}
-.toast{position:fixed;right:20px;bottom:20px;background:var(--text);color:var(--card);padding:10px 16px;border-radius:10px;box-shadow:var(--shadow);font-size:13px;z-index:50;max-width:360px}
-dialog{border:1px solid var(--border);border-radius:14px;background:var(--card);color:var(--text);padding:20px;width:min(680px,92vw);max-height:84vh;overflow:auto;box-shadow:var(--shadow)}
-dialog::backdrop{background:rgba(0,0,0,.45)}
-.dlg-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
-.dlg-head h3{margin:0;font-size:16px}
-pre.preview{white-space:pre-wrap;word-break:break-word;background:var(--hover);padding:14px;border-radius:8px;max-height:60vh;overflow:auto;font:13px/1.5 ui-monospace,Menlo,monospace}
-img.preview{max-width:100%;max-height:60vh;border-radius:8px;display:block;margin:0 auto}
-code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;word-break:break-all;font:13px ui-monospace,Menlo,monospace;margin:8px 0}
-.hist-row{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);gap:10px}
+th,td{padding:11px 18px;text-align:left;border-bottom:1px solid var(--border)}
+th{
+  font-size:12px;color:var(--muted);font-weight:600;
+  background:var(--surface-low);
+  position:sticky;top:0;z-index:2;
+}
+tbody tr{transition:background .14s var(--ease)}
+tbody tr:hover td{background:var(--hover)}
+tbody tr:last-child td{border-bottom:none}
+.name-cell{display:flex;align-items:center;gap:12px;cursor:pointer;font-weight:500}
+.name-cell:hover .item-label{color:var(--primary)}
+.file-chip{
+  width:32px;height:32px;border-radius:10px;flex-shrink:0;
+  display:inline-flex;align-items:center;justify-content:center;
+}
+.file-chip.dir{background:var(--primary-c);color:var(--primary)}
+.file-chip.pdf{background:var(--danger-c);color:var(--danger)}
+.file-chip.img{background:var(--primary-c);color:var(--primary)}
+.file-chip.arc{background:var(--tertiary-c);color:var(--tertiary)}
+.file-chip.doc{background:var(--surface-container);color:var(--secondary)}
+.file-chip.bin{background:var(--surface-container);color:var(--muted)}
+.meta-cell{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.row-actions{display:flex;gap:4px;justify-content:flex-end;white-space:nowrap}
+.row-actions button.dl-btn{color:var(--primary);border-color:transparent;background:transparent}
+.row-actions button.dl-btn:hover{background:var(--primary-c);color:var(--on-primary-c)}
+.empty{padding:54px 20px;text-align:center;color:var(--muted);font-size:13.5px}
+.drop-footer{
+  margin:10px 18px 14px;
+  padding:10px 14px;
+  border:1.5px dashed var(--border);
+  border-radius:14px;
+  background:var(--surface-low);
+  color:var(--muted);
+  font-size:12.5px;
+  display:flex;align-items:center;justify-content:center;gap:8px;
+  transition:border-color .18s var(--ease),background .18s var(--ease),color .18s var(--ease);
+}
+.dropzone.drag .drop-footer{border-color:var(--primary);background:var(--primary-c);color:var(--on-primary-c)}
+
+/* Toast & Modal */
+.toast{
+  position:fixed;right:22px;bottom:22px;
+  background:var(--text);color:var(--surface);
+  padding:10px 18px;border-radius:9999px;
+  box-shadow:var(--shadow-lg);font-size:13px;font-weight:500;
+  z-index:50;max-width:400px;
+}
+dialog{
+  border:1px solid var(--border);
+  border-radius:20px;
+  background:var(--surface);
+  color:var(--text);
+  padding:24px;
+  width:min(680px,92vw);
+  max-height:84vh;
+  overflow:auto;
+  box-shadow:var(--shadow-lg);
+}
+dialog::backdrop{background:rgba(16,19,28,.48);backdrop-filter:blur(4px)}
+.dlg-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;gap:12px}
+.dlg-head h3{margin:0;font-size:16.5px;font-weight:700}
+pre.preview{
+  white-space:pre-wrap;word-break:break-word;
+  background:var(--surface-low);border:1px solid var(--border);
+  padding:14px 16px;border-radius:14px;max-height:60vh;overflow:auto;
+  font:13px/1.55 ui-monospace,"SF Mono",Menlo,monospace;
+}
+img.preview{max-width:100%;max-height:60vh;border-radius:14px;display:block;margin:0 auto}
+code.box{
+  display:block;padding:11px 14px;
+  background:var(--surface-low);border:1px solid var(--border);
+  border-radius:12px;word-break:break-all;
+  font:12.5px ui-monospace,"SF Mono",Menlo,monospace;margin:10px 0;
+}
+.hist-row{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:11px 0;border-bottom:1px solid var(--border);gap:12px;
+}
+.hist-row:last-child{border-bottom:none}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
 <body>
 <div id="authView" class="auth-wrap hidden">
-  <button class="sm lang-btn auth-lang" id="btnLangAuth" type="button"></button>
+  <div class="auth-top-controls">
+    <button class="sm theme-btn" id="btnThemeAuth" type="button"></button>
+    <button class="sm lang-btn" id="btnLangAuth" type="button"></button>
+  </div>
   <div class="auth-card">
-    <h1>CloudCove</h1>
-    <p class="muted" id="authHint"></p>
+    <div class="auth-brand">
+      <div class="brand-mark lg" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>
+      </div>
+      <h1>CloudCove</h1>
+      <p class="muted" id="authHint"></p>
+    </div>
     <div class="tabs" id="authTabs">
       <button id="tabLogin" class="active" type="button" data-i18n="tabLogin"></button>
       <button id="tabReg" type="button" data-i18n="tabReg"></button>
@@ -111,55 +440,98 @@ code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;wo
       <div class="field"><label data-i18n="labelPassword"></label><input id="uPass" type="password" autocomplete="current-password" required></div>
       <div class="field hidden" id="displayField"><label data-i18n="labelDisplayName"></label><input id="uDisp" type="text"></div>
       <div class="err" id="authErr"></div>
-      <button class="primary" style="width:100%" type="submit" id="authSubmit"></button>
+      <button class="primary auth-submit" type="submit" id="authSubmit"></button>
     </form>
   </div>
 </div>
 
 <div id="appView" class="app hidden">
   <header>
-    <div class="brand">CloudCove <span class="badge" id="storageBadge">R2</span></div>
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>
+      </span>
+      <span>CloudCove</span>
+      <span class="badge" id="storageBadge">R2</span>
+    </div>
     <div class="header-right">
-      <div class="quota"><span id="quotaText">0 B</span><span class="bar"><i id="quotaBar"></i></span></div>
-      <button class="sm" id="btnDavInfo" type="button" data-i18n="btnDavInfo"></button>
-      <span class="muted" id="userLabel"></span>
-      <button class="sm" id="btnLogout" type="button" data-i18n="btnLogout"></button>
+      <div class="quota-pill">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+        <span id="quotaText" class="mono">0 B</span>
+        <span class="bar"><i id="quotaBar"></i></span>
+      </div>
+      <button class="sm" id="btnDavInfo" type="button">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
+        <span data-i18n="btnDavInfo"></span>
+      </button>
+      <button class="sm theme-btn" id="btnThemeApp" type="button"></button>
       <button class="sm lang-btn" id="btnLangApp" type="button"></button>
+      <span class="user-pill">
+        <span class="avatar" id="userAvatar">U</span>
+        <span id="userLabel"></span>
+      </span>
+      <button class="sm ghost" id="btnLogout" type="button" data-i18n="btnLogout"></button>
     </div>
   </header>
   <div class="main">
     <aside>
       <div class="side-head">
         <strong data-i18n="sideLibraries"></strong>
-        <button class="sm primary" id="btnNewLib" type="button" data-i18n="btnNewLib"></button>
+        <button class="xs soft" id="btnNewLib" type="button" data-i18n="btnNewLib"></button>
       </div>
       <div id="libList" class="lib-list"></div>
     </aside>
     <section class="content">
-      <div class="toolbar">
-        <div class="crumbs" id="crumbs"></div>
-        <div class="actions" id="fileActions">
-          <div class="search-box">
-            <input type="search" id="searchInput" class="search-input">
-            <button class="sm" id="btnSearch" type="button" data-i18n="btnSearch"></button>
-            <button class="sm hidden" id="btnClearSearch" type="button" data-i18n="btnClearSearch"></button>
+      <div class="workspace-card">
+        <div class="toolbar">
+          <div class="crumbs-wrap">
+            <span class="crumb-ico" aria-hidden="true">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            </span>
+            <div class="crumbs" id="crumbs"></div>
           </div>
-          <input type="file" id="fileInput" multiple class="hidden">
-          <button class="primary sm" id="btnUpload" type="button" data-i18n="btnUpload"></button>
-          <button class="sm" id="btnMkdir" type="button" data-i18n="btnMkdir"></button>
-          <button class="sm" id="btnLibHistory" type="button" data-i18n="btnLibHistory"></button>
-          <button class="sm" id="btnRefresh" type="button" data-i18n="btnRefresh"></button>
+          <div class="actions" id="fileActions">
+            <div class="search-box">
+              <svg class="ico search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input type="search" id="searchInput" class="search-input">
+              <button class="sm hidden" id="btnSearch" type="button" data-i18n="btnSearch"></button>
+              <button class="sm hidden" id="btnClearSearch" type="button" data-i18n="btnClearSearch"></button>
+            </div>
+            <input type="file" id="fileInput" multiple class="hidden">
+            <button class="sm" id="btnMkdir" type="button">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6m-3-3h6M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              <span data-i18n="btnMkdir"></span>
+            </button>
+            <button class="sm" id="btnLibHistory" type="button">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4 0v5l3 2"/></svg>
+              <span data-i18n="btnLibHistory"></span>
+            </button>
+            <button class="sm" id="btnRefresh" type="button">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-15.5-6.3L3 8m0-5v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16m0 5v-5h-5"/></svg>
+              <span data-i18n="btnRefresh"></span>
+            </button>
+            <button class="primary sm" id="btnUpload" type="button">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+              <span data-i18n="btnUpload"></span>
+            </button>
+          </div>
         </div>
-      </div>
-      <div id="searchBanner" class="search-banner hidden">
-        <span id="searchSummary"></span>
-        <button class="sm" id="btnBannerClear" type="button" data-i18n="btnClearSearch"></button>
-      </div>
-      <div class="dropzone" id="dropzone">
-        <table>
-          <thead><tr><th data-i18n="thName"></th><th style="width:110px" data-i18n="thSize"></th><th style="width:160px" data-i18n="thMtime"></th><th style="width:220px;text-align:right" data-i18n="thActions"></th></tr></thead>
-          <tbody id="fileBody"></tbody>
-        </table>
+        <div id="searchBanner" class="search-banner hidden">
+          <span id="searchSummary"></span>
+          <button class="xs" id="btnBannerClear" type="button" data-i18n="btnClearSearch"></button>
+        </div>
+        <div class="dropzone" id="dropzone">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th data-i18n="thName"></th><th style="width:116px" data-i18n="thSize"></th><th style="width:196px" data-i18n="thMtime"></th><th style="width:236px;text-align:right" data-i18n="thActions"></th></tr></thead>
+              <tbody id="fileBody"></tbody>
+            </table>
+          </div>
+          <div class="drop-footer" id="dropHint">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V8m0 0-3 3m3-3 3 3M20 16.5A4.5 4.5 0 0 0 17.5 8h-1.2A7 7 0 1 0 5 16.3"/></svg>
+            <span data-i18n="dropHint"></span>
+          </div>
+        </div>
       </div>
     </section>
   </div>
@@ -174,6 +546,7 @@ code.box{display:block;padding:10px;background:var(--hover);border-radius:8px;wo
 <script nonce="${nonce}">
 const $ = (id) => document.getElementById(id);
 const LANG_KEY = "${LANG_COOKIE}";
+const THEME_KEY = "cloudcove_theme";
 const SERVER_LANG = "${initialLang}";
 
 const I18N = {
@@ -182,6 +555,10 @@ const I18N = {
     htmlLang: "en",
     locale: "en-US",
     switchLangTitle: "Switch to 简体中文",
+    themeLight: "Light",
+    themeDark: "Dark",
+    switchThemeToDark: "Switch to dark mode",
+    switchThemeToLight: "Switch to light mode",
     authHint: "Private cloud drive powered by Cloudflare R2 / DO / D1",
     authHintBootstrap: "First launch: public registration will close automatically after creating your account",
     tabLogin: "Sign in",
@@ -211,6 +588,7 @@ const I18N = {
     thSize: "Size",
     thMtime: "Modified",
     thActions: "Actions",
+    dropHint: "Drag & drop files here to upload to current folder",
     modalClose: "Close",
     requestFailed: "Request failed ({status})",
     davTitle: "WebDAV Connection",
@@ -222,7 +600,7 @@ const I18N = {
     davCopiedSingle: "Library WebDAV URL copied",
     noLibs: "No libraries yet — click + New above",
     btnRenameShort: "Rename",
-    btnDeleteShort: "Del",
+    btnDeleteShort: "Delete",
     promptRenameLib: "Enter new library name",
     toastRenamed: "Renamed",
     confirmDeleteLib: 'Delete library "{name}"?',
@@ -263,6 +641,10 @@ const I18N = {
     htmlLang: "zh-CN",
     locale: "zh-CN",
     switchLangTitle: "Switch to English",
+    themeLight: "浅色",
+    themeDark: "深色",
+    switchThemeToDark: "切换到深色模式",
+    switchThemeToLight: "切换到浅色模式",
     authHint: "基于 Cloudflare R2 / DO / D1 的私有云盘",
     authHintBootstrap: "首次启动：创建你的个人账号后将自动关闭公开注册",
     tabLogin: "登录",
@@ -292,6 +674,7 @@ const I18N = {
     thSize: "大小",
     thMtime: "修改时间",
     thActions: "操作",
+    dropHint: "拖拽文件到此处即可上传至当前目录",
     modalClose: "关闭",
     requestFailed: "请求失败 ({status})",
     davTitle: "WebDAV 挂载信息",
@@ -302,8 +685,8 @@ const I18N = {
     davCopySingle: "复制当前资料库地址",
     davCopiedSingle: "已复制当前资料库地址",
     noLibs: "暂无资料库，点击右上角新建",
-    btnRenameShort: "改名",
-    btnDeleteShort: "删",
+    btnRenameShort: "重命名",
+    btnDeleteShort: "删除",
     promptRenameLib: "输入新的资料库名称",
     toastRenamed: "已重命名",
     confirmDeleteLib: "确定删除资料库「{name}」吗？",
@@ -341,6 +724,51 @@ const I18N = {
   },
 };
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+function makeIcon(paths, opts = {}) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", opts.cls || "ico");
+  svg.setAttribute("fill", opts.fill || "none");
+  svg.setAttribute("stroke", opts.stroke || "currentColor");
+  svg.setAttribute("stroke-width", String(opts.sw || 1.9));
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  for (const d of paths) {
+    const p = document.createElementNS(SVG_NS, "path");
+    p.setAttribute("d", d);
+    svg.append(p);
+  }
+  return svg;
+}
+
+function fileIconChip(kind, name) {
+  const chip = document.createElement("span");
+  if (kind === "dir") {
+    chip.className = "file-chip dir";
+    chip.append(makeIcon(["M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"], { fill: "currentColor", stroke: "none" }));
+    return chip;
+  }
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  if (ext === "pdf") {
+    chip.className = "file-chip pdf";
+    chip.append(makeIcon(["M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z", "M14 2v5h5", "M9 13h6", "M9 17h4"]));
+  } else if (["png","jpg","jpeg","gif","webp","svg","bmp","heic","avif"].includes(ext)) {
+    chip.className = "file-chip img";
+    chip.append(makeIcon(["M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z", "M21 15l-5-5L5 20"]));
+  } else if (["zip","tar","gz","tgz","rar","7z","bz2","xz"].includes(ext)) {
+    chip.className = "file-chip arc";
+    chip.append(makeIcon(["M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z", "M10 5v14", "M10 9h2", "M10 13h2"]));
+  } else if (["md","txt","json","xml","csv","yaml","yml","js","ts","rs","py","css","html","log","toml","sh","doc","docx"].includes(ext)) {
+    chip.className = "file-chip doc";
+    chip.append(makeIcon(["M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z", "M14 2v5h5", "M9 13h6", "M9 17h6"]));
+  } else {
+    chip.className = "file-chip bin";
+    chip.append(makeIcon(["M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z", "M14 2v5h5"]));
+  }
+  return chip;
+}
+
 function readSavedLang() {
   try {
     const v = localStorage.getItem(LANG_KEY);
@@ -354,8 +782,19 @@ function persistLang(lang) {
   document.cookie = LANG_KEY + "=" + lang + "; Path=/; Max-Age=31536000; SameSite=Lax";
 }
 
+function readInitialTheme() {
+  const cur = document.documentElement.dataset.theme;
+  if (cur === "light" || cur === "dark") return cur;
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {}
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
 const state = {
   lang: readSavedLang() || (SERVER_LANG === "zh" ? "zh" : "en"),
+  theme: readInitialTheme(),
   mode: "login",
   me: null,
   libs: [],
@@ -375,6 +814,35 @@ function t(key, vars) {
   }
   return s;
 }
+
+function updateThemeButtons() {
+  document.documentElement.dataset.theme = state.theme;
+  const isDark = state.theme === "dark";
+  const label = isDark ? t("themeDark") : t("themeLight");
+  const tip = isDark ? t("switchThemeToLight") : t("switchThemeToDark");
+  for (const id of ["btnThemeAuth", "btnThemeApp"]) {
+    const btn = $(id);
+    if (!btn) continue;
+    btn.innerHTML = "";
+    const icon = isDark
+      ? makeIcon(["M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"])
+      : makeIcon(["M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z", "M12 2v2", "M12 20v2", "m4.93 4.93 1.41 1.41", "m17.66 17.66 1.41 1.41", "M2 12h2", "M20 12h2", "m6.34 17.66-1.41 1.41", "m19.07 4.93-1.41 1.41"]);
+    const span = document.createElement("span");
+    span.textContent = label;
+    btn.append(icon, span);
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+  }
+}
+
+function toggleTheme() {
+  state.theme = state.theme === "dark" ? "light" : "dark";
+  try { localStorage.setItem(THEME_KEY, state.theme); } catch {}
+  updateThemeButtons();
+}
+
+$("btnThemeAuth").onclick = toggleTheme;
+$("btnThemeApp").onclick = toggleTheme;
 
 function updateLangButtons() {
   for (const id of ["btnLangAuth", "btnLangApp"]) {
@@ -405,6 +873,7 @@ function applyI18n() {
   $("authHint").textContent = state.status?.bootstrap ? t("authHintBootstrap") : t("authHint");
   $("authSubmit").textContent = state.mode === "login" ? t("btnSignIn") : t("btnCreateAccount");
   $("searchInput").placeholder = t("searchPlaceholder");
+  updateThemeButtons();
   updateLangButtons();
   renderLibs();
   renderFiles();
@@ -492,13 +961,13 @@ $("btnLogout").onclick = async () => {
 $("btnDavInfo").onclick = () => {
   const libPart = state.lib ? "/" + encodeURIComponent(state.lib.name) : "";
   showModal(() => t("davTitle"), (el) => {
-    const p1 = document.createElement("p"); p1.textContent = t("davDesc");
+    const p1 = document.createElement("p"); p1.style.marginTop = "0"; p1.textContent = t("davDesc");
     const c1 = document.createElement("code"); c1.className = "box"; c1.textContent = state.me.webdav_url;
     const b1 = document.createElement("button"); b1.className = "sm primary"; b1.textContent = t("davCopyAll");
     b1.onclick = () => { navigator.clipboard?.writeText(c1.textContent); toast(t("davCopiedAll")); };
     el.append(p1, c1, b1);
     if (state.lib) {
-      const p2 = document.createElement("p"); p2.className = "muted"; p2.style.marginTop = "14px"; p2.textContent = t("davSingleDesc", { name: state.lib.name });
+      const p2 = document.createElement("p"); p2.className = "muted"; p2.style.marginTop = "16px"; p2.textContent = t("davSingleDesc", { name: state.lib.name });
       const c2 = document.createElement("code"); c2.className = "box"; c2.textContent = state.me.webdav_url + libPart;
       const b2 = document.createElement("button"); b2.className = "sm"; b2.textContent = t("davCopySingle");
       b2.onclick = () => { navigator.clipboard?.writeText(c2.textContent); toast(t("davCopiedSingle")); };
@@ -509,7 +978,9 @@ $("btnDavInfo").onclick = () => {
 
 async function refreshMe() {
   state.me = await api("/v1/me");
-  $("userLabel").textContent = state.me.user.display_name || state.me.user.username;
+  const display = state.me.user.display_name || state.me.user.username;
+  $("userLabel").textContent = display;
+  $("userAvatar").textContent = (display || "U").slice(0, 1).toUpperCase();
   $("storageBadge").textContent = state.me.storage === "r2" ? "R2" : "DO Blobs";
   const used = (state.me.usage.current || 0) + (state.me.usage.history || 0);
   const quota = state.me.usage.quota || 1;
@@ -529,24 +1000,30 @@ async function refreshLibs() {
 function renderLibs() {
   const list = $("libList"); list.innerHTML = "";
   if (!state.libs.length) {
-    const p = document.createElement("div"); p.className = "muted"; p.style.padding = "12px 4px"; p.textContent = t("noLibs");
+    const p = document.createElement("div"); p.className = "muted"; p.style.padding = "12px 8px"; p.style.fontSize = "12.5px"; p.textContent = t("noLibs");
     list.append(p); return;
   }
   for (const lib of state.libs) {
     const row = document.createElement("div");
     row.className = "lib-item" + (state.lib?.id === lib.id ? " active" : "");
-    const name = document.createElement("span"); name.className = "lib-name"; name.textContent = "📁 " + lib.name;
+    const name = document.createElement("span"); name.className = "lib-name";
+    const ico = makeIcon(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"]);
+    const txt = document.createElement("span"); txt.textContent = lib.name;
+    name.append(ico, txt);
     name.onclick = () => { state.lib = lib; state.path = ""; clearSearchState(); renderLibs(); refreshFiles(); };
-    const ops = document.createElement("span");
-    const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = t("btnRenameShort");
+    const ops = document.createElement("span"); ops.className = "lib-ops";
+    const ren = document.createElement("button"); ren.className = "icon-btn"; ren.type = "button";
+    ren.title = t("btnRenameShort"); ren.setAttribute("aria-label", t("btnRenameShort"));
+    ren.append(makeIcon(["M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"]));
     ren.onclick = async (e) => {
       e.stopPropagation();
       const next = prompt(t("promptRenameLib"), lib.name);
       if (!next || next.trim() === lib.name) return;
       try { await api("/v1/libraries/" + lib.id, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: next.trim() }) }); await refreshLibs(); toast(t("toastRenamed")); } catch (err) { toast(err.message); }
     };
-    const del = document.createElement("button"); del.className = "sm danger"; del.textContent = t("btnDeleteShort");
-    del.style.marginLeft = "4px";
+    const del = document.createElement("button"); del.className = "icon-btn danger"; del.type = "button";
+    del.title = t("btnDeleteShort"); del.setAttribute("aria-label", t("btnDeleteShort"));
+    del.append(makeIcon(["M3 6h18", "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6", "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"]));
     del.onclick = async (e) => {
       e.stopPropagation();
       if (!confirm(t("confirmDeleteLib", { name: lib.name }))) return;
@@ -587,7 +1064,7 @@ function renderCrumbs() {
   let acc = "";
   for (const s of segs) {
     acc = acc ? acc + "/" + s : s;
-    const sep = document.createElement("span"); sep.textContent = " / "; sep.className = "muted";
+    const sep = document.createElement("span"); sep.textContent = "/"; sep.className = "sep";
     const link = document.createElement("a"); link.textContent = s;
     const target = acc;
     link.onclick = () => { state.path = target; clearSearchState(); refreshFiles(); };
@@ -603,6 +1080,7 @@ function renderFiles() {
   $("fileActions").classList.toggle("hidden", !hasLib);
   $("btnClearSearch").classList.toggle("hidden", !searching);
   $("searchBanner").classList.toggle("hidden", !searching);
+  $("dropHint").classList.toggle("hidden", !hasLib);
   if (searching) {
     $("searchSummary").textContent = t(
       state.searchTruncated ? "searchSummaryTruncated" : "searchSummary",
@@ -635,12 +1113,14 @@ function renderFiles() {
     const tr = document.createElement("tr");
     const tdName = document.createElement("td");
     const wrap = document.createElement("div"); wrap.className = "name-cell";
+    const chip = fileIconChip(it.kind, it.name);
     const label = document.createElement("span");
-    label.textContent = (it.kind === "dir" ? "📁 " : "📄 ") + it.name;
-    wrap.append(label);
+    label.className = "item-label";
+    label.textContent = it.name;
+    wrap.append(chip, label);
     if (searching) {
       const sub = document.createElement("span");
-      sub.className = "sub-path";
+      sub.className = "sub-path mono";
       sub.textContent = parentDir ? "/" + parentDir : "/";
       wrap.append(sub);
     }
@@ -650,19 +1130,19 @@ function renderFiles() {
     };
     tdName.append(wrap);
 
-    const tdSize = document.createElement("td"); tdSize.textContent = it.kind === "dir" ? "-" : fmtBytes(it.size || 0);
-    const tdTime = document.createElement("td"); tdTime.textContent = fmtTime(it.mtime);
+    const tdSize = document.createElement("td"); tdSize.className = "meta-cell mono"; tdSize.textContent = it.kind === "dir" ? "—" : fmtBytes(it.size || 0);
+    const tdTime = document.createElement("td"); tdTime.className = "meta-cell mono"; tdTime.textContent = fmtTime(it.mtime);
     const tdOps = document.createElement("td");
     const ops = document.createElement("div"); ops.className = "row-actions";
 
     if (it.kind === "file") {
-      const dl = document.createElement("button"); dl.className = "sm"; dl.textContent = t("btnDownload");
+      const dl = document.createElement("button"); dl.className = "xs dl-btn"; dl.textContent = t("btnDownload");
       dl.onclick = () => { location.href = "/v1/libraries/" + state.lib.id + "/fs/file?download=1&path=" + encodeURIComponent(fullPath); };
-      const hi = document.createElement("button"); hi.className = "sm"; hi.textContent = t("btnHistory");
+      const hi = document.createElement("button"); hi.className = "xs ghost"; hi.textContent = t("btnHistory");
       hi.onclick = () => showFileHistory(fullPath);
       ops.append(dl, hi);
     }
-    const ren = document.createElement("button"); ren.className = "sm"; ren.textContent = t("btnRename");
+    const ren = document.createElement("button"); ren.className = "xs ghost"; ren.textContent = t("btnRename");
     ren.onclick = async () => {
       const nextName = prompt(t("promptNewName"), it.name);
       if (!nextName || nextName.trim() === it.name) return;
@@ -674,7 +1154,7 @@ function renderFiles() {
         await refreshFiles(); toast(t("toastRenamed"));
       } catch (err) { toast(err.message); }
     };
-    const del = document.createElement("button"); del.className = "sm danger"; del.textContent = t("btnDelete");
+    const del = document.createElement("button"); del.className = "xs danger"; del.textContent = t("btnDelete");
     del.onclick = async () => {
       if (!confirm(t("confirmDeleteItem", { name: it.name }))) return;
       try {
@@ -985,11 +1465,11 @@ $("btnLibHistory").onclick = async () => {
       for (const c of data.commits) {
         const row = document.createElement("div"); row.className = "hist-row";
         const info = document.createElement("div");
-        const title = document.createElement("div"); title.textContent = c.message || t("noMessage");
-        const sub = document.createElement("div"); sub.className = "muted"; sub.style.fontSize = "12px";
+        const title = document.createElement("div"); title.style.fontWeight = "500"; title.textContent = c.message || t("noMessage");
+        const sub = document.createElement("div"); sub.className = "muted mono"; sub.style.fontSize = "12px";
         sub.textContent = fmtTime(c.time) + " · " + c.device_name + " · #" + c.seq + " (" + c.commit.slice(0, 8) + ")";
         info.append(title, sub);
-        const btn = document.createElement("button"); btn.className = "sm"; btn.textContent = t("btnRestoreSnapshot");
+        const btn = document.createElement("button"); btn.className = "xs soft"; btn.textContent = t("btnRestoreSnapshot");
         btn.onclick = async () => {
           if (!confirm(t("confirmRestore", { seq: c.seq }))) return;
           try {
@@ -1015,11 +1495,11 @@ async function showFileHistory(fullPath) {
       if (!data.versions.length) { el.textContent = t("noVersions"); return; }
       for (const v of data.versions) {
         const row = document.createElement("div"); row.className = "hist-row";
-        const info = document.createElement("div");
+        const info = document.createElement("div"); info.className = "mono"; info.style.fontSize = "12.5px";
         info.textContent = fmtTime(v.time) + " · " + (v.sha ? fmtBytes(v.size) : t("statusDeleted")) + " · " + v.device_name;
         const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "6px";
         if (v.sha) {
-          const dl = document.createElement("button"); dl.className = "sm"; dl.textContent = t("btnDownloadVersion");
+          const dl = document.createElement("button"); dl.className = "xs soft"; dl.textContent = t("btnDownloadVersion");
           dl.onclick = () => { location.href = "/v1/libraries/" + libId + "/fs/file?download=1&commit=" + v.commit + "&path=" + encodeURIComponent(fullPath); };
           btns.append(dl);
         }
