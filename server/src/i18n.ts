@@ -107,8 +107,7 @@ const ERROR_ZH_TO_EN: Record<string, string> = {
   "用户名需为 2-32 位字母、数字、点、下划线或短横线，且以字母或数字开头":
     "Username must be 2–32 chars (letters, digits, ., _, -) starting with a letter or digit",
   "密码长度需在 6-128 个字符之间": "Password must be 6–128 characters long",
-  "当前服务器已关闭公开注册，请联系管理员创建账号":
-    "Public registration is disabled on this server; please contact an administrator",
+  "当前服务器已关闭公开注册": "Public registration is disabled on this server",
   "该用户名已被注册": "Username is already taken",
   "请输入用户名和密码": "Please enter username and password",
   "用户名或密码错误": "Invalid username or password",

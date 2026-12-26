@@ -12,7 +12,7 @@
   ],
   "triggers": { "crons": ["23 * * * *"] },
   "vars": {
-    "SIGNUP": "open",
+    "SIGNUP": "closed",
     "DEFAULT_QUOTA_BYTES": "4294967296"
   },
   "d1_databases": [

@@ -147,7 +147,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
   // Public status & auth endpoints
   if (is("GET", "v1", "status")) {
     const userCount = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE deleted_at IS NULL").first<{ n: number }>();
-    const signupOpen = (env.SIGNUP ?? "open").toLowerCase() !== "closed";
+    const signupOpen = (env.SIGNUP ?? "closed").toLowerCase() === "open";
     return json({
       ok: true,
       protocol: P.protocol,
@@ -200,9 +200,10 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
       .bind(who.user)
       .first<any>();
     if (!u) fail("not_found", "用户不存在");
+    const usage = await account.usage();
     return json({
-      user: u,
-      usage: await account.usage(),
+      user: { ...u, quota_bytes: usage.quota },
+      usage,
       storage: storageBackend(env),
       webdav_url: `${url.origin}/dav`,
       limits: {

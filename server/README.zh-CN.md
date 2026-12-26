@@ -67,7 +67,7 @@ Wrangler 4 首次部署时会自动创建所需的 D1 数据库与 R2 存储桶�
 
 > 提示：中国大陆无法直连 `*.workers.dev`，请在 Cloudflare 控制台 **Workers & Pages › cloudcove › Settings › Domains & Routes** 为该 Worker 绑定自定义域名。
 
-## 注册与多用户控制
+## 单人私有盘与配额控制
 
-- 默认 `SIGNUP = "open"` 允许用户注册；第一个注册的账号自动成为管理员（`admin`）。
-- 个人或小团队私有部署可在 `wrangler.jsonc` 中将 `SIGNUP` 改为 `"closed"`：仅允许首位管理员注册，后续由管理员调用 `POST /v1/admin/users` 创建用户。
+- 默认 `SIGNUP = "closed"`（个人私有盘模式）：首次部署后仅允许创建第一个账号，创建完成后自动关闭公开注册；如需开放多用户注册，可在 `wrangler.jsonc` 中改为 `"open"`（或由首个账号调用 `POST /v1/admin/users` 创建）。
+- R2 版默认配额 `DEFAULT_QUOTA_BYTES` 为 9 GiB（低于 R2 免费 10 GB 上限，预留删除与 GC 缓冲）；DO Blobs 兜底版为 4 GiB（低于免费 DO SQLite 5 GB 上限）。修改环境变量后重新部署即可对已有账号生效。

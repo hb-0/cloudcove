@@ -7,7 +7,7 @@
   "inline_blob_bytes": 65536,
   "max_request_bytes": 33554432,
   "max_file_bytes": 2147483648,
-  "default_quota_bytes": 5368709120,
+  "default_quota_bytes": 9663676416,
   "max_shas_per_request": 1000,
   "max_batch_bytes": 16777216,
   "max_upload_objects": 64,

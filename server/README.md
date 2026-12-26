@@ -68,7 +68,7 @@ Wrangler 4 automatically provisions the required D1 database and R2 bucket on fi
 
 > Tip: If `*.workers.dev` is unreachable in your region (e.g., Mainland China), bind a custom domain in the Cloudflare Dashboard under **Workers & Pages › cloudcove › Settings › Domains & Routes**.
 
-## Registration & Multi-User Control
+## Personal Drive & Quota Control
 
-- By default, `SIGNUP = "open"` allows user registration; the first registered account automatically becomes the administrator (`admin`).
-- For private personal or small-team deployments, set `SIGNUP = "closed"` in `wrangler.jsonc`: only the initial bootstrap admin can self-register, and subsequent users are created by the admin via `POST /v1/admin/users`.
+- By default, `SIGNUP = "closed"` (personal drive mode): only the first account can self-register on a fresh deployment, after which public registration closes automatically. To allow open sign-ups, set `SIGNUP = "open"` in `wrangler.jsonc` (or create extra accounts via `POST /v1/admin/users`).
+- Default `DEFAULT_QUOTA_BYTES` is 9 GiB for the R2 edition (leaving headroom under R2's 10 GB free tier for deletions/GC) and 4 GiB for the DO Blobs fallback (under the 5 GB free DO SQLite cap). Updating this variable applies automatically on redeploy.

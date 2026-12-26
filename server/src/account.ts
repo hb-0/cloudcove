@@ -173,11 +173,11 @@ export class Account extends DurableObject<Env> {
   }
 
   quota(): number {
-    return (this.getMeta("quota") as number | null) ?? this.defaultQuota();
+    return (this.getMeta("custom_quota") as number | null) ?? this.defaultQuota();
   }
 
   setQuota(bytes: number) {
-    this.setMeta("quota", bytes);
+    this.setMeta("custom_quota", bytes);
   }
 
   used(): number {

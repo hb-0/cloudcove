@@ -10,19 +10,30 @@ describe("Multi-user auth, isolation, CAS sync, WebSocket, history & GC", () => 
     const status = (await (await call(null, "GET", "/v1/status")).json()) as any;
     expect(status.ok).toBe(true);
     expect(status.storage).toBe("r2");
+    expect(status.bootstrap).toBe(true);
+    expect(status.signup).toBe("open");
 
     const alice = await registerAndLogin("alice_auth", "secret123", "Alice");
     expect(alice.user.username).toBe("alice_auth");
 
-    // Duplicate username rejected
-    const dup = await call(null, "POST", "/v1/auth/register", { username: "ALICE_AUTH", password: "secret123" });
+    // Public registration closes automatically after the first account is created
+    const statusAfter = (await (await call(null, "GET", "/v1/status")).json()) as any;
+    expect(statusAfter.bootstrap).toBe(false);
+    expect(statusAfter.signup).toBe("closed");
+    const blocked = await call(null, "POST", "/v1/auth/register", { username: "stranger", password: "secret123" });
+    expect(blocked.status).toBe(403);
+
+    // Duplicate username rejected when created via admin API
+    const dup = await call(alice.token, "POST", "/v1/admin/users", { username: "ALICE_AUTH", password: "secret123" });
     expect(dup.status).toBe(409);
 
-    // Cookie authentication works for /v1/me
+    // Cookie authentication works for /v1/me and reflects default 9 GiB quota
     const meCookie = await call(null, "GET", "/v1/me", undefined, { Cookie: alice.cookie });
     expect(meCookie.status).toBe(200);
     const meData = (await meCookie.json()) as any;
     expect(meData.user.username).toBe("alice_auth");
+    expect(meData.usage.quota).toBe(9663676416);
+    expect(meData.user.quota_bytes).toBe(9663676416);
     expect(meData.webdav_url).toBe(`${BASE}/dav`);
 
     // Password change invalidates old password

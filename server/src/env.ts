@@ -12,7 +12,7 @@ export interface Env {
   ACCOUNT: DurableObjectNamespace<Account>;
   LIBRARY: DurableObjectNamespace<Library>;
   LIMITER: DurableObjectNamespace<Limiter>;
-  /** `open` allows public registration; `closed` only allows the first bootstrap admin (and admin-created users). */
+  /** Defaults to `closed` (single-owner: only the first account can self-register); set `open` to allow public sign-up. */
   SIGNUP?: string;
   /** Default per-user storage quota in bytes. */
   DEFAULT_QUOTA_BYTES?: string;

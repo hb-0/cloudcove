@@ -1,5 +1,7 @@
-import { SELF } from "cloudflare:test";
+import { env, SELF } from "cloudflare:test";
 import { expect } from "vitest";
+import { registerUser } from "../src/auth";
+import type { Env } from "../src/env";
 import { P } from "../src/http";
 import { encodeCommit, encodeTree, objectSha, type Item, type Kind } from "../src/objects";
 
@@ -35,13 +37,24 @@ export async function registerAndLogin(
   password = "password123",
   displayName?: string,
 ): Promise<{ token: string; user: { id: string; username: string; role: string }; cookie: string }> {
-  const r = await call(null, "POST", "/v1/auth/register", {
+  const body = {
     username,
     password,
     display_name: displayName ?? username,
     device_id: `dev-${username}`,
     device_name: `Device-${username}`,
-  });
+  };
+  const r = await call(null, "POST", "/v1/auth/register", body);
+  if (r.status === 403) {
+    // Subsequent tests in the same file run after the bootstrap account closed public signup.
+    const req = new Request(`${BASE}/v1/admin/users`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const res = await registerUser(env as unknown as Env, req, { asAdmin: true });
+    return { ...res, cookie: `cc_session=${res.token}` };
+  }
   expect(r.status).toBe(201);
   const cookie = (r.headers.get("Set-Cookie") ?? "").split(";")[0];
   const data = (await r.json()) as { token: string; user: { id: string; username: string; role: string } };

@@ -158,17 +158,16 @@ export async function registerUser(
 
   const countRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE deleted_at IS NULL").first<{ n: number }>();
   const isFirst = (countRow?.n ?? 0) === 0;
-  const signupOpen = (env.SIGNUP ?? "open").toLowerCase() !== "closed";
+  const signupOpen = (env.SIGNUP ?? "closed").toLowerCase() === "open";
   if (!opts?.asAdmin && !isFirst && !signupOpen) {
-    fail("forbidden", "当前服务器已关闭公开注册，请联系管理员创建账号");
+    fail("forbidden", "当前服务器已关闭公开注册");
   }
 
   const displayName =
     typeof b.display_name === "string" && b.display_name.trim() ? b.display_name.trim().slice(0, 64) : username;
-  const quota =
-    opts?.asAdmin && Number.isSafeInteger(b.quota_bytes) && b.quota_bytes! > 0
-      ? b.quota_bytes!
-      : defaultQuotaBytes(env);
+  const customQuota =
+    opts?.asAdmin && Number.isSafeInteger(b.quota_bytes) && b.quota_bytes! > 0 ? b.quota_bytes! : null;
+  const quota = customQuota ?? defaultQuotaBytes(env);
   const role: "admin" | "user" = isFirst ? "admin" : "user";
   const id = newId("u_");
   const passwordHash = await hashPassword(b.password);
@@ -185,9 +184,9 @@ export async function registerUser(
     throw e;
   }
 
-  // Sync quota to user's Account DO right away.
+  // Only persist per-user quota when explicitly overridden by an admin; otherwise follow DEFAULT_QUOTA_BYTES.
   const account = env.ACCOUNT.get(env.ACCOUNT.idFromName(id));
-  await account.setQuota(quota);
+  if (customQuota !== null) await account.setQuota(customQuota);
   await account.remember(id);
 
   const userRow: UserRow = {
