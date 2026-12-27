@@ -29,6 +29,7 @@ use tokio::runtime::Runtime;
 const DLG_NAME: &str = "name-dialog";
 const DLG_DOWNLOAD: &str = "download-dialog";
 const DLG_STORAGE: &str = "storage-dialog";
+const DLG_SETTINGS: &str = "settings-dialog";
 const FD_BIND_FOLDER: &str = "bind-sync-folder";
 const FD_UPLOAD_FILES: &str = "upload-files";
 const FD_UPLOAD_FOLDER: &str = "upload-folder";
@@ -444,6 +445,7 @@ pub struct CloudCoveApp {
     open_name_dialog_next: bool,
     open_download_dialog_next: bool,
     open_storage_dialog_next: bool,
+    open_settings_dialog_next: bool,
 }
 
 fn send_event(tx: &mpsc::Sender<UiEvent>, waker: &Arc<Mutex<Option<Waker>>>, ev: UiEvent) {
@@ -554,6 +556,15 @@ fn format_global_speed(statuses: &HashMap<String, BindingStatus>) -> Option<Stri
 }
 
 fn format_library_stats(lang: Lang, lib: &LibraryInfo, mac_mode: bool) -> String {
+    let prefix = if mac_mode {
+        "Mac · "
+    } else {
+        lang.t("Standard · ", "标准 · ")
+    };
+    format!("{prefix}{}", library_stats_body(lang, lib, mac_mode))
+}
+
+fn library_stats_body(lang: Lang, lib: &LibraryInfo, mac_mode: bool) -> String {
     let size = fmt_bytes_mode(lib.bytes, mac_mode);
     if mac_mode {
         let items = lib
@@ -729,6 +740,7 @@ impl CloudCoveApp {
             open_name_dialog_next: false,
             open_download_dialog_next: false,
             open_storage_dialog_next: false,
+            open_settings_dialog_next: false,
         }
     }
 
@@ -744,6 +756,10 @@ impl CloudCoveApp {
             .themes(light_cpui_theme(), dark_cpui_theme())
             .appearance(appearance)
             .locale(lang_to_locale(self.lang));
+        #[cfg(target_os = "macos")]
+        {
+            opts = opts.integrated_title_bar(true);
+        }
         if let Some(icon) = window_icon_bitmap() {
             opts.icon = Some(icon);
         }
@@ -1209,11 +1225,29 @@ impl CloudCoveApp {
     }
 
     fn toggle_language(&mut self) {
-        self.lang = self.lang.toggle();
+        self.set_language(self.lang.toggle());
+    }
+
+    fn set_language(&mut self, lang: Lang) {
+        if self.lang == lang {
+            return;
+        }
+        self.lang = lang;
         self.config.language = Some(self.lang.code().to_string());
         let _ = self.config.save(&self.config_dir);
         self.pending_locale = Some(lang_to_locale(self.lang));
         self.apply_watchers();
+    }
+
+    /// `None` follows the system appearance.
+    fn set_theme_choice(&mut self, choice: Option<ThemeMode>) {
+        if self.saved_theme == choice {
+            return;
+        }
+        self.saved_theme = choice;
+        self.config.theme = choice.map(|m| m.code().to_string());
+        let _ = self.config.save(&self.config_dir);
+        self.pending_appearance = Some(choice.map_or(Appearance::System, ThemeMode::appearance));
     }
 
     fn fmt_size(&self, n: u64) -> String {
@@ -1363,6 +1397,7 @@ impl CloudCoveApp {
         ui.close_dialog(DLG_NAME);
         ui.close_dialog(DLG_DOWNLOAD);
         ui.close_dialog(DLG_STORAGE);
+        ui.close_dialog(DLG_SETTINGS);
     }
 
     fn append_log(
@@ -2167,6 +2202,9 @@ impl CloudCoveApp {
         if std::mem::take(&mut self.open_storage_dialog_next) {
             ui.open_dialog(DLG_STORAGE);
         }
+        if std::mem::take(&mut self.open_settings_dialog_next) {
+            ui.open_dialog(DLG_SETTINGS);
+        }
         for (msg, kind) in self.pending_toasts.drain(..) {
             let toast = ui.toast(msg).duration(Duration::from_secs(3));
             match kind {
@@ -2200,17 +2238,18 @@ impl CloudCoveApp {
         ui.column()
             .fill()
             .bg(t.bg)
-            .p(20)
             .children(|ui| {
-                // Top-right theme & language toggles
-                ui.row()
-                    .w_fill()
-                    .justify_end()
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        self.render_theme_and_lang_controls(ui, current_theme);
-                    });
+                render_title_bar(ui, t.bg);
+                ui.column().fill().p(20).children(|ui| {
+                    // Top-right theme & language toggles
+                    ui.row()
+                        .w_fill()
+                        .justify_end()
+                        .items_center()
+                        .gap(8)
+                        .children(|ui| {
+                            self.render_theme_and_lang_controls(ui, current_theme);
+                        });
 
                 // Centered auth card
                 ui.column()
@@ -2333,18 +2372,38 @@ impl CloudCoveApp {
                                 }
                             });
                     });
+                });
             });
     }
 
-    fn render_workspace(&mut self, ui: &mut Ui<'_>, current_theme: ThemeMode, t: ThemePalette) {
+    fn render_workspace(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
         let lang = self.lang;
         let acct = self.config.account.clone().unwrap();
-        let (storage_label, webdav_url) = match &self.me {
-            Some(m) => (
-                if m.storage == "r2" { "R2" } else { "DO Blobs" },
+        let (storage_label, storage_tooltip, webdav_url) = match &self.me {
+            Some(m) if m.storage == "r2" => (
+                "R2",
+                lang.t(
+                    "Stores large files in Cloudflare R2 object storage; metadata lives in D1 / Durable Objects",
+                    "使用 Cloudflare R2 对象存储保存大文件，元数据存于 D1 / Durable Objects",
+                ),
                 m.webdav_url.clone(),
             ),
-            None => ("...", format!("{}/dav", acct.server_url)),
+            Some(m) => (
+                "DO Blobs",
+                lang.t(
+                    "Emulates object storage in Durable Objects SQLite (no-card test mode); enable R2 for long-term or heavy use",
+                    "使用 Durable Objects SQLite 模拟对象存储（免绑卡测试模式），长期/大流量使用建议开启 R2",
+                ),
+                m.webdav_url.clone(),
+            ),
+            None => (
+                "...",
+                lang.t(
+                    "Loading server storage backend info...",
+                    "正在获取服务端存储后端信息...",
+                ),
+                format!("{}/dav", acct.server_url),
+            ),
         };
         let storage = StorageBreakdown::from_usage(
             self.me.as_ref().map(|m| &m.usage),
@@ -2378,6 +2437,7 @@ impl CloudCoveApp {
             .fill()
             .bg(t.bg)
             .children(|ui| {
+                render_title_bar(ui, t.surface);
                 // Top bar
                 ui.row()
                     .w_fill()
@@ -2397,8 +2457,7 @@ impl CloudCoveApp {
                             .overflow_hidden()
                             .children(|ui| {
                                 ui.image(brand_mark_bitmap()).size(34, 34);
-                                ui.heading("CloudCove").text_size(16);
-                                ui.badge(storage_label).primary();
+                                ui.badge(storage_label).primary().tooltip(storage_tooltip);
                                 ui.text(format!("{} · {}", acct.username, acct.server_url))
                                     .text_sm()
                                     .muted()
@@ -2468,15 +2527,13 @@ impl CloudCoveApp {
                                     }
                                 }
 
-                                self.render_theme_and_lang_controls(ui, current_theme);
-
                                 if ui
-                                    .button(lang.t("Sign out", "退出"))
+                                    .button(lang.t("Settings", "设置"))
                                     .outline()
                                     .small()
                                     .clicked()
                                 {
-                                    self.logout(ui);
+                                    self.open_settings_dialog_next = true;
                                 }
                             });
                     });
@@ -2496,6 +2553,7 @@ impl CloudCoveApp {
         self.render_name_dialog(ui);
         self.render_download_dialog(ui, t);
         self.render_storage_dialog(ui, storage, t);
+        self.render_settings_dialog(ui);
     }
 
     fn render_libraries_view(
@@ -2529,14 +2587,6 @@ impl CloudCoveApp {
                         });
 
                         ui.row().items_center().gap(10).children(|ui| {
-                            let mut mac_mode = self.config.mac_display;
-                            let mode_changed = ui.segmented(&mut mac_mode).small().children(|seg| {
-                                seg.item(false, lang.t("Standard", "标准"));
-                                seg.item(true, "Mac");
-                            });
-                            if mode_changed {
-                                self.set_mac_display(mac_mode);
-                            }
                             if !self.global_paused
                                 && ui
                                     .button(lang.t("Sync All", "全部立即同步"))
@@ -2799,18 +2849,11 @@ impl CloudCoveApp {
         let binding = bindings_by_id.get(&lib.id).cloned();
         let is_searching = browser_snap.search_query.is_some();
 
-        let download_dir_label = match (&self.config.download_dir, lang) {
-            (Some(dir), Lang::En) => format!("Download to: {}", dir.display()),
-            (Some(dir), Lang::Zh) => format!("默认下载：{}", dir.display()),
-            (None, Lang::En) => "Download folder: Ask every time".to_string(),
-            (None, Lang::Zh) => "下载目录：每次询问".to_string(),
-        };
-
         ui.column()
             .w_fill()
             .h_fill()
             .children(|ui| {
-                // Browser header: back, up, breadcrumbs, download dir setting, sync folder shortcut
+                // Browser header: back, up, breadcrumbs, sync folder shortcut
                 ui.row()
                     .w_fill()
                     .px(20)
@@ -2873,14 +2916,6 @@ impl CloudCoveApp {
                             });
 
                         ui.row().items_center().gap(8).children(|ui| {
-                            if ui
-                                .button(&download_dir_label)
-                                .ghost()
-                                .small()
-                                .clicked()
-                            {
-                                self.open_download_dir_settings();
-                            }
                             match &binding {
                                 Some(b) => {
                                     if ui
@@ -3619,6 +3654,116 @@ impl CloudCoveApp {
         }
     }
 
+    fn render_settings_dialog(&mut self, ui: &mut Ui<'_>) {
+        let lang = self.lang;
+        let acct = self.config.account.clone();
+        let dl_label = match (&self.config.download_dir, lang) {
+            (Some(dir), _) => dir.display().to_string(),
+            (None, Lang::En) => "Ask every time".to_string(),
+            (None, Lang::Zh) => "每次询问".to_string(),
+        };
+        let mut theme_choice = self.saved_theme;
+        let mut lang_choice = self.lang;
+        let mut mac_mode = self.config.mac_display;
+        let mut pick_download = false;
+        let mut do_logout = false;
+
+        ui.dialog(DLG_SETTINGS)
+            .title(lang.t("Settings", "设置"))
+            .children(|ui| {
+                ui.column().w_fill().children(|ui| {
+                    settings_row(
+                        ui,
+                        lang.t("Theme", "主题"),
+                        lang.t(
+                            "Follow the system, or force light / dark",
+                            "跟随系统，或固定为浅色 / 深色",
+                        ),
+                        |ui| {
+                            let _ = ui.segmented(&mut theme_choice).small().children(|seg| {
+                                seg.item(None, lang.t("System", "跟随系统"));
+                                seg.item(Some(ThemeMode::Light), lang.t("Light", "浅色"));
+                                seg.item(Some(ThemeMode::Dark), lang.t("Dark", "深色"));
+                            });
+                        },
+                    );
+                    settings_row(
+                        ui,
+                        lang.t("Language", "语言"),
+                        lang.t("Interface language", "界面显示语言"),
+                        |ui| {
+                            let _ = ui.segmented(&mut lang_choice).small().children(|seg| {
+                                seg.item(Lang::Zh, "中文");
+                                seg.item(Lang::En, "English");
+                            });
+                        },
+                    );
+                    settings_row(
+                        ui,
+                        lang.t("Size & item counting", "统计方式"),
+                        lang.t(
+                            "Standard: 1024-based sizes, files and folders counted separately. Mac: 1000-based sizes, item count matches Finder Get Info",
+                            "标准：1024 进制大小，分别统计文件与文件夹。Mac：1000 进制大小，项目数与 Finder 简介一致",
+                        ),
+                        |ui| {
+                            let _ = ui.segmented(&mut mac_mode).small().children(|seg| {
+                                seg.item(false, lang.t("Standard", "标准"));
+                                seg.item(true, "Mac");
+                            });
+                        },
+                    );
+                    settings_row(
+                        ui,
+                        lang.t("Default download folder", "默认下载目录"),
+                        &dl_label,
+                        |ui| {
+                            if ui
+                                .button(lang.t("Change...", "更改..."))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                pick_download = true;
+                            }
+                        },
+                    );
+                    if let Some(a) = &acct {
+                        settings_row(
+                            ui,
+                            &format!("{} {}", lang.t("Account:", "账号："), a.username),
+                            &a.server_url,
+                            |ui| {
+                                if ui
+                                    .button(lang.t("Sign out", "退出登录"))
+                                    .danger()
+                                    .small()
+                                    .clicked()
+                                {
+                                    do_logout = true;
+                                }
+                            },
+                        );
+                    }
+                    ui.row().w_fill().justify_end().pt(10).children(|ui| {
+                        if ui.button(lang.t("Close", "关闭")).outline().clicked() {
+                            ui.close_dialog(DLG_SETTINGS);
+                        }
+                    });
+                });
+            });
+
+        self.set_theme_choice(theme_choice);
+        self.set_language(lang_choice);
+        self.set_mac_display(mac_mode);
+        if pick_download {
+            ui.close_dialog(DLG_SETTINGS);
+            self.open_download_dir_settings();
+        }
+        if do_logout {
+            self.logout(ui);
+        }
+    }
+
     fn open_storage_dialog(&mut self) {
         self.confirm_clear_all_history = false;
         self.confirm_clear_lib_history = None;
@@ -4028,12 +4173,45 @@ impl App for CloudCoveApp {
         if self.config.account.is_none() {
             self.render_auth(ui, current_theme, t);
         } else {
-            self.render_workspace(ui, current_theme, t);
+            self.render_workspace(ui, t);
         }
     }
 }
 
 const HISTORY_COLOR: Color = Color::hex(0xf59e0b);
+
+fn render_title_bar(ui: &mut Ui<'_>, bg: Color) {
+    let bar = ui.title_bar_insets();
+    if bar.height <= 0.0 {
+        return;
+    }
+    ui.row()
+        .w_fill()
+        .h(bar.height)
+        .bg(bg)
+        .drag_window()
+        .center()
+        .children(|ui| {
+            ui.text("CloudCove").text_size(13).font_semibold().muted();
+        });
+}
+
+fn settings_row(ui: &mut Ui<'_>, label: &str, desc: &str, control: impl FnOnce(&mut Ui<'_>)) {
+    ui.row()
+        .w_fill()
+        .items_center()
+        .justify_between()
+        .gap(16)
+        .py(10)
+        .children(|ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text(label).font_medium();
+                ui.text(desc).text_sm().muted();
+            });
+            control(ui);
+        });
+    ui.separator();
+}
 
 fn render_storage_bar(
     ui: &mut Ui<'_>,
@@ -4150,29 +4328,29 @@ mod tests {
         };
         assert_eq!(
             format_library_stats(Lang::Zh, &lib, false),
-            "1972 个文件 · 2.5 GB"
+            "标准 · 1972 个文件 · 2.5 GB"
         );
         assert_eq!(
             format_library_stats(Lang::En, &lib, false),
-            "1972 file(s) · 2.5 GB"
+            "Standard · 1972 file(s) · 2.5 GB"
         );
 
         lib.dirs = 221;
         assert_eq!(
             format_library_stats(Lang::Zh, &lib, false),
-            "1972 个文件 · 221 个文件夹（共 2193 项）· 2.5 GB"
+            "标准 · 1972 个文件 · 221 个文件夹（共 2193 项）· 2.5 GB"
         );
         assert_eq!(
             format_library_stats(Lang::En, &lib, false),
-            "1972 file(s) · 221 folder(s) (2193 items) · 2.5 GB"
+            "Standard · 1972 file(s) · 221 folder(s) (2193 items) · 2.5 GB"
         );
         assert_eq!(
             format_library_stats(Lang::Zh, &lib, true),
-            "共 2,171 个项目 · 2.71 GB（2,709,328,604 字节）"
+            "Mac · 共 2,171 个项目 · 2.71 GB（2,709,328,604 字节）"
         );
         assert_eq!(
             format_library_stats(Lang::En, &lib, true),
-            "2,171 item(s) · 2.71 GB (2,709,328,604 bytes)"
+            "Mac · 2,171 item(s) · 2.71 GB (2,709,328,604 bytes)"
         );
     }
 
@@ -4302,7 +4480,15 @@ mod tests {
             last_downloaded_path: Some(PathBuf::from("/tmp/summary.pdf")),
         });
         dark_ctx.frame(&mut target, &mut app);
-        assert_eq!(target.snapshot().pixels.len(), 960 * 640);
+        let browser_pixels = target.snapshot().pixels.clone();
+        assert_eq!(browser_pixels.len(), 960 * 640);
+
+        // 4. Settings dialog open
+        app.open_settings_dialog_next = true;
+        dark_ctx.frame(&mut target, &mut app);
+        let settings_pixels = target.snapshot().pixels.clone();
+        assert_eq!(settings_pixels.len(), 960 * 640);
+        assert_ne!(browser_pixels, settings_pixels);
     }
 
     #[test]
