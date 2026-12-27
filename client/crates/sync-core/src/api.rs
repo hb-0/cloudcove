@@ -241,6 +241,8 @@ pub struct LibraryInfo {
     pub files: u64,
     #[serde(default)]
     pub dirs: u64,
+    #[serde(default)]
+    pub finder_items: Option<u64>,
     pub created: u64,
     pub updated: u64,
 }

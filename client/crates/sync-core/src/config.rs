@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub mac_display: bool,
 }
 
 /// Snapshot entry for one file at the last successful sync.

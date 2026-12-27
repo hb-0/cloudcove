@@ -133,7 +133,7 @@ class TooBig extends Error {}
 export class Account extends DurableObject<Env> {
   sql: SqlStorage;
   private buckets = new Map<string, { tokens: number; at: number; saved: number }>();
-  private dirCountCache = new Map<string, number>();
+  private treeStatsCache = new Map<string, { dirs: number; finder_items: number }>();
   private running = false;
   private gcKnown = false;
 
@@ -283,15 +283,39 @@ export class Account extends DurableObject<Env> {
   }
 
   /**
-   * Count total subdirectories reachable from each commit head (zero external R2 I/O).
-   * Memoizes per tree SHA so identical/empty subtrees are only decoded once while still
-   * counting every directory path accurately.
+   * Count total subdirectories and macOS Finder-visible items reachable from each commit head
+   * (zero external R2 I/O). Finder item count skips dot-prefixed hidden entries and treats
+   * macOS package bundles (.app, .pages, etc.) as a single item without recursing inside.
    * ponytail: in-memory head cache capped at 256 entries (cleared on overflow).
    */
-  countDirs(heads: (string | null)[]): number[] {
-    const treeMemo = new Map<string, number>([[EMPTY_TREE_SHA, 0]]);
-    const countSubtree = (treeSha: string, depth = 0): number => {
-      const cached = treeMemo.get(treeSha);
+  treeStats(heads: (string | null)[]): { dirs: number; finder_items: number }[] {
+    const MAC_BUNDLE_EXTS = new Set([
+      ".app",
+      ".bundle",
+      ".framework",
+      ".pages",
+      ".numbers",
+      ".key",
+      ".rtfd",
+      ".pkg",
+      ".xcodeproj",
+      ".xcworkspace",
+      ".playground",
+      ".sparsebundle",
+      ".photoslibrary",
+      ".scptd",
+      ".workflow",
+    ]);
+    const isMacBundle = (name: string) => {
+      const dot = name.lastIndexOf(".");
+      return dot > 0 && MAC_BUNDLE_EXTS.has(name.slice(dot).toLowerCase());
+    };
+
+    const dirMemo = new Map<string, number>([[EMPTY_TREE_SHA, 0]]);
+    const finderMemo = new Map<string, number>([[EMPTY_TREE_SHA, 0]]);
+
+    const countDirs = (treeSha: string, depth = 0): number => {
+      const cached = dirMemo.get(treeSha);
       if (cached !== undefined) return cached;
       if (depth > 256) return 0;
       const raw = this.small(treeSha, "tree");
@@ -300,31 +324,54 @@ export class Account extends DurableObject<Env> {
       try {
         for (const it of decodeTree(raw)) {
           if (it.kind === "dir") {
-            total += 1 + countSubtree(it.sha, depth + 1);
+            total += 1 + countDirs(it.sha, depth + 1);
           }
         }
       } catch (e) {
         if (!(e instanceof BadObject)) throw e;
       }
-      treeMemo.set(treeSha, total);
+      dirMemo.set(treeSha, total);
+      return total;
+    };
+
+    const countFinder = (treeSha: string, depth = 0): number => {
+      const cached = finderMemo.get(treeSha);
+      if (cached !== undefined) return cached;
+      if (depth > 256) return 0;
+      const raw = this.small(treeSha, "tree");
+      if (!raw) return 0;
+      let total = 0;
+      try {
+        for (const it of decodeTree(raw)) {
+          if (it.name.startsWith(".")) continue;
+          total += 1;
+          if (it.kind === "dir" && !isMacBundle(it.name)) {
+            total += countFinder(it.sha, depth + 1);
+          }
+        }
+      } catch (e) {
+        if (!(e instanceof BadObject)) throw e;
+      }
+      finderMemo.set(treeSha, total);
       return total;
     };
 
     return heads.map((head) => {
-      if (!head) return 0;
-      const hit = this.dirCountCache.get(head);
+      if (!head) return { dirs: 0, finder_items: 0 };
+      const hit = this.treeStatsCache.get(head);
       if (hit !== undefined) return hit;
       const cb = this.small(head, "commit");
-      if (!cb) return 0;
-      let dirs = 0;
+      if (!cb) return { dirs: 0, finder_items: 0 };
+      let stats = { dirs: 0, finder_items: 0 };
       try {
-        dirs = countSubtree(decodeCommit(cb).tree);
+        const root = decodeCommit(cb).tree;
+        stats = { dirs: countDirs(root), finder_items: countFinder(root) };
       } catch (e) {
         if (!(e instanceof BadObject)) throw e;
       }
-      if (this.dirCountCache.size >= 256) this.dirCountCache.clear();
-      this.dirCountCache.set(head, dirs);
-      return dirs;
+      if (this.treeStatsCache.size >= 256) this.treeStatsCache.clear();
+      this.treeStatsCache.set(head, stats);
+      return stats;
     });
   }
 

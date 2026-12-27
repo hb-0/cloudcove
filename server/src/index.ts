@@ -347,8 +347,8 @@ async function routeLibrary(
   const r = rest.join("/");
 
   if (m === "GET" && r === "") {
-    const [dirs] = row.head ? await account.countDirs([row.head]) : [0];
-    return json(formatLibrary(row, dirs));
+    const [stats] = row.head ? await account.treeStats([row.head]) : [{ dirs: 0, finder_items: 0 }];
+    return json(formatLibrary(row, stats));
   }
 
   if (m === "PATCH" && r === "") {

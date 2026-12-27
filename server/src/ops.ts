@@ -38,11 +38,15 @@ export interface LibraryView {
   bytes: number;
   files: number;
   dirs: number;
+  finder_items: number;
   created: number;
   updated: number;
 }
 
-export function formatLibrary(r: LibraryRow, dirs = 0): LibraryView {
+export function formatLibrary(
+  r: LibraryRow,
+  stats: { dirs: number; finder_items: number } = { dirs: 0, finder_items: 0 },
+): LibraryView {
   return {
     id: r.id,
     name: r.name,
@@ -50,7 +54,8 @@ export function formatLibrary(r: LibraryRow, dirs = 0): LibraryView {
     seq: r.seq ?? 0,
     bytes: r.bytes ?? 0,
     files: r.files ?? 0,
-    dirs,
+    dirs: stats.dirs,
+    finder_items: stats.finder_items,
     created: r.created_at,
     updated: r.updated_at,
   };
@@ -67,8 +72,10 @@ export async function listLibraries(env: Env, user: string): Promise<LibraryView
     .all<LibraryRow>();
   if (!rows.results.length) return [];
   const heads = rows.results.map((r) => r.head ?? null);
-  const dirs = heads.some(Boolean) ? await accountStub(env, user).countDirs(heads) : heads.map(() => 0);
-  return rows.results.map((r, i) => formatLibrary(r, dirs[i] ?? 0));
+  const stats = heads.some(Boolean)
+    ? await accountStub(env, user).treeStats(heads)
+    : heads.map(() => ({ dirs: 0, finder_items: 0 }));
+  return rows.results.map((r, i) => formatLibrary(r, stats[i]));
 }
 
 export async function getLibrary(env: Env, user: string, id: string): Promise<LibraryRow> {
@@ -102,7 +109,7 @@ export async function createLibrary(env: Env, user: string, rawName: string): Pr
     if (/unique|constraint/i.test(String(e))) fail("conflict", "已存在同名资料库");
     throw e;
   }
-  return { id, name, head: null, seq: 0, bytes: 0, files: 0, dirs: 0, created: t, updated: t };
+  return { id, name, head: null, seq: 0, bytes: 0, files: 0, dirs: 0, finder_items: 0, created: t, updated: t };
 }
 
 export async function renameLibrary(env: Env, user: string, id: string, rawName: string): Promise<LibraryView> {
@@ -118,8 +125,8 @@ export async function renameLibrary(env: Env, user: string, id: string, rawName:
     if (/unique|constraint/i.test(String(e))) fail("conflict", "已存在同名资料库");
     throw e;
   }
-  const [dirs] = row.head ? await accountStub(env, user).countDirs([row.head]) : [0];
-  return formatLibrary({ ...row, name, updated_at: t }, dirs);
+  const [stats] = row.head ? await accountStub(env, user).treeStats([row.head]) : [{ dirs: 0, finder_items: 0 }];
+  return formatLibrary({ ...row, name, updated_at: t }, stats);
 }
 
 export async function deleteLibrary(env: Env, user: string, id: string, immediate = false) {

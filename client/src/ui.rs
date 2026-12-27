@@ -455,6 +455,18 @@ fn send_event(tx: &mpsc::Sender<UiEvent>, waker: &Arc<Mutex<Option<Waker>>>, ev:
     }
 }
 
+fn fmt_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn fmt_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut val = n as f64;
@@ -467,6 +479,24 @@ fn fmt_bytes(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{val:.1} {}", UNITS[i])
+    }
+}
+
+fn fmt_bytes_mode(n: u64, mac_mode: bool) -> String {
+    if !mac_mode {
+        return fmt_bytes(n);
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = n as f64;
+    let mut i = 0;
+    while val >= 1000.0 && i < UNITS.len() - 1 {
+        val /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{val:.2} {}", UNITS[i])
     }
 }
 
@@ -523,8 +553,19 @@ fn format_global_speed(statuses: &HashMap<String, BindingStatus>) -> Option<Stri
     }
 }
 
-fn format_library_stats(lang: Lang, lib: &LibraryInfo) -> String {
-    let size = fmt_bytes(lib.bytes);
+fn format_library_stats(lang: Lang, lib: &LibraryInfo, mac_mode: bool) -> String {
+    let size = fmt_bytes_mode(lib.bytes, mac_mode);
+    if mac_mode {
+        let items = lib
+            .finder_items
+            .unwrap_or_else(|| lib.files.saturating_add(lib.dirs));
+        let items_str = fmt_u64_commas(items);
+        let exact_bytes = fmt_u64_commas(lib.bytes);
+        return match lang {
+            Lang::En => format!("{items_str} item(s) · {size} ({exact_bytes} bytes)"),
+            Lang::Zh => format!("共 {items_str} 个项目 · {size}（{exact_bytes} 字节）"),
+        };
+    }
     if lib.dirs > 0 {
         let total = lib.files.saturating_add(lib.dirs);
         match lang {
@@ -1115,25 +1156,22 @@ impl CloudCoveApp {
                             if let Some(me) = self.me.as_mut() {
                                 me.usage = res.usage;
                             }
+                            let freed_str = self.fmt_size(res.freed_bytes);
                             let msg = match (self.lang, clear_history) {
                                 (Lang::En, true) => format!(
-                                    "Cleared {} old snapshot(s), freed {}",
+                                    "Cleared {} old snapshot(s), freed {freed_str}",
                                     res.cleared_commits,
-                                    fmt_bytes(res.freed_bytes)
                                 ),
                                 (Lang::Zh, true) => format!(
-                                    "已清理 {} 条历史快照，释放 {}",
+                                    "已清理 {} 条历史快照，释放 {freed_str}",
                                     res.cleared_commits,
-                                    fmt_bytes(res.freed_bytes)
                                 ),
                                 (Lang::En, false) => format!(
-                                    "Reclaimed {} ({} object(s))",
-                                    fmt_bytes(res.freed_bytes),
+                                    "Reclaimed {freed_str} ({} object(s))",
                                     res.removed
                                 ),
                                 (Lang::Zh, false) => format!(
-                                    "空间回收完成：释放 {}（清理 {} 个对象）",
-                                    fmt_bytes(res.freed_bytes),
+                                    "空间回收完成：释放 {freed_str}（清理 {} 个对象）",
                                     res.removed
                                 ),
                             };
@@ -1176,6 +1214,18 @@ impl CloudCoveApp {
         let _ = self.config.save(&self.config_dir);
         self.pending_locale = Some(lang_to_locale(self.lang));
         self.apply_watchers();
+    }
+
+    fn fmt_size(&self, n: u64) -> String {
+        fmt_bytes_mode(n, self.config.mac_display)
+    }
+
+    fn set_mac_display(&mut self, enabled: bool) {
+        if self.config.mac_display == enabled {
+            return;
+        }
+        self.config.mac_display = enabled;
+        let _ = self.config.save(&self.config_dir);
     }
 
     fn toggle_theme(&mut self, current: ThemeMode) {
@@ -2304,15 +2354,15 @@ impl CloudCoveApp {
         let quota_tooltip = match lang {
             Lang::En => format!(
                 "Current files: {} · History & reclaimable: {} / {} (click to manage storage)",
-                fmt_bytes(storage.current),
-                fmt_bytes(storage.history),
-                fmt_bytes(storage.quota),
+                self.fmt_size(storage.current),
+                self.fmt_size(storage.history),
+                self.fmt_size(storage.quota),
             ),
             Lang::Zh => format!(
                 "当前文件 {} · 历史与待回收 {} / 总配额 {}（点击管理空间）",
-                fmt_bytes(storage.current),
-                fmt_bytes(storage.history),
-                fmt_bytes(storage.quota),
+                self.fmt_size(storage.current),
+                self.fmt_size(storage.history),
+                self.fmt_size(storage.quota),
             ),
         };
         let global_speed = format_global_speed(&self.statuses);
@@ -2378,8 +2428,8 @@ impl CloudCoveApp {
                                     .children_with_response(|ui| {
                                         ui.text(format!(
                                             "{} / {}",
-                                            fmt_bytes(storage.used),
-                                            fmt_bytes(storage.quota)
+                                            self.fmt_size(storage.used),
+                                            self.fmt_size(storage.quota)
                                         ))
                                         .text_size(11.5)
                                         .muted();
@@ -2479,6 +2529,14 @@ impl CloudCoveApp {
                         });
 
                         ui.row().items_center().gap(10).children(|ui| {
+                            let mut mac_mode = self.config.mac_display;
+                            let mode_changed = ui.segmented(&mut mac_mode).small().children(|seg| {
+                                seg.item(false, lang.t("Standard", "标准"));
+                                seg.item(true, "Mac");
+                            });
+                            if mode_changed {
+                                self.set_mac_display(mac_mode);
+                            }
                             if !self.global_paused
                                 && ui
                                     .button(lang.t("Sync All", "全部立即同步"))
@@ -2634,7 +2692,11 @@ impl CloudCoveApp {
                                     .gap(10)
                                     .overflow_hidden()
                                     .children(|ui| {
-                                        let stats_text = format_library_stats(lang, lib);
+                                        let stats_text = format_library_stats(
+                                            lang,
+                                            lib,
+                                            self.config.mac_display,
+                                        );
                                         ui.text(stats_text).text_sm().muted();
                                         if let Some(b) = &binding {
                                             ui.text(b.local_dir.display().to_string())
@@ -3201,11 +3263,12 @@ impl CloudCoveApp {
                     });
 
                 // Size cell
+                let mac_display = self.config.mac_display;
                 ui.column().w(86).children(|ui| {
                     let sz = if is_dir {
                         "—".to_string()
                     } else {
-                        fmt_bytes(item.size.unwrap_or(0))
+                        fmt_bytes_mode(item.size.unwrap_or(0), mac_display)
                     };
                     ui.text(sz).text_sm().muted();
                 });
@@ -3665,19 +3728,20 @@ impl CloudCoveApp {
                     // Dual-segment progress bar
                     render_storage_bar(ui, Sizing::FILL, 10.0, cur_frac, hist_frac, t);
 
+                    let mac_mode = self.config.mac_display;
                     // 3-column breakdown stats
                     ui.row().w_fill().gap(8).children(|ui| {
                         render_storage_stat_box(
                             ui,
                             lang.t("Current Files", "当前文件"),
-                            fmt_bytes(display_storage.current),
+                            fmt_bytes_mode(display_storage.current, mac_mode),
                             Some(t.primary),
                             t,
                         );
                         render_storage_stat_box(
                             ui,
                             lang.t("History & Reclaimable", "历史与待回收"),
-                            fmt_bytes(display_storage.history),
+                            fmt_bytes_mode(display_storage.history, mac_mode),
                             Some(HISTORY_COLOR),
                             t,
                         );
@@ -3686,8 +3750,8 @@ impl CloudCoveApp {
                             lang.t("Total / Quota", "已用 / 配额"),
                             format!(
                                 "{} / {}",
-                                fmt_bytes(display_storage.used),
-                                fmt_bytes(display_storage.quota)
+                                fmt_bytes_mode(display_storage.used, mac_mode),
+                                fmt_bytes_mode(display_storage.quota, mac_mode)
                             ),
                             None,
                             t,
@@ -3705,11 +3769,11 @@ impl CloudCoveApp {
                         let note = match lang {
                             Lang::En => format!(
                                 "Additional {} of unreferenced space (deleted libraries or orphan chunks) can be freed via \"Reclaim Space Now\".",
-                                fmt_bytes(reclaimable)
+                                fmt_bytes_mode(reclaimable, mac_mode)
                             ),
                             Lang::Zh => format!(
                                 "另有 {} 无引用待回收空间（来自已删除资料库或中断上传残留），可点击「立即回收空间」释放。",
-                                fmt_bytes(reclaimable)
+                                fmt_bytes_mode(reclaimable, mac_mode)
                             ),
                         };
                         ui.text(note).text_sm().muted();
@@ -3753,12 +3817,12 @@ impl CloudCoveApp {
                                         Some(info) if info.history_commits > 0 => match lang {
                                             Lang::En => format!(
                                                 "History {} · {} old snapshot(s)",
-                                                fmt_bytes(info.history_bytes),
+                                                fmt_bytes_mode(info.history_bytes, mac_mode),
                                                 info.history_commits
                                             ),
                                             Lang::Zh => format!(
                                                 "历史占用 {} · {} 条旧快照",
-                                                fmt_bytes(info.history_bytes),
+                                                fmt_bytes_mode(info.history_bytes, mac_mode),
                                                 info.history_commits
                                             ),
                                         },
@@ -3770,10 +3834,16 @@ impl CloudCoveApp {
                                             .to_string(),
                                         None => match lang {
                                             Lang::En => {
-                                                format!("Current {}", fmt_bytes(lib.bytes))
+                                                format!(
+                                                    "Current {}",
+                                                    fmt_bytes_mode(lib.bytes, mac_mode)
+                                                )
                                             }
                                             Lang::Zh => {
-                                                format!("当前文件 {}", fmt_bytes(lib.bytes))
+                                                format!(
+                                                    "当前文件 {}",
+                                                    fmt_bytes_mode(lib.bytes, mac_mode)
+                                                )
                                             }
                                         },
                                     };
@@ -4054,34 +4124,55 @@ mod tests {
     use super::{
         AccountConfig, Arc, BindingStatus, CloudBrowserState, CloudCoveApp, HashMap, ItemKind,
         Lang, LibraryInfo, PathBuf, Runtime, SearchItem, StorageBreakdown, SyncManager, ThemeMode,
-        TransferStats, Usage, dark_cpui_theme, fmt_speed, format_global_speed,
-        format_library_stats, format_syncing_badge, light_cpui_theme,
+        TransferStats, Usage, dark_cpui_theme, fmt_bytes_mode, fmt_speed, fmt_u64_commas,
+        format_global_speed, format_library_stats, format_syncing_badge, light_cpui_theme,
     };
 
     #[test]
-    fn formats_library_stats_with_and_without_folders() {
+    fn formats_library_stats_in_standard_and_mac_modes() {
+        assert_eq!(fmt_u64_commas(0), "0");
+        assert_eq!(fmt_u64_commas(2_171), "2,171");
+        assert_eq!(fmt_u64_commas(2_709_328_604), "2,709,328,604");
+        assert_eq!(fmt_bytes_mode(2_709_328_604, false), "2.5 GB");
+        assert_eq!(fmt_bytes_mode(2_709_328_604, true), "2.71 GB");
+
         let mut lib = LibraryInfo {
             id: "l1".into(),
             name: "myfile".into(),
             head: None,
             seq: 1,
-            bytes: 2 * 1024 * 1024,
+            bytes: 2_709_328_604,
             files: 1972,
             dirs: 0,
+            finder_items: Some(2171),
             created: 0,
             updated: 0,
         };
-        assert_eq!(format_library_stats(Lang::Zh, &lib), "1972 个文件 · 2.0 MB");
-        assert_eq!(format_library_stats(Lang::En, &lib), "1972 file(s) · 2.0 MB");
-
-        lib.dirs = 200;
         assert_eq!(
-            format_library_stats(Lang::Zh, &lib),
-            "1972 个文件 · 200 个文件夹（共 2172 项）· 2.0 MB"
+            format_library_stats(Lang::Zh, &lib, false),
+            "1972 个文件 · 2.5 GB"
         );
         assert_eq!(
-            format_library_stats(Lang::En, &lib),
-            "1972 file(s) · 200 folder(s) (2172 items) · 2.0 MB"
+            format_library_stats(Lang::En, &lib, false),
+            "1972 file(s) · 2.5 GB"
+        );
+
+        lib.dirs = 221;
+        assert_eq!(
+            format_library_stats(Lang::Zh, &lib, false),
+            "1972 个文件 · 221 个文件夹（共 2193 项）· 2.5 GB"
+        );
+        assert_eq!(
+            format_library_stats(Lang::En, &lib, false),
+            "1972 file(s) · 221 folder(s) (2193 items) · 2.5 GB"
+        );
+        assert_eq!(
+            format_library_stats(Lang::Zh, &lib, true),
+            "共 2,171 个项目 · 2.71 GB（2,709,328,604 字节）"
+        );
+        assert_eq!(
+            format_library_stats(Lang::En, &lib, true),
+            "2,171 item(s) · 2.71 GB (2,709,328,604 bytes)"
         );
     }
 
@@ -4095,6 +4186,7 @@ mod tests {
             bytes: 0,
             files: 0,
             dirs: 0,
+            finder_items: None,
             created: 0,
             updated: 0,
         };
@@ -4118,6 +4210,7 @@ mod tests {
             bytes: 200,
             files: 1,
             dirs: 0,
+            finder_items: None,
             created: 0,
             updated: 0,
         };
@@ -4165,6 +4258,7 @@ mod tests {
             seq: 1,
             files: 3,
             dirs: 1,
+            finder_items: Some(4),
             bytes: 4096,
             created: 0,
             updated: 0,

@@ -366,10 +366,31 @@ describe("Multi-user auth, isolation, CAS sync, WebSocket, history & GC", () => 
       (await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/mkdir`, { path: "work/sub", recursive: true })).status,
     ).toBe(201);
 
-    // Total dirs: empty-a, empty-b, work, work/sub = 4
+    // Total dirs: empty-a, empty-b, work, work/sub = 4; all 4 are visible Finder items
     const listed = (await (await call(u.token, "GET", "/v1/libraries")).json()) as any;
     expect(listed.libraries[0].dirs).toBe(4);
+    expect(listed.libraries[0].finder_items).toBe(4);
     const single = (await (await call(u.token, "GET", `/v1/libraries/${lib.id}`)).json()) as any;
     expect(single.dirs).toBe(4);
+    expect(single.finder_items).toBe(4);
+
+    // Add a hidden dot-folder with children, a dot-file, and a .app bundle with internal files
+    for (const p of [
+      "visible.txt",
+      ".gitignore",
+      ".wind/profiles/user.config",
+      "Demo.app/Contents/Info.plist",
+      "Demo.app/Contents/MacOS/demo",
+    ]) {
+      const r = await call(u.token, "PUT", `/v1/libraries/${lib.id}/fs/file?path=${encodeURIComponent(p)}&parents=1`, "hi");
+      expect(r.status).toBe(201);
+    }
+
+    // Dirs: existing 4 + .wind, .wind/profiles, Demo.app, Demo.app/Contents, Demo.app/Contents/MacOS = 9
+    // Finder items: existing 4 + visible.txt (1) + Demo.app package (1) = 6
+    // (skips .gitignore, .wind/*, and Demo.app internals)
+    const after = (await (await call(u.token, "GET", `/v1/libraries/${lib.id}`)).json()) as any;
+    expect(after.dirs).toBe(9);
+    expect(after.finder_items).toBe(6);
   });
 });
