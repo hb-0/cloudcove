@@ -2635,6 +2635,7 @@ impl CloudCoveApp {
                 ui.row().items_center().gap(6).children(|ui| {
                     if ui
                         .button(lang.t("Browse Cloud", "浏览云端"))
+                        .primary()
                         .small()
                         .clicked()
                     {
