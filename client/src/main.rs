@@ -1,12 +1,11 @@
-//! CloudCove cross-platform desktop client (macOS & Windows) powered by GPUI.
+//! CloudCove cross-platform desktop client (macOS & Windows) powered by CPUI.
 //!
-//! Launches the native GPUI window by default. Also supports lightweight headless
+//! Launches the native CPUI window by default. Also supports lightweight headless
 //! CLI subcommands (`cloudcove sync`, `cloudcove watch`) for automation and server testing.
 
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod i18n;
-mod input;
 mod ui;
 
 use anyhow::{Context, Result, bail};
@@ -17,39 +16,10 @@ use cloudcove_sync_core::config::{
 };
 use cloudcove_sync_core::manager::{ManagerEvent, SyncManager};
 use cloudcove_sync_core::sync::sync_once;
-use gpui::*;
 use i18n::Lang;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
-
-fn open_main_window(
-    rt: Arc<Runtime>,
-    config_dir: PathBuf,
-    manager: SyncManager,
-    cx: &mut App,
-) {
-    let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions {
-            title: Some("CloudCove".into()),
-            appears_transparent: false,
-            traffic_light_position: None,
-        }),
-        window_min_size: Some(size(px(760.), px(500.))),
-        focus: true,
-        ..Default::default()
-    };
-
-    let open = cx.open_window(options, move |window, cx| {
-        cx.new(|cx| ui::CloudCoveApp::new(rt, config_dir, manager, window, cx))
-    });
-    cx.spawn(async move |_| {
-        let _ = open.await;
-    })
-    .detach();
-}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,44 +47,14 @@ fn main() {
     let config_dir = default_config_dir();
     let manager = SyncManager::new(rt.handle().clone());
 
-    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
-
-    let rt_reopen = rt.clone();
-    let dir_reopen = config_dir.clone();
-    let mgr_reopen = manager.clone();
-    app.on_reopen(move |cx| {
-        if cx.windows().is_empty() {
-            open_main_window(rt_reopen.clone(), dir_reopen.clone(), mgr_reopen.clone(), cx);
-        }
-    });
-
-    let rt_launch = rt.clone();
-    let dir_launch = config_dir.clone();
-    let mgr_launch = manager.clone();
-    let mgr_quit = manager.clone();
-    app.run(move |cx: &mut App| {
-        input::bind_keys(cx);
-
-        cx.on_app_quit(move |_| {
-            mgr_quit.stop_all();
-            async {}
-        })
-        .detach();
-
-        cx.on_window_closed(|cx, _| {
-            // Keep running in background on macOS when closing the window (Cmd+W); quit on Windows/Linux.
-            #[cfg(not(target_os = "macos"))]
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-            #[cfg(target_os = "macos")]
-            let _ = cx;
-        })
-        .detach();
-
-        open_main_window(rt_launch.clone(), dir_launch.clone(), mgr_launch.clone(), cx);
-        cx.activate(true);
-    });
+    let app = ui::CloudCoveApp::new(rt, config_dir, manager.clone());
+    let options = app.window_options();
+    if let Err(err) = cpui::run(options, app) {
+        eprintln!("Failed to launch CloudCove UI: {err}");
+        manager.stop_all();
+        std::process::exit(1);
+    }
+    manager.stop_all();
 }
 
 /// Optional headless CLI mode (`cloudcove login|link|sync|watch`) for scripts & end-to-end verification.
@@ -303,7 +243,7 @@ fn run_cli(args: &[String], lang: Lang) -> Result<()> {
             match lang {
                 Lang::En => {
                     println!("CloudCove Desktop Sync Client");
-                    println!("  No arguments: launch the GPUI desktop app");
+                    println!("  No arguments: launch the CPUI desktop app");
                     println!("  cloudcove login <server_url> <username> <password>");
                     println!("  cloudcove link <library_name> <local_dir>");
                     println!("  cloudcove sync");
@@ -311,7 +251,7 @@ fn run_cli(args: &[String], lang: Lang) -> Result<()> {
                 }
                 Lang::Zh => {
                     println!("CloudCove 桌面同步客户端");
-                    println!("  无参数运行：启动 GPUI 图形界面");
+                    println!("  无参数运行：启动 CPUI 图形界面");
                     println!("  cloudcove login <server_url> <username> <password>");
                     println!("  cloudcove link <library_name> <local_dir>");
                     println!("  cloudcove sync");

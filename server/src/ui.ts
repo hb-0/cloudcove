@@ -235,10 +235,23 @@ header{
   display:inline-flex;align-items:center;gap:9px;
   padding:5px 13px;border-radius:9999px;
   background:var(--surface-low);border:1px solid var(--border);
-  font-size:12px;color:var(--muted);
+  font-size:12px;color:var(--muted);cursor:pointer;
 }
-.bar{width:76px;height:6px;background:var(--surface-high);border-radius:9999px;overflow:hidden}
-.bar>i{display:block;height:100%;background:var(--primary);width:0%;border-radius:9999px;transition:width .25s var(--ease)}
+.quota-pill:hover{background:var(--surface-container);border-color:var(--primary)}
+.bar{display:flex;width:76px;height:6px;background:var(--surface-high);border-radius:9999px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--primary);width:0%;transition:width .25s var(--ease)}
+.bar>i.hist{background:#f59e0b}
+.storage-bar{display:flex;width:100%;height:10px;background:var(--surface-high);border-radius:9999px;overflow:hidden;margin:8px 0 12px}
+.storage-bar>i{display:block;height:100%;background:var(--primary);width:0%;transition:width .25s var(--ease)}
+.storage-bar>i.hist{background:#f59e0b}
+.storage-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
+.storage-stat{padding:10px 12px;border-radius:12px;background:var(--surface-low);border:1px solid var(--border)}
+.storage-stat .k{font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px;margin-bottom:4px}
+.storage-stat .v{font-size:14px;font-weight:600;color:var(--text)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:9999px}
+.dot.cur{background:var(--primary)}
+.dot.hist{background:#f59e0b}
+.storage-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .user-pill{
   display:inline-flex;align-items:center;gap:7px;
   padding:4px 12px 4px 5px;border-radius:9999px;
@@ -454,11 +467,11 @@ code.box{
       <span class="badge" id="storageBadge">R2</span>
     </div>
     <div class="header-right">
-      <div class="quota-pill">
+      <button class="quota-pill" id="btnStorage" type="button">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
         <span id="quotaText" class="mono">0 B</span>
-        <span class="bar"><i id="quotaBar"></i></span>
-      </div>
+        <span class="bar"><i id="quotaBar"></i><i id="quotaHistBar" class="hist"></i></span>
+      </button>
       <button class="sm" id="btnDavInfo" type="button">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
         <span data-i18n="btnDavInfo"></span>
@@ -634,6 +647,24 @@ const I18N = {
     noVersions: "No versions yet",
     statusDeleted: "Deleted",
     btnDownloadVersion: "Download",
+    quotaTooltip: "Current files: {cur} · History & reclaimable: {hist} / {quota} (click to manage storage)",
+    storageTitle: "Storage Management",
+    storageCurrent: "Current Files",
+    storageHistory: "History & Reclaimable",
+    storageTotal: "Total Used",
+    storageDesc: "CloudCove keeps deleted/overwritten files in snapshot history so you can restore them. You can reclaim unreferenced chunks immediately, or clear old history snapshots to free space now.",
+    btnReclaimNow: "Reclaim Space Now",
+    btnClearAllHistory: "Clear All History & Reclaim",
+    confirmClearAllHistory: "Clear all historical snapshots across every library and empty deleted-library trash? Your current files will NOT be affected, and freed space cannot be restored.",
+    toastReclaimed: "Storage cleanup done: freed {freed}",
+    btnClearLibHistory: "Clear History",
+    confirmClearLibHistory: "Clear all older snapshots of \"{name}\"? Current files stay untouched.",
+    toastLibHistoryCleared: "Cleared {commits} old snapshot(s), freed {freed}",
+    storageByLib: "Clear history by library",
+    storageLoading: "Calculating per-library history...",
+    storageLibHistory: "History {bytes} · {commits} old snapshot(s)",
+    storageNoHistory: "No old snapshots",
+    storageReclaimableNote: "Additional {bytes} of unreferenced space (deleted libraries or orphan chunks) can be freed via \"Reclaim Space Now\".",
   },
   zh: {
     pageTitle: "CloudCove 网盘",
@@ -720,6 +751,24 @@ const I18N = {
     noVersions: "暂无历史版本",
     statusDeleted: "已删除",
     btnDownloadVersion: "下载此版本",
+    quotaTooltip: "当前文件 {cur} · 历史与待回收 {hist} / 总配额 {quota}（点击管理空间）",
+    storageTitle: "存储空间管理",
+    storageCurrent: "当前文件",
+    storageHistory: "历史与待回收",
+    storageTotal: "已用总计",
+    storageDesc: "为防止误删，CloudCove 默认保留文件的历史快照版本。你可以立即回收无引用残留数据，或清理旧历史快照以立即释放云端空间。",
+    btnReclaimNow: "立即回收空间",
+    btnClearAllHistory: "清理全部历史版本并回收",
+    confirmClearAllHistory: "确定清理所有资料库的旧历史快照并清空回收站吗？当前最新文件不受影响，但已清理的历史版本将无法恢复。",
+    toastReclaimed: "空间清理完成：已释放 {freed}",
+    btnClearLibHistory: "清理历史版本",
+    confirmClearLibHistory: "确定清理资料库「{name}」的所有旧快照历史吗？当前最新文件保持不变。",
+    toastLibHistoryCleared: "已清理 {commits} 条旧快照，释放 {freed}",
+    storageByLib: "按资料库清理历史版本",
+    storageLoading: "正在统计各资料库历史占用...",
+    storageLibHistory: "历史占用 {bytes} · {commits} 条旧快照",
+    storageNoHistory: "无历史版本",
+    storageReclaimableNote: "另有 {bytes} 无引用待回收空间（来自已删除资料库或中断上传残留），可点击「立即回收空间」释放。",
   },
 };
 
@@ -975,16 +1024,158 @@ $("btnDavInfo").onclick = () => {
   });
 };
 
+function getStorageBreakdown() {
+  if (!state.me) return { cur: 0, hist: 0, used: 0, quota: 1 };
+  const used = (state.me.usage.current || 0) + (state.me.usage.history || 0);
+  const quota = state.me.usage.quota || 1;
+  let hist = Math.min(used, state.me.usage.history || 0);
+  if (state.libs && state.libs.length) {
+    const liveSum = state.libs.reduce((sum, l) => sum + (l.bytes || 0), 0);
+    hist = Math.min(used, Math.max(hist, Math.max(0, used - liveSum)));
+  }
+  const cur = Math.max(0, used - hist);
+  return { cur, hist, used, quota };
+}
+
+function renderQuotaPill() {
+  if (!state.me) return;
+  const { cur, hist, used, quota } = getStorageBreakdown();
+  $("quotaText").textContent = fmtBytes(used) + " / " + fmtBytes(quota);
+  const curPct = Math.min(100, (cur / quota) * 100);
+  const histPct = Math.min(100 - curPct, (hist / quota) * 100);
+  $("quotaBar").style.width = curPct.toFixed(1) + "%";
+  $("quotaHistBar").style.width = histPct.toFixed(1) + "%";
+  $("btnStorage").title = t("quotaTooltip", { cur: fmtBytes(cur), hist: fmtBytes(hist), quota: fmtBytes(quota) });
+}
+
+async function refreshStorageDetail() {
+  try {
+    state.storageDetail = await api("/v1/me/storage");
+    renderQuotaPill();
+    if (state.modalRenderer) state.modalRenderer();
+  } catch {
+    state.storageDetail = null;
+  }
+}
+
+$("btnStorage").onclick = () => {
+  if (!state.me) return;
+  state.storageDetail = undefined;
+  showModal(() => t("storageTitle"), (el) => {
+    const d = state.storageDetail;
+    const base = getStorageBreakdown();
+    const cur = d ? d.current : base.cur;
+    const hist = d ? (d.history + (d.reclaimable || 0)) : base.hist;
+    const used = d ? d.used : base.used;
+    const quota = d ? (d.quota || 1) : base.quota;
+    const curPct = Math.min(100, (cur / quota) * 100);
+    const histPct = Math.min(100 - curPct, (hist / quota) * 100);
+    const bar = document.createElement("div"); bar.className = "storage-bar";
+    const sCur = document.createElement("i"); sCur.style.width = curPct.toFixed(1) + "%";
+    const sHist = document.createElement("i"); sHist.className = "hist"; sHist.style.width = histPct.toFixed(1) + "%";
+    bar.append(sCur, sHist);
+    const grid = document.createElement("div"); grid.className = "storage-grid";
+    const stat = (label, val, dotCls) => {
+      const box = document.createElement("div"); box.className = "storage-stat";
+      const k = document.createElement("div"); k.className = "k";
+      if (dotCls) { const dot = document.createElement("span"); dot.className = "dot " + dotCls; k.append(dot); }
+      k.append(document.createTextNode(label));
+      const v = document.createElement("div"); v.className = "v mono"; v.textContent = val;
+      box.append(k, v); return box;
+    };
+    grid.append(
+      stat(t("storageCurrent"), fmtBytes(cur), "cur"),
+      stat(t("storageHistory"), fmtBytes(hist), "hist"),
+      stat(t("storageTotal"), fmtBytes(used) + " / " + fmtBytes(quota), ""),
+    );
+    const desc = document.createElement("p"); desc.className = "muted"; desc.style.fontSize = "13px"; desc.style.margin = "0";
+    desc.textContent = t("storageDesc");
+    el.append(bar, grid, desc);
+
+    if (d && d.reclaimable > 0) {
+      const note = document.createElement("p"); note.className = "muted"; note.style.fontSize = "12.5px"; note.style.margin = "8px 0 0";
+      note.textContent = t("storageReclaimableNote", { bytes: fmtBytes(d.reclaimable) });
+      el.append(note);
+    }
+
+    const libsToShow = d?.libraries || state.libs || [];
+    if (libsToShow.length) {
+      const box = document.createElement("div");
+      box.style.marginTop = "12px"; box.style.padding = "10px 12px"; box.style.borderRadius = "12px";
+      box.style.background = "var(--surface-low)"; box.style.border = "1px solid var(--border)";
+      const head = document.createElement("div"); head.className = "muted"; head.style.fontSize = "12px"; head.style.marginBottom = "6px";
+      head.textContent = d === undefined ? t("storageLoading") : t("storageByLib");
+      box.append(head);
+      for (const lib of libsToShow) {
+        const row = document.createElement("div");
+        row.style.display = "flex"; row.style.alignItems = "center"; row.style.justifyContent = "space-between";
+        row.style.gap = "8px"; row.style.padding = "4px 0";
+        const left = document.createElement("div"); left.style.fontSize = "13px";
+        const nm = document.createElement("strong"); nm.textContent = lib.name + " ";
+        const meta = document.createElement("span"); meta.className = "muted mono"; meta.style.fontSize = "12px";
+        if (d) {
+          meta.textContent = lib.history_commits > 0
+            ? t("storageLibHistory", { bytes: fmtBytes(lib.history_bytes || 0), commits: lib.history_commits })
+            : t("storageNoHistory");
+        } else {
+          meta.textContent = fmtBytes(lib.bytes || 0);
+        }
+        left.append(nm, meta);
+        const btn = document.createElement("button"); btn.className = "xs"; btn.textContent = t("btnClearLibHistory");
+        if (d && !lib.history_commits) btn.disabled = true;
+        btn.onclick = async () => {
+          if (!confirm(t("confirmClearLibHistory", { name: lib.name }))) return;
+          btn.disabled = true;
+          try {
+            const res = await api("/v1/libraries/" + lib.id + "/history/clear", { method: "POST" });
+            if (res.usage && state.me) state.me.usage = res.usage;
+            await refreshMe();
+            await refreshStorageDetail();
+            toast(t("toastLibHistoryCleared", { commits: res.clearedCommits || 0, freed: fmtBytes(res.freedBytes || 0) }));
+          } catch (err) { toast(err.message); btn.disabled = false; }
+        };
+        row.append(left, btn); box.append(row);
+      }
+      el.append(box);
+    }
+
+    const actions = document.createElement("div"); actions.className = "storage-actions";
+    const runCleanup = async (clearHistory, btn) => {
+      if (clearHistory && !confirm(t("confirmClearAllHistory"))) return;
+      btn.disabled = true;
+      try {
+        const res = await api("/v1/me/gc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ grace_ms: 0, clear_history: clearHistory }),
+        });
+        if (res.usage && state.me) state.me.usage = res.usage;
+        await refreshMe();
+        await refreshStorageDetail();
+        toast(t("toastReclaimed", { freed: fmtBytes(res.freedBytes || 0) }));
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    const btnGc = document.createElement("button"); btnGc.className = "sm"; btnGc.textContent = t("btnReclaimNow");
+    btnGc.onclick = () => runCleanup(false, btnGc);
+    const btnClear = document.createElement("button"); btnClear.className = "sm danger"; btnClear.textContent = t("btnClearAllHistory");
+    btnClear.onclick = () => runCleanup(true, btnClear);
+    actions.append(btnGc, btnClear);
+    el.append(actions);
+  });
+  void refreshStorageDetail();
+};
+
 async function refreshMe() {
   state.me = await api("/v1/me");
   const display = state.me.user.display_name || state.me.user.username;
   $("userLabel").textContent = display;
   $("userAvatar").textContent = (display || "U").slice(0, 1).toUpperCase();
   $("storageBadge").textContent = state.me.storage === "r2" ? "R2" : "DO Blobs";
-  const used = (state.me.usage.current || 0) + (state.me.usage.history || 0);
-  const quota = state.me.usage.quota || 1;
-  $("quotaText").textContent = fmtBytes(used) + " / " + fmtBytes(quota);
-  $("quotaBar").style.width = Math.min(100, (used / quota) * 100).toFixed(1) + "%";
+  renderQuotaPill();
 }
 
 async function refreshLibs() {
@@ -992,6 +1183,7 @@ async function refreshLibs() {
   state.libs = data.libraries;
   if (state.lib) state.lib = state.libs.find((l) => l.id === state.lib.id) || null;
   if (!state.lib && state.libs.length) state.lib = state.libs[0];
+  renderQuotaPill();
   renderLibs();
   await refreshFiles();
 }
@@ -1460,6 +1652,22 @@ $("btnLibHistory").onclick = async () => {
     const libId = state.lib.id;
     const data = await api("/v1/libraries/" + libId + "/log?limit=50");
     showModal(() => t("snapshotsTitle", { name: libName }), (el) => {
+      if (data.commits.length > 1) {
+        const bar = document.createElement("div");
+        bar.style.display = "flex"; bar.style.justifyContent = "flex-end"; bar.style.marginBottom = "10px";
+        const clearBtn = document.createElement("button"); clearBtn.className = "xs danger"; clearBtn.textContent = t("btnClearLibHistory");
+        clearBtn.onclick = async () => {
+          if (!confirm(t("confirmClearLibHistory", { name: libName }))) return;
+          clearBtn.disabled = true;
+          try {
+            const res = await api("/v1/libraries/" + libId + "/history/clear", { method: "POST" });
+            await refreshMe();
+            state.modalRenderer = null; $("modal").close();
+            toast(t("toastLibHistoryCleared", { commits: res.clearedCommits || 0, freed: fmtBytes(res.freedBytes || 0) }));
+          } catch (err) { toast(err.message); clearBtn.disabled = false; }
+        };
+        bar.append(clearBtn); el.append(bar);
+      }
       if (!data.commits.length) { el.textContent = t("noCommits"); return; }
       for (const c of data.commits) {
         const row = document.createElement("div"); row.className = "hist-row";

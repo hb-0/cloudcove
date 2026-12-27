@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A lightweight, self-hosted serverless cloud drive and file sync platform powered by **Cloudflare Workers** and a native **Rust + GPUI** cross-platform desktop client.
+A lightweight, self-hosted serverless cloud drive and file sync platform powered by **Cloudflare Workers** and a native **Rust + CPUI** cross-platform desktop client.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove/tree/main/server)
 
@@ -10,13 +10,13 @@ A lightweight, self-hosted serverless cloud drive and file sync platform powered
 
 - **Serverless Backend**: Runs on Cloudflare Workers + R2 (or Durable Objects fallback) + Durable Objects (SQLite) + D1 — zero servers to maintain.
 - **Unified Access**: Built-in zero-build Web Drive UI (`/`), RFC 4918 WebDAV (`/dav` for macOS Finder / Windows / rclone), and content-addressed incremental sync API with WebSocket live push (`/v1/*`).
-- **Native Desktop Sync Client**: Built with Rust + GPUI 0.3 for **macOS** and **Windows** (no Electron) — download prebuilt binaries from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
+- **Native Desktop Sync Client**: Built with Rust + CPUI 0.4 for **macOS** and **Windows** (no Electron, pure CPU rendering) — download prebuilt binaries from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
 - **Safe & Deduplicated Sync**: Content-addressed deduplication, automatic 8 MiB chunking for files >32 MiB, three-way merge with conflict-copy protection (never silently overwrites local edits), and full snapshot/file version history.
 
 ## Repository Structure
 
 - [server/](server/README.md): Self-contained Cloudflare Workers server (including `server/shared/` protocol constants and cross-language test vectors).
-- [client/](client/README.md): Cross-platform macOS & Windows desktop sync client built with Rust + GPUI.
+- [client/](client/README.md): Cross-platform macOS & Windows desktop sync client built with Rust + CPUI.
 
 ## Storage Modes
 

@@ -1,8 +1,8 @@
-# CloudCove 跨平台桌面同步客户端（Rust + GPUI）
+# CloudCove 跨平台桌面同步客户端（Rust + CPUI）
 
 [English](README.md) | 简体中文
 
-基于 Rust 与 GPUI 0.3 开发的跨平台原生桌面客户端，支持 **macOS** 与 **Windows**：
+基于 Rust 与 CPUI 0.4（纯 CPU 渲染，无需 GPU）开发的跨平台原生桌面客户端，支持 **macOS** 与 **Windows**：
 - 原生图形界面：登录/注册、新建云端资料库、系统原生文件夹选择器绑定、实时同步状态徽标与同步动态日志。
 - 自动双向实时同步：本地原生文件系统监听（macOS FSEvents / Windows ReadDirectoryChangesW，500ms 防抖）+ 远端 WebSocket 实时推送。
 - 三方状态合并与安全防丢：冲突时保留远端文件并把本地修改另存为 `.conflict-<设备名>-<时间>` 副本，不静默覆盖任何文件。
@@ -25,7 +25,7 @@ cd client
 ./scripts/bundle-macos.sh        # 产物：client/dist/CloudCove.app
 ./scripts/bundle-macos.sh --dmg  # 产物：client/dist/CloudCove-macos-<arch>.dmg
 ```
-> 注：已通过 `gpui_platform` 的 `runtime_shaders` 特性跳过编译期 Xcode Metal 工具链依赖，仅凭 macOS Command Line Tools 即可构建运行。如在国内访问 `crates.io` 较慢，建议在 `~/.cargo/config.toml` 配置 `rsproxy` 稀疏镜像（`registry = "sparse+https://rsproxy.cn/index/"`）。
+> 注：CPUI 采用纯 CPU 渲染，不依赖 Xcode Metal 工具链，仅凭 macOS Command Line Tools 即可构建运行。如在国内访问 `crates.io` 较慢，建议在 `~/.cargo/config.toml` 配置 `rsproxy` 稀疏镜像（`registry = "sparse+https://rsproxy.cn/index/"`）。
 
 ### Windows（在 Windows 机器上构建，或通过 GitHub Actions 自动产出）
 ```powershell

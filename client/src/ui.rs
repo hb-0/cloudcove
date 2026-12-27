@@ -1,12 +1,12 @@
-//! Seafile-inspired GPUI desktop UI for CloudCove.
+//! CloudCove cross-platform desktop UI powered by CPUI (pure CPU rendering).
 //! Supports login/register, cloud library management, native OS folder picker
-//! binding, real-time bidirectional sync status, WebDAV URL copy, and live sync log.
+//! binding, real-time bidirectional sync status, cloud file browser with drag & drop,
+//! WebDAV URL copy, and live sync log.
 
 use crate::i18n::Lang;
-use crate::input::{InputEvent, TextInput};
 use cloudcove_sync_core::api::{
-    ApiClient, LibraryInfo, MeResponse, SearchItem, join_remote_path, parent_remote_path,
-    unique_local_path,
+    ApiClient, AuthResponse, GcResponse, LibraryInfo, LibraryStorageInfo, MeResponse, SearchItem,
+    StorageDetail, Usage, join_remote_path, parent_remote_path, unique_local_path,
 };
 use cloudcove_sync_core::config::{
     AccountConfig, AppConfig, SyncBinding, SyncMode, SyncState, default_device_name, new_device_id,
@@ -16,12 +16,23 @@ use cloudcove_sync_core::manager::{
 };
 use cloudcove_sync_core::objects::{ItemKind, valid_name};
 use cloudcove_sync_core::sync::now_ms;
-use gpui::prelude::FluentBuilder;
-use gpui::*;
+use cpui::{
+    App, AppControl, Appearance, Bitmap, Color, CursorIcon, FileDialog, Locale, Options, Rect,
+    Sizing, Theme, Tone, Ui, Waker, Window,
+};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 use tokio::runtime::Runtime;
+
+const DLG_NAME: &str = "name-dialog";
+const DLG_DOWNLOAD: &str = "download-dialog";
+const DLG_STORAGE: &str = "storage-dialog";
+const FD_BIND_FOLDER: &str = "bind-sync-folder";
+const FD_UPLOAD_FILES: &str = "upload-files";
+const FD_UPLOAD_FOLDER: &str = "upload-folder";
+const FD_PICK_DL_DIR: &str = "pick-download-dir";
 
 #[derive(Clone, Debug)]
 enum LogContent {
@@ -94,20 +105,30 @@ struct DownloadDialogState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToastKind {
+    Normal,
+    Success,
+    Danger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThemeMode {
     Light,
     Dark,
 }
 
 impl ThemeMode {
-    fn resolve(saved: Option<&str>, appearance: WindowAppearance) -> Self {
+    fn resolve(saved: Option<&str>, system_dark: bool) -> Self {
         match saved {
             Some("dark") => Self::Dark,
             Some("light") => Self::Light,
-            _ => match appearance {
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::Dark,
-                _ => Self::Light,
-            },
+            _ => {
+                if system_dark {
+                    Self::Dark
+                } else {
+                    Self::Light
+                }
+            }
         }
     }
 
@@ -125,8 +146,11 @@ impl ThemeMode {
         }
     }
 
-    fn is_dark(self) -> bool {
-        matches!(self, Self::Dark)
+    fn appearance(self) -> Appearance {
+        match self {
+            Self::Light => Appearance::Light,
+            Self::Dark => Appearance::Dark,
+        }
     }
 
     fn palette(self) -> ThemePalette {
@@ -139,115 +163,230 @@ impl ThemeMode {
 
 #[derive(Clone, Copy, Debug)]
 struct ThemePalette {
-    is_dark: bool,
-    bg: Rgba,
-    surface: Rgba,
-    surface_low: Rgba,
-    surface_container: Rgba,
-    surface_high: Rgba,
-    hover: Rgba,
-    border: Rgba,
-    text: Rgba,
-    muted: Rgba,
-    outline: Rgba,
-    primary: Rgba,
-    primary_h: Rgba,
-    on_primary: Rgba,
-    primary_c: Rgba,
-    on_primary_c: Rgba,
-    secondary: Rgba,
-    tertiary: Rgba,
-    tertiary_c: Rgba,
-    on_tertiary_c: Rgba,
-    success_c: Rgba,
-    on_success_c: Rgba,
-    danger: Rgba,
-    danger_c: Rgba,
-    on_danger_c: Rgba,
-    backdrop: Rgba,
-    toast_bg: Rgba,
-    toast_fg: Rgba,
+    bg: Color,
+    surface: Color,
+    surface_low: Color,
+    surface_container: Color,
+    hover: Color,
+    border: Color,
+    muted: Color,
+    outline: Color,
+    primary: Color,
+    primary_c: Color,
+    on_primary_c: Color,
+    secondary: Color,
+    tertiary: Color,
+    tertiary_c: Color,
+    danger: Color,
+    danger_c: Color,
+    shadow: Color,
 }
 
 impl ThemePalette {
     fn light() -> Self {
         Self {
-            is_dark: false,
-            bg: rgb(0xf5f7fc),
-            surface: rgb(0xffffff),
-            surface_low: rgb(0xf7f8fd),
-            surface_container: rgb(0xeff2fa),
-            surface_high: rgb(0xe6e9f4),
-            hover: rgb(0xf2f5fc),
-            border: rgb(0xe2e6f2),
-            text: rgb(0x191b24),
-            muted: rgb(0x5a5e6e),
-            outline: rgb(0x727687),
-            primary: rgb(0x4da6ec),
-            primary_h: rgb(0x3895e0),
-            on_primary: rgb(0xffffff),
-            primary_c: rgb(0xe2f2fd),
-            on_primary_c: rgb(0x1b77c5),
-            secondary: rgb(0x3b79b0),
-            tertiary: rgb(0xa33200),
-            tertiary_c: rgb(0xffede6),
-            on_tertiary_c: rgb(0x7a2500),
-            success_c: rgb(0xe0f4f1),
-            on_success_c: rgb(0x0a4f4a),
-            danger: rgb(0xba1a1a),
-            danger_c: rgb(0xffdad6),
-            on_danger_c: rgb(0x93000a),
-            backdrop: rgba(0x10131c66),
-            toast_bg: rgb(0x191b24),
-            toast_fg: rgb(0xffffff),
+            bg: Color::hex(0xf5f7fc),
+            surface: Color::hex(0xffffff),
+            surface_low: Color::hex(0xf7f8fd),
+            surface_container: Color::hex(0xeff2fa),
+            hover: Color::hex(0xf2f5fc),
+            border: Color::hex(0xe2e6f2),
+            muted: Color::hex(0x5a5e6e),
+            outline: Color::hex(0x727687),
+            primary: Color::hex(0x4da6ec),
+            primary_c: Color::hex(0xe2f2fd),
+            on_primary_c: Color::hex(0x1b77c5),
+            secondary: Color::hex(0x3b79b0),
+            tertiary: Color::hex(0xa33200),
+            tertiary_c: Color::hex(0xffede6),
+            danger: Color::hex(0xba1a1a),
+            danger_c: Color::hex(0xffdad6),
+            shadow: Color::hex(0x0f172a).alpha(0.06),
         }
     }
 
     fn dark() -> Self {
         Self {
-            is_dark: true,
-            bg: rgb(0x10131c),
-            surface: rgb(0x171b26),
-            surface_low: rgb(0x1c212e),
-            surface_container: rgb(0x222838),
-            surface_high: rgb(0x2b3245),
-            hover: rgb(0x1e2433),
-            border: rgb(0x2b3347),
-            text: rgb(0xe6e8f2),
-            muted: rgb(0xa6aec4),
-            outline: rgb(0x8c93a8),
-            primary: rgb(0x67b0eb),
-            primary_h: rgb(0x83c2f5),
-            on_primary: rgb(0x072640),
-            primary_c: rgb(0x133857),
-            on_primary_c: rgb(0xd6ecfc),
-            secondary: rgb(0x8ec5f0),
-            tertiary: rgb(0xffb59d),
-            tertiary_c: rgb(0x4d2518),
-            on_tertiary_c: rgb(0xffdbd0),
-            success_c: rgb(0x133a37),
-            on_success_c: rgb(0xccfbf1),
-            danger: rgb(0xffb4ab),
-            danger_c: rgb(0x4b1518),
-            on_danger_c: rgb(0xffdad6),
-            backdrop: rgba(0x07090eb0),
-            toast_bg: rgb(0xe6e8f2),
-            toast_fg: rgb(0x10131c),
+            bg: Color::hex(0x10131c),
+            surface: Color::hex(0x171b26),
+            surface_low: Color::hex(0x1c212e),
+            surface_container: Color::hex(0x222838),
+            hover: Color::hex(0x1e2433),
+            border: Color::hex(0x2b3347),
+            muted: Color::hex(0xa6aec4),
+            outline: Color::hex(0x8c93a8),
+            primary: Color::hex(0x67b0eb),
+            primary_c: Color::hex(0x133857),
+            on_primary_c: Color::hex(0xd6ecfc),
+            secondary: Color::hex(0x8ec5f0),
+            tertiary: Color::hex(0xffb59d),
+            tertiary_c: Color::hex(0x4d2518),
+            danger: Color::hex(0xffb4ab),
+            danger_c: Color::hex(0x4b1518),
+            shadow: Color::hex(0x000000).alpha(0.32),
+        }
+    }
+}
+
+fn light_cpui_theme() -> Theme {
+    let base = Theme::light().with_accent(Color::hex(0x4da6ec));
+    Theme {
+        background: Color::hex(0xf5f7fc),
+        foreground: Color::hex(0x191b24),
+        surface: Color::hex(0xffffff),
+        muted: Color::hex(0xeff2fa),
+        muted_foreground: Color::hex(0x5a5e6e),
+        border: Color::hex(0xe2e6f2),
+        border_strong: Color::hex(0xc9d0e2),
+        accent: Color::hex(0x4da6ec),
+        accent_hover: Color::hex(0x3895e0),
+        accent_active: Color::hex(0x2782cc),
+        accent_foreground: Color::hex(0xffffff),
+        secondary: Color::hex(0xe2f2fd),
+        secondary_foreground: Color::hex(0x1b77c5),
+        danger: Color::hex(0xba1a1a),
+        danger_hover: Color::hex(0x9e1515),
+        danger_active: Color::hex(0x841111),
+        radius: 10.0,
+        radius_lg: 16.0,
+        ..base
+    }
+}
+
+fn dark_cpui_theme() -> Theme {
+    let base = Theme::dark().with_accent(Color::hex(0x67b0eb));
+    Theme {
+        background: Color::hex(0x10131c),
+        foreground: Color::hex(0xe6e8f2),
+        surface: Color::hex(0x171b26),
+        muted: Color::hex(0x222838),
+        muted_foreground: Color::hex(0xa6aec4),
+        border: Color::hex(0x2b3347),
+        border_strong: Color::hex(0x3f4963),
+        accent: Color::hex(0x67b0eb),
+        accent_hover: Color::hex(0x83c2f5),
+        accent_active: Color::hex(0x4da6ec),
+        accent_foreground: Color::hex(0x072640),
+        secondary: Color::hex(0x133857),
+        secondary_foreground: Color::hex(0xd6ecfc),
+        radius: 10.0,
+        radius_lg: 16.0,
+        ..base
+    }
+}
+
+fn lang_to_locale(lang: Lang) -> Locale {
+    match lang {
+        Lang::En => Locale::en(),
+        Lang::Zh => Locale::zh_cn(),
+    }
+}
+
+enum UiEvent {
+    Manager(ManagerEvent),
+    PeriodicTick,
+    AuthDone {
+        server_url: String,
+        device_id: String,
+        device_name: String,
+        result: anyhow::Result<AuthResponse>,
+    },
+    RefreshDone {
+        token: String,
+        silent: bool,
+        result: anyhow::Result<(MeResponse, Vec<LibraryInfo>)>,
+    },
+    CreateLibraryDone {
+        name: String,
+        result: anyhow::Result<LibraryInfo>,
+    },
+    BrowserLoaded {
+        lib_id: String,
+        path: String,
+        query: Option<String>,
+        result: anyhow::Result<(Vec<SearchItem>, bool)>,
+    },
+    CreateFolderDone {
+        lib_id: String,
+        lib_name: String,
+        name: String,
+        target: String,
+        result: anyhow::Result<()>,
+    },
+    RenameDone {
+        lib_id: String,
+        lib_name: String,
+        from_path: String,
+        to_path: String,
+        new_name: String,
+        result: anyhow::Result<()>,
+    },
+    DeleteDone {
+        lib_id: String,
+        lib_name: String,
+        full_path: String,
+        name: String,
+        result: anyhow::Result<()>,
+    },
+    UploadProgress(String),
+    UploadDone {
+        lib_id: String,
+        lib_name: String,
+        remote_dir: String,
+        result: anyhow::Result<usize>,
+    },
+    DownloadProgress(String),
+    DownloadDone {
+        label_name: String,
+        result: anyhow::Result<(String, PathBuf, String)>,
+    },
+    GcDone {
+        label: String,
+        clear_history: bool,
+        result: anyhow::Result<GcResponse>,
+    },
+    StorageDetailLoaded(anyhow::Result<StorageDetail>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StorageBreakdown {
+    current: u64,
+    history: u64,
+    used: u64,
+    quota: u64,
+}
+
+impl StorageBreakdown {
+    fn from_usage(usage: Option<&Usage>, libraries: &[LibraryInfo]) -> Self {
+        let Some(u) = usage else {
+            return Self {
+                current: 0,
+                history: 0,
+                used: 0,
+                quota: 1,
+            };
+        };
+        let used = u.current.saturating_add(u.history);
+        let quota = u.quota.max(1);
+        let mut history = u.history.min(used);
+        if !libraries.is_empty() {
+            let live_sum: u64 = libraries.iter().map(|l| l.bytes).sum();
+            let inferred_hist = used.saturating_sub(live_sum);
+            history = history.max(inferred_hist).min(used);
+        }
+        let current = used.saturating_sub(history);
+        Self {
+            current,
+            history,
+            used,
+            quota,
         }
     }
 
-    fn card_shadow(self) -> Vec<BoxShadow> {
-        vec![BoxShadow {
-            color: if self.is_dark {
-                rgba(0x00000048).into()
-            } else {
-                rgba(0x0f172a0d).into()
-            },
-            offset: point(px(0.), px(4.)),
-            blur_radius: px(20.),
-            spread_radius: px(0.),
-            inset: false,
-        }]
+    fn fractions(self) -> (f32, f32) {
+        let cur = (self.current as f64 / self.quota as f64).clamp(0.0, 1.0) as f32;
+        let hist = (self.history as f64 / self.quota as f64).clamp(0.0, (1.0 - cur) as f64) as f32;
+        (cur, hist)
     }
 }
 
@@ -256,16 +395,22 @@ pub struct CloudCoveApp {
     config_dir: PathBuf,
     config: AppConfig,
     lang: Lang,
-    theme: ThemeMode,
+    saved_theme: Option<ThemeMode>,
     manager: SyncManager,
+
+    // Background -> UI event bridge
+    tx: mpsc::Sender<UiEvent>,
+    rx: mpsc::Receiver<UiEvent>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    bg_started: bool,
 
     // Auth form state
     register_mode: bool,
     auth_busy: bool,
     auth_error: Option<String>,
-    server_input: Entity<TextInput>,
-    user_input: Entity<TextInput>,
-    pass_input: Entity<TextInput>,
+    server_text: String,
+    user_text: String,
+    pass_text: String,
 
     // Main workspace state
     me: Option<MeResponse>,
@@ -275,15 +420,39 @@ pub struct CloudCoveApp {
     loading_libs: bool,
     refresh_queued: Option<bool>,
     logs: Vec<LogItem>,
-    toast: Option<String>,
+    pending_toasts: Vec<(String, ToastKind)>,
 
-    // Cloud file browser & modal dialog state
+    // Pending native folder picker context
+    pending_bind_lib: Option<LibraryInfo>,
+
+    // Cloud file browser & dialog state
     browser: Option<CloudBrowserState>,
-    search_input: Entity<TextInput>,
-    rename_input: Entity<TextInput>,
-    name_dialog: Option<NameDialogKind>,
-    name_dialog_input: Entity<TextInput>,
-    download_dialog: Option<DownloadDialogState>,
+    search_text: String,
+    rename_text: String,
+    name_dialog_kind: NameDialogKind,
+    name_dialog_text: String,
+    download_dialog: DownloadDialogState,
+    gc_busy: bool,
+    loading_storage: bool,
+    storage_detail: Option<StorageDetail>,
+    confirm_clear_all_history: bool,
+    confirm_clear_lib_history: Option<String>,
+
+    // UI sync flags applied on next frame
+    pending_appearance: Option<Appearance>,
+    pending_locale: Option<Locale>,
+    open_name_dialog_next: bool,
+    open_download_dialog_next: bool,
+    open_storage_dialog_next: bool,
+}
+
+fn send_event(tx: &mpsc::Sender<UiEvent>, waker: &Arc<Mutex<Option<Waker>>>, ev: UiEvent) {
+    if tx.send(ev).is_ok()
+        && let Ok(guard) = waker.lock()
+        && let Some(w) = guard.as_ref()
+    {
+        w.wake();
+    }
 }
 
 fn fmt_bytes(n: u64) -> String {
@@ -355,9 +524,7 @@ fn format_global_speed(statuses: &HashMap<String, BindingStatus>) -> Option<Stri
 }
 
 fn fmt_clock(ms: u64) -> String {
-    use std::time::{Duration, UNIX_EPOCH};
     let secs = (ms / 1000) as i64;
-    let _ = UNIX_EPOCH + Duration::from_millis(ms);
     let dt = chrono::DateTime::from_timestamp(secs, 0)
         .map(|u| u.with_timezone(&chrono::Local))
         .unwrap_or_else(chrono::Local::now);
@@ -377,136 +544,74 @@ fn fallback_download_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if path.is_file() {
+            cmd.arg("-R").arg(path);
+        } else {
+            cmd.arg(path);
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        if path.is_file() {
+            cmd.arg("/select,").arg(path);
+        } else {
+            cmd.arg(path);
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+fn brand_mark_bitmap() -> &'static Bitmap {
+    static BITMAP: OnceLock<Bitmap> = OnceLock::new();
+    BITMAP.get_or_init(|| {
+        Bitmap::from_png(include_bytes!("../assets/brand-mark.png"))
+            .expect("decode embedded brand-mark.png")
+    })
+}
+
+fn window_icon_bitmap() -> Option<Bitmap> {
+    Bitmap::from_png(include_bytes!("../assets/icon.png")).ok()
+}
+
 impl CloudCoveApp {
-    pub fn new(
-        rt: Arc<Runtime>,
-        config_dir: PathBuf,
-        manager: SyncManager,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(rt: Arc<Runtime>, config_dir: PathBuf, manager: SyncManager) -> Self {
         let config = AppConfig::load(&config_dir).unwrap_or_default();
         let lang = Lang::resolve(config.language.as_deref());
-        let theme = ThemeMode::resolve(config.theme.as_deref(), window.appearance());
-        let is_dark = theme.is_dark();
-        let default_server = config
+        let saved_theme = match config.theme.as_deref() {
+            Some("dark") => Some(ThemeMode::Dark),
+            Some("light") => Some(ThemeMode::Light),
+            _ => None,
+        };
+        let server_text = config
             .account
             .as_ref()
             .map(|a| a.server_url.clone())
             .unwrap_or_else(|| "http://localhost:8787".to_string());
 
-        let server_input = cx.new(|cx| {
-            TextInput::new("http://localhost:8787", false, cx)
-                .with_value(default_server)
-                .with_dark(is_dark)
-        });
-        let user_input = cx.new(|cx| {
-            TextInput::new(lang.t("Username", "用户名"), false, cx).with_dark(is_dark)
-        });
-        let pass_input = cx.new(|cx| {
-            TextInput::new(lang.t("Password (at least 6 chars)", "密码（至少 6 位）"), true, cx)
-                .with_dark(is_dark)
-        });
-        let name_dialog_input = cx.new(|cx| {
-            TextInput::new(lang.t("Enter name", "输入名称"), false, cx).with_dark(is_dark)
-        });
-        let search_input = cx.new(|cx| {
-            TextInput::new(lang.t("Search files...", "搜索文件名..."), false, cx)
-                .with_dark(is_dark)
-                .with_pill(true)
-        });
-        let rename_input = cx.new(|cx| {
-            TextInput::new(lang.t("Enter new name", "输入新名称"), false, cx).with_dark(is_dark)
-        });
-
-        // Wire Tab & Enter between login form fields
-        let u_clone = user_input.clone();
-        cx.subscribe_in(&server_input, window, move |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Tab => {
-                let h = u_clone.read(cx).focus_handle(cx);
-                window.focus(&h, cx);
-            }
-            InputEvent::Submit => this.submit_auth(window, cx),
-            InputEvent::Changed => {}
-        })
-        .detach();
-
-        let p_clone = pass_input.clone();
-        cx.subscribe_in(&user_input, window, move |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Tab => {
-                let h = p_clone.read(cx).focus_handle(cx);
-                window.focus(&h, cx);
-            }
-            InputEvent::Submit => this.submit_auth(window, cx),
-            InputEvent::Changed => {}
-        })
-        .detach();
-
-        cx.subscribe_in(&pass_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if *ev == InputEvent::Submit {
-                this.submit_auth(window, cx);
-            }
-        })
-        .detach();
-
-        cx.subscribe_in(&name_dialog_input, window, |this, _, ev: &InputEvent, _window, cx| {
-            if *ev == InputEvent::Submit {
-                this.submit_name_dialog(cx);
-            }
-        })
-        .detach();
-
-        cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _window, cx| {
-            if *ev == InputEvent::Submit {
-                this.submit_browser_search(cx);
-            }
-        })
-        .detach();
-
-        cx.subscribe_in(&rename_input, window, |this, _, ev: &InputEvent, _window, cx| {
-            if *ev == InputEvent::Submit {
-                this.submit_rename(cx);
-            }
-        })
-        .detach();
-
-        let mut app = Self {
-            rt,
-            config_dir,
-            config,
-            lang,
-            theme,
-            manager,
-            register_mode: false,
-            auth_busy: false,
-            auth_error: None,
-            server_input,
-            user_input,
-            pass_input,
-            me: None,
-            libraries: Vec::new(),
-            statuses: HashMap::new(),
-            global_paused: false,
-            loading_libs: false,
-            refresh_queued: None,
-            logs: Vec::new(),
-            toast: None,
-            browser: None,
-            search_input,
-            rename_input,
-            name_dialog: None,
-            name_dialog_input,
-            download_dialog: None,
-        };
-
-        // Load initial synced timestamps from saved states
-        for b in &app.config.bindings {
+        let (tx, rx) = mpsc::channel();
+        let mut statuses = HashMap::new();
+        for b in &config.bindings {
             if b.paused {
-                app.statuses.insert(b.library_id.clone(), BindingStatus::Paused);
-            } else if let Ok(st) = SyncState::load(&app.config_dir, &b.library_id)
+                statuses.insert(b.library_id.clone(), BindingStatus::Paused);
+            } else if let Ok(st) = SyncState::load(&config_dir, &b.library_id)
                 && st.last_sync_ms > 0
             {
-                app.statuses.insert(
+                statuses.insert(
                     b.library_id.clone(),
                     BindingStatus::Synced {
                         last_sync_ms: st.last_sync_ms,
@@ -515,161 +620,548 @@ impl CloudCoveApp {
             }
         }
 
-        // Subscribe to background SyncManager events via bridge channel
-        app.start_event_pump(cx);
-        app.start_periodic_refresh(cx);
-
-        if app.config.account.is_some() {
-            app.refresh_account_and_libs(cx);
-            app.apply_watchers();
+        Self {
+            rt,
+            config_dir,
+            config,
+            lang,
+            saved_theme,
+            manager,
+            tx,
+            rx,
+            waker: Arc::new(Mutex::new(None)),
+            bg_started: false,
+            register_mode: false,
+            auth_busy: false,
+            auth_error: None,
+            server_text,
+            user_text: String::new(),
+            pass_text: String::new(),
+            me: None,
+            libraries: Vec::new(),
+            statuses,
+            global_paused: false,
+            loading_libs: false,
+            refresh_queued: None,
+            logs: Vec::new(),
+            pending_toasts: Vec::new(),
+            pending_bind_lib: None,
+            browser: None,
+            search_text: String::new(),
+            rename_text: String::new(),
+            name_dialog_kind: NameDialogKind::CreateLibrary,
+            name_dialog_text: String::new(),
+            download_dialog: DownloadDialogState {
+                target: None,
+                chosen_dir: fallback_download_dir(),
+                remember_default: false,
+            },
+            gc_busy: false,
+            loading_storage: false,
+            storage_detail: None,
+            confirm_clear_all_history: false,
+            confirm_clear_lib_history: None,
+            pending_appearance: None,
+            pending_locale: None,
+            open_name_dialog_next: false,
+            open_download_dialog_next: false,
+            open_storage_dialog_next: false,
         }
-
-        app
     }
 
-    fn start_event_pump(&self, cx: &mut Context<Self>) {
-        let mut rx = self.manager.subscribe();
-        let (tx, gpui_rx) = async_channel::unbounded::<ManagerEvent>();
+    pub fn window_options(&self) -> Options {
+        let appearance = self
+            .saved_theme
+            .map(ThemeMode::appearance)
+            .unwrap_or(Appearance::System);
+        let mut opts = Options::new("CloudCove")
+            .size(960, 640)
+            .min_size(760, 500)
+            .centered()
+            .themes(light_cpui_theme(), dark_cpui_theme())
+            .appearance(appearance)
+            .locale(lang_to_locale(self.lang));
+        if let Some(icon) = window_icon_bitmap() {
+            opts.icon = Some(icon);
+        }
+        opts
+    }
+
+    fn start_background_tasks(&mut self) {
+        if self.bg_started {
+            return;
+        }
+        self.bg_started = true;
+
+        // Forward SyncManager broadcast events to the UI event queue
+        let mut mgr_rx = self.manager.subscribe();
+        let tx_mgr = self.tx.clone();
+        let waker_mgr = self.waker.clone();
         self.rt.spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if tx.send(ev).await.is_err() {
-                            break;
-                        }
-                    }
+                match mgr_rx.recv().await {
+                    Ok(ev) => send_event(&tx_mgr, &waker_mgr, UiEvent::Manager(ev)),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 }
             }
         });
 
-        cx.spawn(async move |this, cx| {
-            while let Ok(ev) = gpui_rx.recv().await {
-                let ok = this.update(cx, |app, cx| {
-                    match ev {
-                        ManagerEvent::StatusChanged { library_id, status } => {
-                            app.statuses.insert(library_id, status);
-                        }
-                        ManagerEvent::Log {
-                            time_ms,
-                            library_name,
-                            kind,
-                            is_error,
-                        } => {
-                            let should_refresh =
-                                matches!(kind, ManagerLogKind::SyncCompleted { .. });
-                            app.logs.insert(
-                                0,
-                                LogItem {
-                                    time_text: fmt_clock(time_ms),
-                                    library_name,
-                                    content: LogContent::Manager(kind),
-                                    is_error,
-                                },
-                            );
-                            if app.logs.len() > 100 {
-                                app.logs.truncate(100);
-                            }
-                            if should_refresh {
-                                app.refresh_account_and_libs_inner(true, cx);
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-                if ok.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn start_periodic_refresh(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+        // Periodic 60s silent refresh timer
+        let tx_tick = self.tx.clone();
+        let waker_tick = self.waker.clone();
+        self.rt.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await; // skip immediate first tick
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(60))
-                    .await;
-                let ok = this.update(cx, |app, cx| {
-                    if app.config.account.is_some() && !app.loading_libs {
-                        app.refresh_account_and_libs_inner(true, cx);
+                interval.tick().await;
+                send_event(&tx_tick, &waker_tick, UiEvent::PeriodicTick);
+            }
+        });
+
+        if self.config.account.is_some() {
+            self.refresh_account_and_libs();
+            self.apply_watchers();
+        }
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                UiEvent::Manager(mev) => match mev {
+                    ManagerEvent::StatusChanged { library_id, status } => {
+                        self.statuses.insert(library_id, status);
                     }
-                });
-                if ok.is_err() {
-                    break;
+                    ManagerEvent::Log {
+                        time_ms,
+                        library_name,
+                        kind,
+                        is_error,
+                    } => {
+                        let should_refresh = matches!(kind, ManagerLogKind::SyncCompleted { .. });
+                        self.logs.insert(
+                            0,
+                            LogItem {
+                                time_text: fmt_clock(time_ms),
+                                library_name,
+                                content: LogContent::Manager(kind),
+                                is_error,
+                            },
+                        );
+                        if self.logs.len() > 100 {
+                            self.logs.truncate(100);
+                        }
+                        if should_refresh {
+                            self.refresh_account_and_libs_inner(true);
+                        }
+                    }
+                },
+                UiEvent::PeriodicTick => {
+                    if self.config.account.is_some() && !self.loading_libs {
+                        self.refresh_account_and_libs_inner(true);
+                    }
+                }
+                UiEvent::AuthDone {
+                    server_url,
+                    device_id,
+                    device_name,
+                    result,
+                } => {
+                    self.auth_busy = false;
+                    match result {
+                        Ok(auth) => {
+                            self.pass_text.clear();
+                            self.config.account = Some(AccountConfig {
+                                server_url,
+                                username: auth.user.username,
+                                display_name: auth.user.display_name,
+                                token: auth.token,
+                                device_id,
+                                device_name,
+                            });
+                            let _ = self.config.save(&self.config_dir);
+                            self.refresh_account_and_libs();
+                            self.apply_watchers();
+                            self.push_toast(
+                                self.lang.t("Signed in", "登录成功"),
+                                ToastKind::Success,
+                            );
+                        }
+                        Err(err) => {
+                            self.auth_error = Some(format!("{err:#}"));
+                        }
+                    }
+                }
+                UiEvent::RefreshDone {
+                    token,
+                    silent,
+                    result,
+                } => {
+                    let same_session = self
+                        .config
+                        .account
+                        .as_ref()
+                        .is_some_and(|a| a.token == token);
+                    if !same_session {
+                        continue;
+                    }
+                    self.loading_libs = false;
+                    match result {
+                        Ok((me, libs)) => {
+                            self.me = Some(me);
+                            if let Some(browser) = self.browser.as_mut()
+                                && let Some(updated) =
+                                    libs.iter().find(|l| l.id == browser.library.id)
+                            {
+                                browser.library = updated.clone();
+                            }
+                            self.libraries = libs;
+                        }
+                        Err(err) => {
+                            if !silent {
+                                let msg = match self.lang {
+                                    Lang::En => format!("Refresh failed: {err:#}"),
+                                    Lang::Zh => format!("刷新失败：{err:#}"),
+                                };
+                                self.push_toast(msg, ToastKind::Danger);
+                            }
+                        }
+                    }
+                    if let Some(next_silent) = self.refresh_queued.take() {
+                        self.refresh_account_and_libs_inner(next_silent);
+                    }
+                }
+                UiEvent::CreateLibraryDone { name, result } => match result {
+                    Ok(lib) => {
+                        self.libraries.push(lib);
+                        let msg = match self.lang {
+                            Lang::En => format!("Created library \"{name}\""),
+                            Lang::Zh => format!("已创建资料库「{name}」"),
+                        };
+                        self.push_toast(msg, ToastKind::Success);
+                    }
+                    Err(err) => {
+                        let msg = match self.lang {
+                            Lang::En => format!("Create failed: {err:#}"),
+                            Lang::Zh => format!("创建失败：{err:#}"),
+                        };
+                        self.push_toast(msg, ToastKind::Danger);
+                    }
+                },
+                UiEvent::BrowserLoaded {
+                    lib_id,
+                    path,
+                    query,
+                    result,
+                } => {
+                    let Some(browser) = self.browser.as_mut() else {
+                        continue;
+                    };
+                    if browser.library.id != lib_id
+                        || browser.path != path
+                        || browser.search_query != query
+                    {
+                        continue;
+                    }
+                    browser.loading = false;
+                    match result {
+                        Ok((mut items, truncated)) => {
+                            items.sort_by(|a, b| {
+                                let dir_ord =
+                                    (b.kind == ItemKind::Dir).cmp(&(a.kind == ItemKind::Dir));
+                                dir_ord
+                                    .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+                            });
+                            browser.items = items;
+                            browser.search_truncated = truncated;
+                        }
+                        Err(err) => {
+                            browser.error = Some(match self.lang {
+                                Lang::En => format!("Failed to load cloud files: {err:#}"),
+                                Lang::Zh => format!("加载云端文件失败：{err:#}"),
+                            });
+                        }
+                    }
+                }
+                UiEvent::CreateFolderDone {
+                    lib_id,
+                    lib_name,
+                    name,
+                    target,
+                    result,
+                } => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.busy_text = None;
+                    }
+                    match result {
+                        Ok(()) => {
+                            let (log_msg, toast_msg) = match self.lang {
+                                Lang::En => (
+                                    format!("Created cloud folder: {target}"),
+                                    format!("Created folder \"{name}\""),
+                                ),
+                                Lang::Zh => (
+                                    format!("新建云端文件夹：{target}"),
+                                    format!("已新建文件夹「{name}」"),
+                                ),
+                            };
+                            self.append_log(&lib_name, log_msg, false);
+                            self.push_toast(toast_msg, ToastKind::Success);
+                            self.refresh_browser_dir();
+                            self.manager.trigger_now(&lib_id);
+                        }
+                        Err(err) => {
+                            let msg = match self.lang {
+                                Lang::En => format!("Failed to create folder: {err:#}"),
+                                Lang::Zh => format!("新建文件夹失败：{err:#}"),
+                            };
+                            self.append_log(&lib_name, msg.clone(), true);
+                            self.push_toast(msg, ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::RenameDone {
+                    lib_id,
+                    lib_name,
+                    from_path,
+                    to_path,
+                    new_name,
+                    result,
+                } => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.busy_text = None;
+                        if result.is_ok() {
+                            b.renaming_path = None;
+                        }
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.rename_text.clear();
+                            let (log_msg, toast_msg) = match self.lang {
+                                Lang::En => (
+                                    format!("Renamed: {from_path} → {to_path}"),
+                                    format!("Renamed to \"{new_name}\""),
+                                ),
+                                Lang::Zh => (
+                                    format!("重命名：{from_path} → {to_path}"),
+                                    format!("已重命名为「{new_name}」"),
+                                ),
+                            };
+                            self.append_log(&lib_name, log_msg, false);
+                            self.push_toast(toast_msg, ToastKind::Success);
+                            self.refresh_browser_dir();
+                            self.manager.trigger_now(&lib_id);
+                        }
+                        Err(err) => {
+                            let msg = match self.lang {
+                                Lang::En => format!("Rename failed: {err:#}"),
+                                Lang::Zh => format!("重命名失败：{err:#}"),
+                            };
+                            self.append_log(&lib_name, msg.clone(), true);
+                            self.push_toast(msg, ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::DeleteDone {
+                    lib_id,
+                    lib_name,
+                    full_path,
+                    name,
+                    result,
+                } => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.busy_text = None;
+                    }
+                    match result {
+                        Ok(()) => {
+                            let (log_msg, toast_msg) = match self.lang {
+                                Lang::En => (
+                                    format!("Deleted remote: {full_path}"),
+                                    format!("Deleted \"{name}\""),
+                                ),
+                                Lang::Zh => (
+                                    format!("已删除云端：{full_path}"),
+                                    format!("已删除「{name}」"),
+                                ),
+                            };
+                            self.append_log(&lib_name, log_msg, false);
+                            self.push_toast(toast_msg, ToastKind::Success);
+                            self.refresh_browser_dir();
+                            self.refresh_account_and_libs();
+                            self.manager.trigger_now(&lib_id);
+                        }
+                        Err(err) => {
+                            let msg = match self.lang {
+                                Lang::En => format!("Delete failed: {err:#}"),
+                                Lang::Zh => format!("删除失败：{err:#}"),
+                            };
+                            self.append_log(&lib_name, msg.clone(), true);
+                            self.push_toast(msg, ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::UploadProgress(text) => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.busy_text = Some(text);
+                    }
+                }
+                UiEvent::UploadDone {
+                    lib_id,
+                    lib_name,
+                    remote_dir,
+                    result,
+                } => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.busy_text = None;
+                    }
+                    match result {
+                        Ok(n) => {
+                            let dest_label = if remote_dir.is_empty() {
+                                self.lang.t("root", "根目录").to_string()
+                            } else {
+                                remote_dir
+                            };
+                            let (log_msg, toast_msg) = match self.lang {
+                                Lang::En => (
+                                    format!("Uploaded {n} file(s) → {dest_label}"),
+                                    format!("Upload complete ({n} file(s))"),
+                                ),
+                                Lang::Zh => (
+                                    format!("上传完成：共 {n} 个文件 → {dest_label}"),
+                                    format!("上传完成（共 {n} 个文件）"),
+                                ),
+                            };
+                            self.append_log(&lib_name, log_msg, false);
+                            self.push_toast(toast_msg, ToastKind::Success);
+                            self.refresh_browser_dir();
+                            self.refresh_account_and_libs();
+                            self.manager.trigger_now(&lib_id);
+                        }
+                        Err(err) => {
+                            let text = match self.lang {
+                                Lang::En => format!("Upload failed: {err:#}"),
+                                Lang::Zh => format!("上传失败：{err:#}"),
+                            };
+                            self.append_log(&lib_name, text.clone(), true);
+                            self.push_toast(text, ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::DownloadProgress(text) => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.busy_text = Some(text);
+                    }
+                }
+                UiEvent::DownloadDone { label_name, result } => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.busy_text = None;
+                    }
+                    match result {
+                        Ok((lib_name, saved_path, summary)) => {
+                            if let Some(b) = self.browser.as_mut() {
+                                b.last_downloaded_path = Some(saved_path);
+                            }
+                            self.append_log(&lib_name, summary.clone(), false);
+                            self.push_toast(summary, ToastKind::Success);
+                        }
+                        Err(err) => {
+                            let (lib_label, text) = match self.lang {
+                                Lang::En => (
+                                    "Cloud Download",
+                                    format!("Failed to download \"{label_name}\": {err:#}"),
+                                ),
+                                Lang::Zh => (
+                                    "云端下载",
+                                    format!("下载「{label_name}」失败：{err:#}"),
+                                ),
+                            };
+                            self.append_log(lib_label, text.clone(), true);
+                            self.push_toast(text, ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::GcDone {
+                    label,
+                    clear_history,
+                    result,
+                } => {
+                    self.gc_busy = false;
+                    self.confirm_clear_all_history = false;
+                    self.confirm_clear_lib_history = None;
+                    match result {
+                        Ok(res) => {
+                            if let Some(me) = self.me.as_mut() {
+                                me.usage = res.usage;
+                            }
+                            let msg = match (self.lang, clear_history) {
+                                (Lang::En, true) => format!(
+                                    "Cleared {} old snapshot(s), freed {}",
+                                    res.cleared_commits,
+                                    fmt_bytes(res.freed_bytes)
+                                ),
+                                (Lang::Zh, true) => format!(
+                                    "已清理 {} 条历史快照，释放 {}",
+                                    res.cleared_commits,
+                                    fmt_bytes(res.freed_bytes)
+                                ),
+                                (Lang::En, false) => format!(
+                                    "Reclaimed {} ({} object(s))",
+                                    fmt_bytes(res.freed_bytes),
+                                    res.removed
+                                ),
+                                (Lang::Zh, false) => format!(
+                                    "空间回收完成：释放 {}（清理 {} 个对象）",
+                                    fmt_bytes(res.freed_bytes),
+                                    res.removed
+                                ),
+                            };
+                            self.append_log(&label, msg.clone(), false);
+                            self.push_toast(msg, ToastKind::Success);
+                            self.refresh_account_and_libs_inner(true);
+                            self.refresh_storage_detail();
+                        }
+                        Err(err) => {
+                            let msg = match self.lang {
+                                Lang::En => format!("Storage cleanup failed: {err:#}"),
+                                Lang::Zh => format!("空间清理失败：{err:#}"),
+                            };
+                            self.append_log(&label, msg.clone(), true);
+                            self.push_toast(msg, ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::StorageDetailLoaded(result) => {
+                    self.loading_storage = false;
+                    if let Ok(detail) = result {
+                        self.storage_detail = Some(detail);
+                    }
                 }
             }
-        })
-        .detach();
+        }
     }
 
-    fn push_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        let msg = msg.into();
-        self.toast = Some(msg.clone());
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(3))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.toast.as_deref() == Some(msg.as_str()) {
-                    app.toast = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    fn push_toast(&mut self, msg: impl Into<String>, kind: ToastKind) {
+        self.pending_toasts.push((msg.into(), kind));
     }
 
-    fn toggle_language(&mut self, cx: &mut Context<Self>) {
+    fn effective_theme(&self, ui: &Ui<'_>) -> ThemeMode {
+        ThemeMode::resolve(self.saved_theme.map(ThemeMode::code), ui.theme().is_dark())
+    }
+
+    fn toggle_language(&mut self) {
         self.lang = self.lang.toggle();
         self.config.language = Some(self.lang.code().to_string());
         let _ = self.config.save(&self.config_dir);
-
-        let lang = self.lang;
-        self.user_input
-            .update(cx, |inp, cx| inp.set_placeholder(lang.t("Username", "用户名"), cx));
-        self.pass_input.update(cx, |inp, cx| {
-            inp.set_placeholder(lang.t("Password (at least 6 chars)", "密码（至少 6 位）"), cx)
-        });
-        let name_placeholder = match self.name_dialog {
-            Some(NameDialogKind::CreateFolder) => {
-                lang.t("New cloud folder name", "输入新建云端文件夹名称")
-            }
-            _ => lang.t("e.g. Work Docs, Photos", "例如：工作文档、照片备份"),
-        };
-        self.name_dialog_input
-            .update(cx, |inp, cx| inp.set_placeholder(name_placeholder, cx));
-        self.search_input.update(cx, |inp, cx| {
-            inp.set_placeholder(lang.t("Search files...", "搜索文件名..."), cx)
-        });
-        self.rename_input.update(cx, |inp, cx| {
-            inp.set_placeholder(lang.t("Enter new name", "输入新名称"), cx)
-        });
-
+        self.pending_locale = Some(lang_to_locale(self.lang));
         self.apply_watchers();
-        cx.notify();
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme = self.theme.toggle();
-        self.config.theme = Some(self.theme.code().to_string());
+    fn toggle_theme(&mut self, current: ThemeMode) {
+        let next = current.toggle();
+        self.saved_theme = Some(next);
+        self.config.theme = Some(next.code().to_string());
         let _ = self.config.save(&self.config_dir);
-
-        let dark = self.theme.is_dark();
-        for inp in [
-            &self.server_input,
-            &self.user_input,
-            &self.pass_input,
-            &self.name_dialog_input,
-            &self.search_input,
-            &self.rename_input,
-        ] {
-            inp.update(cx, |i, cx| i.set_dark(dark, cx));
-        }
-        cx.notify();
+        self.pending_appearance = Some(next.appearance());
     }
 
     fn current_api(&self) -> Option<ApiClient> {
@@ -697,15 +1189,17 @@ impl CloudCoveApp {
         );
     }
 
-    fn submit_auth(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_auth(&mut self) {
         if self.auth_busy {
             return;
         }
-        let server_url = self.server_input.read(cx).text().trim().trim_end_matches('/').to_string();
-        let username = self.user_input.read(cx).text().trim().to_string();
-        let password = self.pass_input.read(cx).text().to_string();
+        let server_url = self.server_text.trim().trim_end_matches('/').to_string();
+        let username = self.user_text.trim().to_string();
+        let password = self.pass_text.clone();
 
-        if server_url.is_empty() || (!server_url.starts_with("http://") && !server_url.starts_with("https://")) {
+        if server_url.is_empty()
+            || (!server_url.starts_with("http://") && !server_url.starts_with("https://"))
+        {
             self.auth_error = Some(
                 self.lang
                     .t(
@@ -714,7 +1208,6 @@ impl CloudCoveApp {
                     )
                     .into(),
             );
-            cx.notify();
             return;
         }
         if username.is_empty() || password.len() < 6 {
@@ -726,85 +1219,56 @@ impl CloudCoveApp {
                     )
                     .into(),
             );
-            cx.notify();
             return;
         }
 
         self.auth_busy = true;
         self.auth_error = None;
-        cx.notify();
 
         let register_mode = self.register_mode;
         let accept_lang = self.lang.accept_language().to_string();
         let device_id = new_device_id();
         let device_name = default_device_name();
-        let rt = self.rt.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
 
-        let (tx, rx) = async_channel::bounded(1);
-        let srv = server_url.clone();
-        let usr = username.clone();
-        let dev_id = device_id.clone();
-        let dev_name = device_name.clone();
-        rt.spawn(async move {
-            let res = if register_mode {
+        self.rt.spawn(async move {
+            let result = if register_mode {
                 ApiClient::register_with_lang(
-                    &srv,
-                    &usr,
+                    &server_url,
+                    &username,
                     &password,
-                    &usr,
-                    &dev_id,
-                    &dev_name,
+                    &username,
+                    &device_id,
+                    &device_name,
                     Some(&accept_lang),
                 )
                 .await
             } else {
                 ApiClient::login_with_lang(
-                    &srv,
-                    &usr,
+                    &server_url,
+                    &username,
                     &password,
-                    &dev_id,
-                    &dev_name,
+                    &device_id,
+                    &device_name,
                     Some(&accept_lang),
                 )
                 .await
             };
-            let _ = tx.send(res).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::AuthDone {
+                    server_url,
+                    device_id,
+                    device_name,
+                    result,
+                },
+            );
         });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                app.auth_busy = false;
-                match res {
-                    Ok(auth) => {
-                        app.pass_input.update(cx, |inp, cx| inp.clear(cx));
-                        app.config.account = Some(AccountConfig {
-                            server_url,
-                            username: auth.user.username,
-                            display_name: auth.user.display_name,
-                            token: auth.token,
-                            device_id,
-                            device_name,
-                        });
-                        let _ = app.config.save(&app.config_dir);
-                        app.refresh_account_and_libs(cx);
-                        app.apply_watchers();
-                        let msg = app.lang.t("Signed in", "登录成功");
-                        app.push_toast(msg, cx);
-                    }
-                    Err(err) => {
-                        app.auth_error = Some(format!("{err:#}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    fn logout(&mut self, cx: &mut Context<Self>) {
+    fn logout(&mut self, ui: &mut Ui<'_>) {
         self.manager.stop_all();
         if let Some(api) = self.current_api() {
             self.rt.spawn(async move {
@@ -819,12 +1283,22 @@ impl CloudCoveApp {
         self.loading_libs = false;
         self.refresh_queued = None;
         self.browser = None;
-        self.name_dialog = None;
-        self.download_dialog = None;
-        cx.notify();
+        self.gc_busy = false;
+        self.loading_storage = false;
+        self.storage_detail = None;
+        self.confirm_clear_all_history = false;
+        self.confirm_clear_lib_history = None;
+        ui.close_dialog(DLG_NAME);
+        ui.close_dialog(DLG_DOWNLOAD);
+        ui.close_dialog(DLG_STORAGE);
     }
 
-    fn append_log(&mut self, library_name: impl Into<String>, message: impl Into<String>, is_error: bool) {
+    fn append_log(
+        &mut self,
+        library_name: impl Into<String>,
+        message: impl Into<String>,
+        is_error: bool,
+    ) {
         self.logs.insert(
             0,
             LogItem {
@@ -839,11 +1313,11 @@ impl CloudCoveApp {
         }
     }
 
-    fn refresh_account_and_libs(&mut self, cx: &mut Context<Self>) {
-        self.refresh_account_and_libs_inner(false, cx);
+    fn refresh_account_and_libs(&mut self) {
+        self.refresh_account_and_libs_inner(false);
     }
 
-    fn refresh_account_and_libs_inner(&mut self, silent: bool, cx: &mut Context<Self>) {
+    fn refresh_account_and_libs_inner(&mut self, silent: bool) {
         let Some(acct) = self.config.account.as_ref() else {
             return;
         };
@@ -856,241 +1330,156 @@ impl CloudCoveApp {
         }
         let token = acct.token.clone();
         self.loading_libs = true;
-        cx.notify();
 
-        let (tx, rx) = async_channel::bounded(1);
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let res = async {
+            let result = async {
                 let me = api.me().await?;
                 let libs = api.list_libraries().await?;
                 Ok::<_, anyhow::Error>((me, libs))
             }
             .await;
-            let _ = tx.send(res).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::RefreshDone {
+                    token,
+                    silent,
+                    result,
+                },
+            );
         });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                let same_session = app
-                    .config
-                    .account
-                    .as_ref()
-                    .is_some_and(|a| a.token == token);
-                if !same_session {
-                    return;
-                }
-                app.loading_libs = false;
-                match res {
-                    Ok((me, libs)) => {
-                        app.me = Some(me);
-                        if let Some(browser) = app.browser.as_mut()
-                            && let Some(updated) = libs.iter().find(|l| l.id == browser.library.id)
-                        {
-                            browser.library = updated.clone();
-                        }
-                        app.libraries = libs;
-                    }
-                    Err(err) => {
-                        if !silent {
-                            let msg = match app.lang {
-                                Lang::En => format!("Refresh failed: {err:#}"),
-                                Lang::Zh => format!("刷新失败：{err:#}"),
-                            };
-                            app.push_toast(msg, cx);
-                        }
-                    }
-                }
-                if let Some(next_silent) = app.refresh_queued.take() {
-                    app.refresh_account_and_libs_inner(next_silent, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    fn open_name_dialog(
-        &mut self,
-        kind: NameDialogKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let lang = self.lang;
-        let placeholder = match kind {
-            NameDialogKind::CreateLibrary => {
-                lang.t("e.g. Work Docs, Photos", "例如：工作文档、照片备份")
-            }
-            NameDialogKind::CreateFolder => {
-                lang.t("New cloud folder name", "输入新建云端文件夹名称")
-            }
-        };
-        self.name_dialog_input.update(cx, |inp, cx| {
-            inp.clear(cx);
-            inp.set_placeholder(placeholder, cx);
-        });
-        self.name_dialog = Some(kind);
-        let focus = self.name_dialog_input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        cx.notify();
+    fn open_name_dialog(&mut self, kind: NameDialogKind) {
+        self.name_dialog_kind = kind;
+        self.name_dialog_text.clear();
+        self.open_name_dialog_next = true;
     }
 
-    fn submit_name_dialog(&mut self, cx: &mut Context<Self>) {
-        match self.name_dialog {
-            Some(NameDialogKind::CreateLibrary) => self.create_library(cx),
-            Some(NameDialogKind::CreateFolder) => self.create_remote_folder(cx),
-            None => {}
+    fn submit_name_dialog(&mut self, ui: &mut Ui<'_>) {
+        match self.name_dialog_kind {
+            NameDialogKind::CreateLibrary => self.create_library(ui),
+            NameDialogKind::CreateFolder => self.create_remote_folder(ui),
         }
     }
 
-    fn create_library(&mut self, cx: &mut Context<Self>) {
-        let name = self.name_dialog_input.read(cx).text().trim().to_string();
+    fn create_library(&mut self, ui: &mut Ui<'_>) {
+        let name = self.name_dialog_text.trim().to_string();
         if name.is_empty() {
-            let msg = self.lang.t("Please enter a library name", "请输入资料库名称");
-            self.push_toast(msg, cx);
+            self.push_toast(
+                self.lang.t("Please enter a library name", "请输入资料库名称"),
+                ToastKind::Danger,
+            );
             return;
         }
         if !valid_name(&name) {
-            let msg = self.lang.t(
-                "Invalid library name (cannot contain / \\ or illegal characters)",
-                "资料库名称不合法（不能包含 / \\ 等非法字符）",
+            self.push_toast(
+                self.lang.t(
+                    "Invalid library name (cannot contain / \\ or illegal characters)",
+                    "资料库名称不合法（不能包含 / \\ 等非法字符）",
+                ),
+                ToastKind::Danger,
             );
-            self.push_toast(msg, cx);
             return;
         }
         let Some(api) = self.current_api() else {
             return;
         };
-        self.name_dialog = None;
-        self.name_dialog_input.update(cx, |inp, cx| inp.clear(cx));
-        cx.notify();
+        ui.close_dialog(DLG_NAME);
+        self.name_dialog_text.clear();
 
-        let (tx, rx) = async_channel::bounded(1);
-        let n = name.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(api.create_library(&n).await).await;
+            let result = api.create_library(&name).await;
+            send_event(&tx, &waker, UiEvent::CreateLibraryDone { name, result });
         });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(lib) => {
-                    app.libraries.push(lib);
-                    let msg = match app.lang {
-                        Lang::En => format!("Created library \"{name}\""),
-                        Lang::Zh => format!("已创建资料库「{name}」"),
-                    };
-                    app.push_toast(msg, cx);
-                    cx.notify();
-                }
-                Err(err) => {
-                    let msg = match app.lang {
-                        Lang::En => format!("Create failed: {err:#}"),
-                        Lang::Zh => format!("创建失败：{err:#}"),
-                    };
-                    app.push_toast(msg, cx);
-                }
-            });
-        })
-        .detach();
     }
 
-    fn pick_folder_for_library(&mut self, lib: LibraryInfo, cx: &mut Context<Self>) {
-        let prompt_text = match self.lang {
+    fn start_pick_folder_for_library(&mut self, lib: LibraryInfo, ui: &mut Ui<'_>) {
+        let title = match self.lang {
             Lang::En => format!("Choose a local sync folder for \"{}\"", lib.name),
             Lang::Zh => format!("选择「{}」的本地同步文件夹", lib.name),
         };
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(prompt_text.into()),
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = prompt.await else {
-                return;
-            };
-            let Some(local_dir) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                // Remove previous binding for this library if any.
-                app.config.bindings.retain(|b| b.library_id != lib.id);
-                app.config.bindings.push(SyncBinding {
-                    library_id: lib.id.clone(),
-                    library_name: lib.name.clone(),
-                    local_dir: local_dir.clone(),
-                    mode: SyncMode::Bidirectional,
-                    paused: false,
-                });
-                let _ = app.config.save(&app.config_dir);
-                app.apply_watchers();
-                let msg = match app.lang {
-                    Lang::En => format!(
-                        "Linked \"{}\" → {}, starting auto-sync",
-                        lib.name,
-                        local_dir.display()
-                    ),
-                    Lang::Zh => format!(
-                        "已绑定「{}」→ {}，开始自动同步",
-                        lib.name,
-                        local_dir.display()
-                    ),
-                };
-                app.push_toast(msg, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.pending_bind_lib = Some(lib);
+        ui.show_file_dialog(FD_BIND_FOLDER, FileDialog::open_folder().title(title));
     }
 
-    fn toggle_binding_pause(&mut self, lib_id: &str, cx: &mut Context<Self>) {
+    fn bind_library_to_dir(&mut self, lib: LibraryInfo, local_dir: PathBuf) {
+        self.config.bindings.retain(|b| b.library_id != lib.id);
+        self.config.bindings.push(SyncBinding {
+            library_id: lib.id.clone(),
+            library_name: lib.name.clone(),
+            local_dir: local_dir.clone(),
+            mode: SyncMode::Bidirectional,
+            paused: false,
+        });
+        let _ = self.config.save(&self.config_dir);
+        self.apply_watchers();
+        let msg = match self.lang {
+            Lang::En => format!(
+                "Linked \"{}\" → {}, starting auto-sync",
+                lib.name,
+                local_dir.display()
+            ),
+            Lang::Zh => format!(
+                "已绑定「{}」→ {}，开始自动同步",
+                lib.name,
+                local_dir.display()
+            ),
+        };
+        self.push_toast(msg, ToastKind::Success);
+    }
+
+    fn toggle_binding_pause(&mut self, lib_id: &str) {
         if let Some(b) = self.config.bindings.iter_mut().find(|b| b.library_id == lib_id) {
             b.paused = !b.paused;
             let _ = self.config.save(&self.config_dir);
             self.apply_watchers();
-            cx.notify();
         }
     }
 
-    fn unbind_library(&mut self, lib_id: &str, cx: &mut Context<Self>) {
+    fn unbind_library(&mut self, lib_id: &str) {
         self.config.bindings.retain(|b| b.library_id != lib_id);
         SyncState::remove(&self.config_dir, lib_id);
         self.statuses.remove(lib_id);
         let _ = self.config.save(&self.config_dir);
         self.apply_watchers();
-        let msg = self.lang.t(
-            "Unlinked local sync folder (both local and cloud files are preserved)",
-            "已解除本地同步绑定（本地与云端文件均已保留）",
+        self.push_toast(
+            self.lang.t(
+                "Unlinked local sync folder (both local and cloud files are preserved)",
+                "已解除本地同步绑定（本地与云端文件均已保留）",
+            ),
+            ToastKind::Normal,
         );
-        self.push_toast(msg, cx);
-        cx.notify();
     }
 
-    fn toggle_global_pause(&mut self, cx: &mut Context<Self>) {
-        self.global_paused = !self.global_paused;
+    fn set_global_auto_sync(&mut self, enabled: bool) {
+        let paused = !enabled;
+        if self.global_paused == paused {
+            return;
+        }
+        self.global_paused = paused;
         self.apply_watchers();
         let msg = if self.global_paused {
             self.lang.t("Auto-sync paused globally", "已全局暂停自动同步")
         } else {
             self.lang.t("Auto-sync resumed", "已恢复自动同步")
         };
-        self.push_toast(msg, cx);
-        cx.notify();
+        self.push_toast(msg, ToastKind::Normal);
     }
 
-    fn sync_all_linked(&mut self, cx: &mut Context<Self>) {
+    fn sync_all_linked(&mut self) {
         if self.config.bindings.is_empty() {
-            let msg = self.lang.t(
-                "No linked libraries to sync",
-                "暂无已绑定本地目录的资料库",
+            self.push_toast(
+                self.lang.t(
+                    "No linked libraries to sync",
+                    "暂无已绑定本地目录的资料库",
+                ),
+                ToastKind::Normal,
             );
-            self.push_toast(msg, cx);
             return;
         }
         let mut resumed_any = false;
@@ -1103,23 +1492,24 @@ impl CloudCoveApp {
         if resumed_any {
             let _ = self.config.save(&self.config_dir);
             self.apply_watchers();
-            cx.notify();
         } else {
             self.manager.trigger_all();
         }
-        let msg = self.lang.t(
-            "Triggered sync for all linked libraries",
-            "已触发全部已绑定资料库同步",
+        self.push_toast(
+            self.lang.t(
+                "Triggered sync for all linked libraries",
+                "已触发全部已绑定资料库同步",
+            ),
+            ToastKind::Normal,
         );
-        self.push_toast(msg, cx);
     }
 
     // ---- Cloud file browser actions ----
 
-    fn open_cloud_browser(&mut self, lib: LibraryInfo, cx: &mut Context<Self>) {
-        self.name_dialog = None;
-        self.search_input.update(cx, |inp, cx| inp.clear(cx));
-        self.rename_input.update(cx, |inp, cx| inp.clear(cx));
+    fn open_cloud_browser(&mut self, lib: LibraryInfo, ui: &mut Ui<'_>) {
+        ui.close_dialog(DLG_NAME);
+        self.search_text.clear();
+        self.rename_text.clear();
         self.browser = Some(CloudBrowserState {
             library: lib,
             path: String::new(),
@@ -1133,18 +1523,17 @@ impl CloudCoveApp {
             confirm_delete: None,
             last_downloaded_path: None,
         });
-        self.refresh_browser_dir(cx);
+        self.refresh_browser_dir();
     }
 
-    fn close_cloud_browser(&mut self, cx: &mut Context<Self>) {
+    fn close_cloud_browser(&mut self, ui: &mut Ui<'_>) {
         self.browser = None;
-        self.name_dialog = None;
-        self.search_input.update(cx, |inp, cx| inp.clear(cx));
-        self.refresh_account_and_libs(cx);
-        cx.notify();
+        ui.close_dialog(DLG_NAME);
+        self.search_text.clear();
+        self.refresh_account_and_libs();
     }
 
-    fn navigate_browser_path(&mut self, path: String, cx: &mut Context<Self>) {
+    fn navigate_browser_path(&mut self, path: String) {
         if let Some(browser) = self.browser.as_mut() {
             browser.path = path;
             browser.search_query = None;
@@ -1153,12 +1542,12 @@ impl CloudCoveApp {
             browser.confirm_delete = None;
             browser.error = None;
         }
-        self.search_input.update(cx, |inp, cx| inp.clear(cx));
-        self.refresh_browser_dir(cx);
+        self.search_text.clear();
+        self.refresh_browser_dir();
     }
 
-    fn submit_browser_search(&mut self, cx: &mut Context<Self>) {
-        let q = self.search_input.read(cx).text().trim().to_string();
+    fn submit_browser_search(&mut self) {
+        let q = self.search_text.trim().to_string();
         if let Some(browser) = self.browser.as_mut() {
             browser.search_query = if q.is_empty() { None } else { Some(q) };
             browser.search_truncated = false;
@@ -1166,11 +1555,11 @@ impl CloudCoveApp {
             browser.confirm_delete = None;
             browser.error = None;
         }
-        self.refresh_browser_dir(cx);
+        self.refresh_browser_dir();
     }
 
-    fn clear_browser_search(&mut self, cx: &mut Context<Self>) {
-        self.search_input.update(cx, |inp, cx| inp.clear(cx));
+    fn clear_browser_search(&mut self) {
+        self.search_text.clear();
         if let Some(browser) = self.browser.as_mut() {
             browser.search_query = None;
             browser.search_truncated = false;
@@ -1178,10 +1567,10 @@ impl CloudCoveApp {
             browser.confirm_delete = None;
             browser.error = None;
         }
-        self.refresh_browser_dir(cx);
+        self.refresh_browser_dir();
     }
 
-    fn refresh_browser_dir(&mut self, cx: &mut Context<Self>) {
+    fn refresh_browser_dir(&mut self) {
         let Some(api) = self.current_api() else {
             return;
         };
@@ -1193,24 +1582,21 @@ impl CloudCoveApp {
         let req_query = browser.search_query.clone();
         browser.loading = true;
         browser.error = None;
-        cx.notify();
 
-        let (tx, rx) = async_channel::bounded::<anyhow::Result<(Vec<SearchItem>, bool)>>(1);
-        let lid = lib_id.clone();
-        let p = req_path.clone();
-        let q = req_query.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let res = match q {
+            let result = match &req_query {
                 Some(query) => api
-                    .search_entries(&lid, &p, &query, 200)
+                    .search_entries(&lib_id, &req_path, query, 200)
                     .await
                     .map(|r| (r.items, r.truncated)),
-                None => api.list_dir(&lid, &p).await.map(|r| {
+                None => api.list_dir(&lib_id, &req_path).await.map(|r| {
                     let items = r
                         .items
                         .into_iter()
                         .map(|it| SearchItem {
-                            path: join_remote_path(&p, &it.name),
+                            path: join_remote_path(&req_path, &it.name),
                             name: it.name,
                             kind: it.kind,
                             sha: it.sha,
@@ -1222,60 +1608,36 @@ impl CloudCoveApp {
                     (items, false)
                 }),
             };
-            let _ = tx.send(res).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::BrowserLoaded {
+                    lib_id,
+                    path: req_path,
+                    query: req_query,
+                    result,
+                },
+            );
         });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                let Some(browser) = app.browser.as_mut() else {
-                    return;
-                };
-                if browser.library.id != lib_id
-                    || browser.path != req_path
-                    || browser.search_query != req_query
-                {
-                    return;
-                }
-                browser.loading = false;
-                match res {
-                    Ok((mut items, truncated)) => {
-                        items.sort_by(|a, b| {
-                            let dir_ord = (b.kind == ItemKind::Dir).cmp(&(a.kind == ItemKind::Dir));
-                            dir_ord.then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
-                        });
-                        browser.items = items;
-                        browser.search_truncated = truncated;
-                    }
-                    Err(err) => {
-                        let lang = app.lang;
-                        browser.error = Some(match lang {
-                            Lang::En => format!("Failed to load cloud files: {err:#}"),
-                            Lang::Zh => format!("加载云端文件失败：{err:#}"),
-                        });
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    fn create_remote_folder(&mut self, cx: &mut Context<Self>) {
-        let name = self.name_dialog_input.read(cx).text().trim().to_string();
+    fn create_remote_folder(&mut self, ui: &mut Ui<'_>) {
+        let name = self.name_dialog_text.trim().to_string();
         if name.is_empty() {
-            let msg = self.lang.t("Please enter a folder name", "请输入文件夹名称");
-            self.push_toast(msg, cx);
+            self.push_toast(
+                self.lang.t("Please enter a folder name", "请输入文件夹名称"),
+                ToastKind::Danger,
+            );
             return;
         }
         if !valid_name(&name) {
-            let msg = self.lang.t(
-                "Invalid folder name (cannot contain / \\ or illegal characters)",
-                "文件夹名称不合法（不能包含 / \\ 等非法字符）",
+            self.push_toast(
+                self.lang.t(
+                    "Invalid folder name (cannot contain / \\ or illegal characters)",
+                    "文件夹名称不合法（不能包含 / \\ 等非法字符）",
+                ),
+                ToastKind::Danger,
             );
-            self.push_toast(msg, cx);
             return;
         }
         let Some(api) = self.current_api() else {
@@ -1286,11 +1648,13 @@ impl CloudCoveApp {
             return;
         };
         if browser.busy_text.is_some() {
-            let msg = lang.t(
-                "A transfer is in progress, please wait",
-                "当前有传输任务进行中，请稍候",
+            self.push_toast(
+                lang.t(
+                    "A transfer is in progress, please wait",
+                    "当前有传输任务进行中，请稍候",
+                ),
+                ToastKind::Normal,
             );
-            self.push_toast(msg, cx);
             return;
         }
         let lib_id = browser.library.id.clone();
@@ -1300,91 +1664,52 @@ impl CloudCoveApp {
             Lang::En => format!("Creating folder \"{name}\"..."),
             Lang::Zh => format!("正在新建文件夹「{name}」..."),
         });
-        self.name_dialog = None;
-        self.name_dialog_input.update(cx, |inp, cx| inp.clear(cx));
-        cx.notify();
+        ui.close_dialog(DLG_NAME);
+        self.name_dialog_text.clear();
 
-        let (tx, rx) = async_channel::bounded(1);
-        let t = target.clone();
-        let lib_id_bg = lib_id.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(api.create_dir(&lib_id_bg, &t, false).await).await;
+            let result = api.create_dir(&lib_id, &target, false).await.map(|_| ());
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::CreateFolderDone {
+                    lib_id,
+                    lib_name,
+                    name,
+                    target,
+                    result,
+                },
+            );
         });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                if let Some(b) = app.browser.as_mut() {
-                    b.busy_text = None;
-                }
-                match res {
-                    Ok(_) => {
-                        let (log_msg, toast_msg) = match app.lang {
-                            Lang::En => (
-                                format!("Created cloud folder: {target}"),
-                                format!("Created folder \"{name}\""),
-                            ),
-                            Lang::Zh => (
-                                format!("新建云端文件夹：{target}"),
-                                format!("已新建文件夹「{name}」"),
-                            ),
-                        };
-                        app.append_log(&lib_name, log_msg, false);
-                        app.push_toast(toast_msg, cx);
-                        app.refresh_browser_dir(cx);
-                        app.manager.trigger_now(&lib_id);
-                    }
-                    Err(err) => {
-                        let msg = match app.lang {
-                            Lang::En => format!("Failed to create folder: {err:#}"),
-                            Lang::Zh => format!("新建文件夹失败：{err:#}"),
-                        };
-                        app.append_log(&lib_name, msg.clone(), true);
-                        app.push_toast(msg, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    fn start_rename(
-        &mut self,
-        full_path: String,
-        current_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_rename(&mut self, full_path: String, current_name: String) {
         if let Some(browser) = self.browser.as_mut() {
             browser.renaming_path = Some(full_path);
             browser.confirm_delete = None;
         }
-        self.rename_input
-            .update(cx, |inp, cx| inp.set_text(current_name, cx));
-        let focus = self.rename_input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        cx.notify();
+        self.rename_text = current_name;
     }
 
-    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+    fn cancel_rename(&mut self) {
         if let Some(browser) = self.browser.as_mut() {
             browser.renaming_path = None;
         }
-        self.rename_input.update(cx, |inp, cx| inp.clear(cx));
-        cx.notify();
+        self.rename_text.clear();
     }
 
-    fn submit_rename(&mut self, cx: &mut Context<Self>) {
-        let new_name = self.rename_input.read(cx).text().trim().to_string();
+    fn submit_rename(&mut self) {
+        let new_name = self.rename_text.trim().to_string();
         if !valid_name(&new_name) {
-            let msg = self.lang.t(
-                "Invalid name (cannot be empty or contain / \\ or illegal characters)",
-                "名称不合法（不能为空，不能包含 / \\ 等非法字符）",
+            self.push_toast(
+                self.lang.t(
+                    "Invalid name (cannot be empty or contain / \\ or illegal characters)",
+                    "名称不合法（不能为空，不能包含 / \\ 等非法字符）",
+                ),
+                ToastKind::Danger,
             );
-            self.push_toast(msg, cx);
             return;
         }
         let Some(api) = self.current_api() else {
@@ -1401,7 +1726,6 @@ impl CloudCoveApp {
         let to_path = join_remote_path(&parent, &new_name);
         if to_path == from_path {
             browser.renaming_path = None;
-            cx.notify();
             return;
         }
         let lib_id = browser.library.id.clone();
@@ -1410,61 +1734,30 @@ impl CloudCoveApp {
             Lang::En => format!("Renaming to \"{new_name}\"..."),
             Lang::Zh => format!("正在重命名为「{new_name}」..."),
         });
-        cx.notify();
 
-        let (tx, rx) = async_channel::bounded(1);
-        let f = from_path.clone();
-        let t = to_path.clone();
-        let lib_id_bg = lib_id.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(api.rename_entry(&lib_id_bg, &f, &t, false).await).await;
+            let result = api
+                .rename_entry(&lib_id, &from_path, &to_path, false)
+                .await
+                .map(|_| ());
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::RenameDone {
+                    lib_id,
+                    lib_name,
+                    from_path,
+                    to_path,
+                    new_name,
+                    result,
+                },
+            );
         });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                if let Some(b) = app.browser.as_mut() {
-                    b.busy_text = None;
-                    if res.is_ok() {
-                        b.renaming_path = None;
-                    }
-                }
-                match res {
-                    Ok(_) => {
-                        app.rename_input.update(cx, |inp, cx| inp.clear(cx));
-                        let (log_msg, toast_msg) = match app.lang {
-                            Lang::En => (
-                                format!("Renamed: {from_path} → {to_path}"),
-                                format!("Renamed to \"{new_name}\""),
-                            ),
-                            Lang::Zh => (
-                                format!("重命名：{from_path} → {to_path}"),
-                                format!("已重命名为「{new_name}」"),
-                            ),
-                        };
-                        app.append_log(&lib_name, log_msg, false);
-                        app.push_toast(toast_msg, cx);
-                        app.refresh_browser_dir(cx);
-                        app.manager.trigger_now(&lib_id);
-                    }
-                    Err(err) => {
-                        let msg = match app.lang {
-                            Lang::En => format!("Rename failed: {err:#}"),
-                            Lang::Zh => format!("重命名失败：{err:#}"),
-                        };
-                        app.append_log(&lib_name, msg.clone(), true);
-                        app.push_toast(msg, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    fn execute_delete_entry(&mut self, full_path: String, name: String, cx: &mut Context<Self>) {
+    fn execute_delete_entry(&mut self, full_path: String, name: String) {
         let Some(api) = self.current_api() else {
             return;
         };
@@ -1473,11 +1766,13 @@ impl CloudCoveApp {
             return;
         };
         if browser.busy_text.is_some() {
-            let msg = lang.t(
-                "A transfer is in progress, please wait",
-                "当前有传输任务进行中，请稍候",
+            self.push_toast(
+                lang.t(
+                    "A transfer is in progress, please wait",
+                    "当前有传输任务进行中，请稍候",
+                ),
+                ToastKind::Normal,
             );
-            self.push_toast(msg, cx);
             return;
         }
         let lib_id = browser.library.id.clone();
@@ -1487,109 +1782,26 @@ impl CloudCoveApp {
             Lang::En => format!("Deleting \"{name}\"..."),
             Lang::Zh => format!("正在删除「{name}」..."),
         });
-        cx.notify();
 
-        let (tx, rx) = async_channel::bounded(1);
-        let target = full_path.clone();
-        let lib_id_bg = lib_id.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let _ = tx.send(api.delete_entry(&lib_id_bg, &target).await).await;
+            let result = api.delete_entry(&lib_id, &full_path).await.map(|_| ());
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::DeleteDone {
+                    lib_id,
+                    lib_name,
+                    full_path,
+                    name,
+                    result,
+                },
+            );
         });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                if let Some(b) = app.browser.as_mut() {
-                    b.busy_text = None;
-                }
-                match res {
-                    Ok(_) => {
-                        let (log_msg, toast_msg) = match app.lang {
-                            Lang::En => (
-                                format!("Deleted remote: {full_path}"),
-                                format!("Deleted \"{name}\""),
-                            ),
-                            Lang::Zh => (
-                                format!("已删除云端：{full_path}"),
-                                format!("已删除「{name}」"),
-                            ),
-                        };
-                        app.append_log(&lib_name, log_msg, false);
-                        app.push_toast(toast_msg, cx);
-                        app.refresh_browser_dir(cx);
-                        app.refresh_account_and_libs(cx);
-                        app.manager.trigger_now(&lib_id);
-                    }
-                    Err(err) => {
-                        let msg = match app.lang {
-                            Lang::En => format!("Delete failed: {err:#}"),
-                            Lang::Zh => format!("删除失败：{err:#}"),
-                        };
-                        app.append_log(&lib_name, msg.clone(), true);
-                        app.push_toast(msg, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    fn pick_and_upload_files(&mut self, cx: &mut Context<Self>) {
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(
-                self.lang
-                    .t(
-                        "Choose files to upload to the current cloud folder",
-                        "选择要上传到当前云端文件夹的文件",
-                    )
-                    .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = prompt.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |app, cx| app.upload_local_paths(paths, cx));
-        })
-        .detach();
-    }
-
-    fn pick_and_upload_folder(&mut self, cx: &mut Context<Self>) {
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(
-                self.lang
-                    .t(
-                        "Choose a local folder to upload to the current cloud location",
-                        "选择要上传到当前云端位置的本地文件夹",
-                    )
-                    .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = prompt.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |app, cx| app.upload_local_paths(paths, cx));
-        })
-        .detach();
-    }
-
-    fn upload_local_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn upload_local_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
@@ -1601,11 +1813,13 @@ impl CloudCoveApp {
             return;
         };
         if browser.busy_text.is_some() {
-            let msg = lang.t(
-                "An upload or download is already in progress, please wait",
-                "当前已有上传或下载任务进行中，请等待完成",
+            self.push_toast(
+                lang.t(
+                    "An upload or download is already in progress, please wait",
+                    "当前已有上传或下载任务进行中，请等待完成",
+                ),
+                ToastKind::Normal,
             );
-            self.push_toast(msg, cx);
             return;
         }
         let lib_id = browser.library.id.clone();
@@ -1615,18 +1829,11 @@ impl CloudCoveApp {
             Lang::En => format!("Preparing to upload {} item(s)...", paths.len()),
             Lang::Zh => format!("准备上传 {} 项...", paths.len()),
         });
-        cx.notify();
 
-        enum UploadMsg {
-            Progress(String),
-            Done(anyhow::Result<usize>),
-        }
-        let (tx, rx) = async_channel::unbounded::<UploadMsg>();
-        let tx_bg = tx.clone();
-        let remote_dir_bg = remote_dir.clone();
-        let lib_id_bg = lib_id.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let res: anyhow::Result<usize> = async {
+            let result: anyhow::Result<usize> = async {
                 let mut total_files = 0usize;
                 let count = paths.len();
                 for (idx, local_path) in paths.into_iter().enumerate() {
@@ -1636,211 +1843,141 @@ impl CloudCoveApp {
                     if !valid_name(name) {
                         continue;
                     }
-                    let target = join_remote_path(&remote_dir_bg, name);
+                    let target = join_remote_path(&remote_dir, name);
                     if local_path.is_dir() {
-                        let _ = tx_bg
-                            .send(UploadMsg::Progress(match lang {
-                                Lang::En => format!(
-                                    "Uploading folder {name} ({}/{count})...",
-                                    idx + 1
-                                ),
-                                Lang::Zh => format!(
-                                    "正在上传文件夹 {name} ({}/{count})...",
-                                    idx + 1
-                                ),
-                            }))
-                            .await;
+                        send_event(
+                            &tx,
+                            &waker,
+                            UiEvent::UploadProgress(match lang {
+                                Lang::En => {
+                                    format!("Uploading folder {name} ({}/{count})...", idx + 1)
+                                }
+                                Lang::Zh => {
+                                    format!("正在上传文件夹 {name} ({}/{count})...", idx + 1)
+                                }
+                            }),
+                        );
+                        let tx_cb = tx.clone();
+                        let waker_cb = waker.clone();
                         let n = api
-                            .upload_dir(&lib_id_bg, &target, &local_path, |rel| {
-                                let _ = tx_bg.try_send(UploadMsg::Progress(match lang {
-                                    Lang::En => format!("Uploading {rel}..."),
-                                    Lang::Zh => format!("正在上传 {rel}..."),
-                                }));
+                            .upload_dir(&lib_id, &target, &local_path, |rel| {
+                                send_event(
+                                    &tx_cb,
+                                    &waker_cb,
+                                    UiEvent::UploadProgress(match lang {
+                                        Lang::En => format!("Uploading {rel}..."),
+                                        Lang::Zh => format!("正在上传 {rel}..."),
+                                    }),
+                                );
                             })
                             .await?;
                         total_files += n;
                     } else if local_path.is_file() {
-                        let _ = tx_bg
-                            .send(UploadMsg::Progress(match lang {
+                        send_event(
+                            &tx,
+                            &waker,
+                            UiEvent::UploadProgress(match lang {
                                 Lang::En => format!("Uploading {name} ({}/{count})...", idx + 1),
                                 Lang::Zh => format!("正在上传 {name} ({}/{count})...", idx + 1),
-                            }))
-                            .await;
-                        api.upload_file(&lib_id_bg, &target, &local_path, true).await?;
+                            }),
+                        );
+                        api.upload_file(&lib_id, &target, &local_path, true).await?;
                         total_files += 1;
                     }
                 }
                 Ok(total_files)
             }
             .await;
-            let _ = tx.send(UploadMsg::Done(res)).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::UploadDone {
+                    lib_id,
+                    lib_name,
+                    remote_dir,
+                    result,
+                },
+            );
         });
-
-        cx.spawn(async move |this, cx| {
-            while let Ok(msg) = rx.recv().await {
-                let should_break = matches!(msg, UploadMsg::Done(_));
-                let _ = this.update(cx, |app, cx| {
-                    match msg {
-                        UploadMsg::Progress(text) => {
-                            if let Some(b) = app.browser.as_mut() {
-                                b.busy_text = Some(text);
-                            }
-                        }
-                        UploadMsg::Done(res) => {
-                            if let Some(b) = app.browser.as_mut() {
-                                b.busy_text = None;
-                            }
-                            match res {
-                                Ok(n) => {
-                                    let dest_label = if remote_dir.is_empty() {
-                                        app.lang.t("root", "根目录").to_string()
-                                    } else {
-                                        remote_dir.clone()
-                                    };
-                                    let (log_msg, toast_msg) = match app.lang {
-                                        Lang::En => (
-                                            format!("Uploaded {n} file(s) → {dest_label}"),
-                                            format!("Upload complete ({n} file(s))"),
-                                        ),
-                                        Lang::Zh => (
-                                            format!("上传完成：共 {n} 个文件 → {dest_label}"),
-                                            format!("上传完成（共 {n} 个文件）"),
-                                        ),
-                                    };
-                                    app.append_log(&lib_name, log_msg, false);
-                                    app.push_toast(toast_msg, cx);
-                                    app.refresh_browser_dir(cx);
-                                    app.refresh_account_and_libs(cx);
-                                    app.manager.trigger_now(&lib_id);
-                                }
-                                Err(err) => {
-                                    let text = match app.lang {
-                                        Lang::En => format!("Upload failed: {err:#}"),
-                                        Lang::Zh => format!("上传失败：{err:#}"),
-                                    };
-                                    app.append_log(&lib_name, text.clone(), true);
-                                    app.push_toast(text, cx);
-                                }
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-                if should_break {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     // ---- Download directory dialog & download actions ----
 
-    fn request_download(&mut self, target: DownloadTarget, cx: &mut Context<Self>) {
+    fn request_download(&mut self, target: DownloadTarget) {
         if let Some(b) = self.browser.as_ref()
             && b.busy_text.is_some()
         {
-            let msg = self.lang.t(
-                "An upload or download is already in progress, please wait",
-                "当前已有上传或下载任务进行中，请等待完成",
+            self.push_toast(
+                self.lang.t(
+                    "An upload or download is already in progress, please wait",
+                    "当前已有上传或下载任务进行中，请等待完成",
+                ),
+                ToastKind::Normal,
             );
-            self.push_toast(msg, cx);
             return;
         }
         if let Some(dir) = self.config.download_dir.clone() {
-            self.start_download_into(target, dir, cx);
+            self.start_download_into(target, dir);
         } else {
-            self.download_dialog = Some(DownloadDialogState {
+            self.download_dialog = DownloadDialogState {
                 target: Some(target),
                 chosen_dir: fallback_download_dir(),
                 remember_default: false,
-            });
-            cx.notify();
+            };
+            self.open_download_dialog_next = true;
         }
     }
 
-    fn open_download_dir_settings(&mut self, cx: &mut Context<Self>) {
+    fn open_download_dir_settings(&mut self) {
         let initial_dir = self
             .config
             .download_dir
             .clone()
             .unwrap_or_else(fallback_download_dir);
-        self.download_dialog = Some(DownloadDialogState {
+        self.download_dialog = DownloadDialogState {
             target: None,
             chosen_dir: initial_dir,
             remember_default: true,
-        });
-        cx.notify();
-    }
-
-    fn pick_dialog_download_dir(&mut self, cx: &mut Context<Self>) {
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(
-                self.lang
-                    .t("Choose local download folder", "选择本地下载保存文件夹")
-                    .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = prompt.await else {
-                return;
-            };
-            let Some(dir) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                if let Some(dlg) = app.download_dialog.as_mut() {
-                    dlg.chosen_dir = dir;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn confirm_download_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(dlg) = self.download_dialog.take() else {
-            return;
         };
+        self.open_download_dialog_next = true;
+    }
+
+    fn confirm_download_dialog(&mut self, ui: &mut Ui<'_>) {
+        let dlg = self.download_dialog.clone();
+        ui.close_dialog(DLG_DOWNLOAD);
         if dlg.remember_default || dlg.target.is_none() {
             self.config.download_dir = Some(dlg.chosen_dir.clone());
             let _ = self.config.save(&self.config_dir);
             if dlg.target.is_none() {
                 let msg = match self.lang {
-                    Lang::En => format!("Default download folder set to {}", dlg.chosen_dir.display()),
+                    Lang::En => {
+                        format!("Default download folder set to {}", dlg.chosen_dir.display())
+                    }
                     Lang::Zh => format!("已将默认下载目录设为 {}", dlg.chosen_dir.display()),
                 };
-                self.push_toast(msg, cx);
-                cx.notify();
+                self.push_toast(msg, ToastKind::Success);
                 return;
             }
         }
         if let Some(target) = dlg.target {
-            self.start_download_into(target, dlg.chosen_dir, cx);
+            self.start_download_into(target, dlg.chosen_dir);
         }
     }
 
-    fn clear_default_download_dir(&mut self, cx: &mut Context<Self>) {
+    fn clear_default_download_dir(&mut self, ui: &mut Ui<'_>) {
         self.config.download_dir = None;
         let _ = self.config.save(&self.config_dir);
-        self.download_dialog = None;
-        let msg = self.lang.t(
-            "Reset to ask for save location on every download",
-            "已恢复为每次下载时询问保存位置",
+        ui.close_dialog(DLG_DOWNLOAD);
+        self.push_toast(
+            self.lang.t(
+                "Reset to ask for save location on every download",
+                "已恢复为每次下载时询问保存位置",
+            ),
+            ToastKind::Normal,
         );
-        self.push_toast(msg, cx);
-        cx.notify();
     }
 
-    fn start_download_into(
-        &mut self,
-        target: DownloadTarget,
-        dest_dir: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_download_into(&mut self, target: DownloadTarget, dest_dir: PathBuf) {
         let Some(api) = self.current_api() else {
             return;
         };
@@ -1852,17 +1989,11 @@ impl CloudCoveApp {
                 Lang::Zh => format!("正在下载「{label_name}」..."),
             });
         }
-        cx.notify();
 
-        enum DlMsg {
-            Progress(String),
-            Done(anyhow::Result<(String, PathBuf, String)>),
-        }
-        let (tx, rx) = async_channel::unbounded::<DlMsg>();
-        let tx_bg = tx.clone();
-
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let res: anyhow::Result<(String, PathBuf, String)> = async {
+            let result: anyhow::Result<(String, PathBuf, String)> = async {
                 match target {
                     DownloadTarget::File {
                         library_id,
@@ -1895,12 +2026,18 @@ impl CloudCoveApp {
                         name,
                     } => {
                         let save_dir = unique_local_path(&dest_dir, &name);
+                        let tx_cb = tx.clone();
+                        let waker_cb = waker.clone();
                         let count = api
                             .download_dir_to(&library_id, &remote_path, &save_dir, |rel| {
-                                let _ = tx_bg.try_send(DlMsg::Progress(match lang {
-                                    Lang::En => format!("Downloading {rel}..."),
-                                    Lang::Zh => format!("正在下载 {rel}..."),
-                                }));
+                                send_event(
+                                    &tx_cb,
+                                    &waker_cb,
+                                    UiEvent::DownloadProgress(match lang {
+                                        Lang::En => format!("Downloading {rel}..."),
+                                        Lang::Zh => format!("正在下载 {rel}..."),
+                                    }),
+                                );
                             })
                             .await?;
                         let summary = match lang {
@@ -1918,242 +2055,245 @@ impl CloudCoveApp {
                 }
             }
             .await;
-            let _ = tx.send(DlMsg::Done(res)).await;
+            send_event(&tx, &waker, UiEvent::DownloadDone { label_name, result });
         });
+    }
 
-        cx.spawn(async move |this, cx| {
-            while let Ok(msg) = rx.recv().await {
-                let should_break = matches!(msg, DlMsg::Done(_));
-                let _ = this.update(cx, |app, cx| {
-                    match msg {
-                        DlMsg::Progress(text) => {
-                            if let Some(b) = app.browser.as_mut() {
-                                b.busy_text = Some(text);
-                            }
-                        }
-                        DlMsg::Done(res) => {
-                            if let Some(b) = app.browser.as_mut() {
-                                b.busy_text = None;
-                            }
-                            match res {
-                                Ok((lib_name, saved_path, summary)) => {
-                                    if let Some(b) = app.browser.as_mut() {
-                                        b.last_downloaded_path = Some(saved_path);
-                                    }
-                                    app.append_log(&lib_name, summary.clone(), false);
-                                    app.push_toast(summary, cx);
-                                }
-                                Err(err) => {
-                                    let (lib_label, text) = match app.lang {
-                                        Lang::En => (
-                                            "Cloud Download",
-                                            format!("Failed to download \"{label_name}\": {err:#}"),
-                                        ),
-                                        Lang::Zh => (
-                                            "云端下载",
-                                            format!("下载「{label_name}」失败：{err:#}"),
-                                        ),
-                                    };
-                                    app.append_log(lib_label, text.clone(), true);
-                                    app.push_toast(text, cx);
-                                }
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-                if should_break {
-                    break;
-                }
+    // ---- Rendering ----
+
+    fn poll_file_dialogs(&mut self, ui: &Ui<'_>) {
+        if let Some([dir]) = ui.file_dialog_result(FD_BIND_FOLDER) {
+            let dir = dir.clone();
+            if let Some(lib) = self.pending_bind_lib.take() {
+                self.bind_library_to_dir(lib, dir);
             }
-        })
-        .detach();
+        }
+        if let Some(paths) = ui.file_dialog_result(FD_UPLOAD_FILES) {
+            self.upload_local_paths(paths.to_vec());
+        }
+        if let Some(paths) = ui.file_dialog_result(FD_UPLOAD_FOLDER) {
+            self.upload_local_paths(paths.to_vec());
+        }
+        if let Some([dir]) = ui.file_dialog_result(FD_PICK_DL_DIR) {
+            self.download_dialog.chosen_dir = dir.clone();
+        }
     }
 
-    fn render_auth(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_reg = self.register_mode;
+    fn flush_pending_ui_state(&mut self, ui: &mut Ui<'_>) {
+        if let Some(appearance) = self.pending_appearance.take() {
+            ui.set_appearance(appearance);
+        }
+        if let Some(locale) = self.pending_locale.take() {
+            ui.set_locale(locale);
+        }
+        if std::mem::take(&mut self.open_name_dialog_next) {
+            ui.open_dialog(DLG_NAME);
+        }
+        if std::mem::take(&mut self.open_download_dialog_next) {
+            ui.open_dialog(DLG_DOWNLOAD);
+        }
+        if std::mem::take(&mut self.open_storage_dialog_next) {
+            ui.open_dialog(DLG_STORAGE);
+        }
+        for (msg, kind) in self.pending_toasts.drain(..) {
+            let toast = ui.toast(msg).duration(Duration::from_secs(3));
+            match kind {
+                ToastKind::Normal => drop(toast),
+                ToastKind::Success => drop(toast.success()),
+                ToastKind::Danger => drop(toast.danger()),
+            }
+        }
+    }
+
+    fn render_theme_and_lang_controls(&mut self, ui: &mut Ui<'_>, current_theme: ThemeMode) {
+        let theme_label = if current_theme == ThemeMode::Dark {
+            self.lang.t("☾ Dark", "☾ 深色")
+        } else {
+            self.lang.t("☀ Light", "☀ 浅色")
+        };
+        if ui.button(theme_label).outline().small().clicked() {
+            self.toggle_theme(current_theme);
+        }
+        let lang_label = match self.lang {
+            Lang::En => "EN / 中文",
+            Lang::Zh => "中文 / EN",
+        };
+        if ui.button(lang_label).outline().small().clicked() {
+            self.toggle_language();
+        }
+    }
+
+    fn render_auth(&mut self, ui: &mut Ui<'_>, current_theme: ThemeMode, t: ThemePalette) {
         let lang = self.lang;
-        let t = self.theme.palette();
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
+        ui.column()
+            .fill()
             .bg(t.bg)
-            .text_color(t.text)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(18.))
-                    .right(px(22.))
-                    .flex()
+            .p(20)
+            .children(|ui| {
+                // Top-right theme & language toggles
+                ui.row()
+                    .w_fill()
+                    .justify_end()
                     .items_center()
-                    .gap(px(8.))
-                    .child(theme_toggle_btn(
-                        "btn-theme-auth",
-                        lang,
-                        t,
-                        cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
-                    ))
-                    .child(lang_toggle_btn(
-                        "btn-lang-auth",
-                        lang,
-                        t,
-                        cx.listener(|this, _, _, cx| this.toggle_language(cx)),
-                    )),
-            )
-            .child(
-                div()
-                    .w(px(420.))
-                    .p(px(32.))
-                    .rounded(px(24.))
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.border)
-                    .shadow(t.card_shadow())
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.))
-                            .pb(px(4.))
-                            .child(brand_mark(t, true))
-                            .child(
-                                div()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .child("CloudCove"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(t.muted)
-                                    .child(lang.t(
-                                        "Private cloud desktop sync client (macOS / Windows)",
-                                        "私有云盘桌面同步客户端（支持 macOS / Windows）",
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .p(px(4.))
-                            .rounded_full()
-                            .bg(t.surface_container)
-                            .flex()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .id("tab-login")
-                                    .flex_1()
-                                    .h(px(34.))
-                                    .rounded_full()
-                                    .flex()
+                    .gap(8)
+                    .children(|ui| {
+                        self.render_theme_and_lang_controls(ui, current_theme);
+                    });
+
+                // Centered auth card
+                ui.column()
+                    .fill()
+                    .center()
+                    .children(|ui| {
+                        ui.column()
+                            .w(420)
+                            .p(30)
+                            .gap(14)
+                            .bg(t.surface)
+                            .border(1, t.border)
+                            .rounded(20)
+                            .shadow(18, 4, t.shadow)
+                            .children(|ui| {
+                                // Brand header
+                                ui.column()
+                                    .w_fill()
                                     .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_size(px(13.))
-                                    .font_weight(if !is_reg {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .bg(if !is_reg { t.surface } else { t.surface_container })
-                                    .text_color(if !is_reg { t.primary } else { t.muted })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.register_mode = false;
-                                        this.auth_error = None;
-                                        cx.notify();
-                                    }))
-                                    .child(lang.t("Sign in", "登录账号")),
-                            )
-                            .child(
-                                div()
-                                    .id("tab-register")
-                                    .flex_1()
-                                    .h(px(34.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_size(px(13.))
-                                    .font_weight(if is_reg {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .bg(if is_reg { t.surface } else { t.surface_container })
-                                    .text_color(if is_reg { t.primary } else { t.muted })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.register_mode = true;
-                                        this.auth_error = None;
-                                        cx.notify();
-                                    }))
-                                    .child(lang.t("Register", "注册新账号")),
-                            ),
-                    )
-                    .child(field_block(lang.t("Server URL", "服务器地址"), self.server_input.clone(), t))
-                    .child(field_block(lang.t("Username", "用户名"), self.user_input.clone(), t))
-                    .child(field_block(lang.t("Password", "密码"), self.pass_input.clone(), t))
-                    .when_some(self.auth_error.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .px(px(12.))
-                                .py(px(9.))
-                                .rounded(px(12.))
-                                .bg(t.danger_c)
-                                .text_size(px(12.5))
-                                .text_color(t.on_danger_c)
-                                .child(err),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("btn-auth-submit")
-                            .mt(px(4.))
-                            .h(px(40.))
-                            .rounded_full()
-                            .bg(if self.auth_busy { t.primary_c } else { t.primary })
-                            .hover(move |s| s.bg(t.primary_h))
-                            .text_color(if self.auth_busy { t.on_primary_c } else { t.on_primary })
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| this.submit_auth(window, cx)))
-                            .child(if self.auth_busy {
-                                lang.t("Connecting to server...", "正在连接服务器...")
-                            } else if is_reg {
-                                lang.t("Register & Sign in", "注册并登录")
-                            } else {
-                                lang.t("Sign in", "登录")
-                            }),
-                    ),
-            )
+                                    .gap(6)
+                                    .pb(4)
+                                    .children(|ui| {
+                                        ui.image(brand_mark_bitmap()).size(58, 58);
+                                        ui.title("CloudCove").text_size(22);
+                                        ui.text(lang.t(
+                                            "Private cloud desktop sync client (macOS / Windows)",
+                                            "私有云盘桌面同步客户端（支持 macOS / Windows）",
+                                        ))
+                                        .text_sm()
+                                        .muted();
+                                    });
+
+                                // Login / Register segmented switch
+                                let mut mode = self.register_mode;
+                                let changed = ui.segmented(&mut mode).w_fill().children(|seg| {
+                                    seg.item(false, lang.t("Sign in", "登录账号"));
+                                    seg.item(true, lang.t("Register", "注册新账号"));
+                                });
+                                if changed {
+                                    self.register_mode = mode;
+                                    self.auth_error = None;
+                                }
+
+                                let mut should_submit = false;
+
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.text(lang.t("Server URL", "服务器地址"))
+                                        .text_sm()
+                                        .font_medium()
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut self.server_text)
+                                        .placeholder("http://localhost:8787")
+                                        .w_fill()
+                                        .submitted()
+                                    {
+                                        should_submit = true;
+                                    }
+                                });
+
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.text(lang.t("Username", "用户名"))
+                                        .text_sm()
+                                        .font_medium()
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut self.user_text)
+                                        .placeholder(lang.t("Username", "用户名"))
+                                        .w_fill()
+                                        .submitted()
+                                    {
+                                        should_submit = true;
+                                    }
+                                });
+
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.text(lang.t("Password", "密码"))
+                                        .text_sm()
+                                        .font_medium()
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut self.pass_text)
+                                        .placeholder(lang.t(
+                                            "Password (at least 6 chars)",
+                                            "密码（至少 6 位）",
+                                        ))
+                                        .password()
+                                        .revealable()
+                                        .w_fill()
+                                        .submitted()
+                                    {
+                                        should_submit = true;
+                                    }
+                                });
+
+                                if let Some(err) = self.auth_error.clone() {
+                                    ui.alert(err).danger();
+                                }
+
+                                let submit_label = if self.auth_busy {
+                                    lang.t("Connecting to server...", "正在连接服务器...")
+                                } else if self.register_mode {
+                                    lang.t("Register & Sign in", "注册并登录")
+                                } else {
+                                    lang.t("Sign in", "登录")
+                                };
+                                if ui
+                                    .button(submit_label)
+                                    .primary()
+                                    .large()
+                                    .w_fill()
+                                    .loading(self.auth_busy)
+                                    .clicked()
+                                {
+                                    should_submit = true;
+                                }
+
+                                if should_submit {
+                                    self.submit_auth();
+                                }
+                            });
+                    });
+            });
     }
 
-    fn render_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_workspace(&mut self, ui: &mut Ui<'_>, current_theme: ThemeMode, t: ThemePalette) {
         let lang = self.lang;
-        let t = self.theme.palette();
         let acct = self.config.account.clone().unwrap();
-        let (used_bytes, quota_bytes, storage_label, webdav_url) = match &self.me {
+        let (storage_label, webdav_url) = match &self.me {
             Some(m) => (
-                m.usage.current + m.usage.history,
-                m.usage.quota.max(1),
                 if m.storage == "r2" { "R2" } else { "DO Blobs" },
                 m.webdav_url.clone(),
             ),
-            None => (0, 1, "...", format!("{}/dav", acct.server_url)),
+            None => ("...", format!("{}/dav", acct.server_url)),
         };
-        let ratio = ((used_bytes as f64 / quota_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        let storage = StorageBreakdown::from_usage(
+            self.me.as_ref().map(|m| &m.usage),
+            &self.libraries,
+        );
+        let (cur_frac, hist_frac) = storage.fractions();
+        let quota_tooltip = match lang {
+            Lang::En => format!(
+                "Current files: {} · History & reclaimable: {} / {} (click to manage storage)",
+                fmt_bytes(storage.current),
+                fmt_bytes(storage.history),
+                fmt_bytes(storage.quota),
+            ),
+            Lang::Zh => format!(
+                "当前文件 {} · 历史与待回收 {} / 总配额 {}（点击管理空间）",
+                fmt_bytes(storage.current),
+                fmt_bytes(storage.history),
+                fmt_bytes(storage.quota),
+            ),
+        };
+        let global_speed = format_global_speed(&self.statuses);
 
         let bindings_by_id: HashMap<String, SyncBinding> = self
             .config
@@ -2162,423 +2302,424 @@ impl CloudCoveApp {
             .map(|b| (b.library_id.clone(), b.clone()))
             .collect();
 
-        let body = if self.browser.is_some() {
-            self.render_cloud_browser(&bindings_by_id, t, cx)
-        } else {
-            let mut cards = Vec::new();
-            for lib in &self.libraries {
-                let binding = bindings_by_id.get(&lib.id).cloned();
-                let status = self.statuses.get(&lib.id).cloned();
-                cards.push(self.render_library_card(lib.clone(), binding, status, t, cx));
-            }
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                // Toolbar
-                .child(
-                    div()
-                        .px(px(20.))
-                        .py(px(14.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(action_btn(
-                                    "btn-create-lib",
-                                    lang.t("+ New Library", "+ 新建资料库"),
-                                    true,
-                                    t,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.open_name_dialog(NameDialogKind::CreateLibrary, window, cx);
-                                    }),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .when(!self.global_paused, |el| {
-                                    el.child(action_btn(
-                                        "btn-sync-all",
-                                        lang.t("Sync All", "全部立即同步"),
-                                        false,
-                                        t,
-                                        cx.listener(|this, _, _, cx| this.sync_all_linked(cx)),
-                                    ))
-                                })
-                                .child(switch_toggle(
-                                    "btn-pause-all",
-                                    lang.t("Auto-sync", "自动同步"),
-                                    !self.global_paused,
-                                    t,
-                                    cx.listener(|this, _, _, cx| this.toggle_global_pause(cx)),
-                                )),
-                        ),
-                )
-                // Library list
-                .child(
-                    div()
-                        .id("lib-scroll")
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .px(px(20.))
-                        .pb(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(if cards.is_empty() {
-                            div()
-                                .p(px(44.))
-                                .rounded(px(18.))
-                                .bg(t.surface)
-                                .border_1()
-                                .border_color(t.border)
-                                .shadow(t.card_shadow())
-                                .flex()
-                                .justify_center()
-                                .text_color(t.muted)
-                                .child(if self.loading_libs {
-                                    lang.t("Loading cloud libraries...", "正在加载云端资料库...")
-                                } else {
-                                    lang.t(
-                                        "No libraries yet — click \"+ New Library\" above to create one",
-                                        "暂无资料库，点击上方「+ 新建资料库」创建一个资料库",
-                                    )
-                                })
-                                .into_any_element()
-                        } else {
-                            div().flex().flex_col().gap(px(12.)).children(cards).into_any_element()
-                        }),
-                )
-                .into_any_element()
-        };
-
-        let global_speed = format_global_speed(&self.statuses);
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
+        ui.column()
+            .fill()
             .bg(t.bg)
-            .text_color(t.text)
-            .relative()
-            // Top bar
-            .child(
-                div()
-                    .h(px(58.))
-                    .px(px(20.))
+            .children(|ui| {
+                // Top bar
+                ui.row()
+                    .w_fill()
+                    .h(56)
+                    .px(18)
                     .bg(t.surface)
-                    .border_b_1()
-                    .border_color(t.border)
-                    .flex()
+                    .border(1, t.border)
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex()
+                    .gap(10)
+                    .children(|ui| {
+                        // Left brand & account summary
+                        ui.row()
+                            .w_fill()
                             .items_center()
-                            .gap(px(10.))
-                            .min_w_0()
-                            .child(brand_mark(t, false))
-                            .child(
-                                div()
-                                    .text_size(px(16.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .child("CloudCove"),
-                            )
-                            .child(badge(storage_label, t.primary_c, t.on_primary_c))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(t.muted)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(format!("{} · {}", acct.username, acct.server_url)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
+                            .gap(10)
+                            .overflow_hidden()
+                            .children(|ui| {
+                                ui.image(brand_mark_bitmap()).size(34, 34);
+                                ui.heading("CloudCove").text_size(16);
+                                ui.badge(storage_label).primary();
+                                ui.text(format!("{} · {}", acct.username, acct.server_url))
+                                    .text_sm()
+                                    .muted()
+                                    .truncate();
+                            });
+
+                        // Right quota & actions
+                        ui.row()
                             .items_center()
-                            .gap(px(8.))
-                            .when_some(global_speed, |el, speed| {
-                                el.child(badge(&speed, t.success_c, t.on_success_c))
-                            })
-                            .child(
-                                div()
-                                    .h(px(32.))
-                                    .px(px(12.))
+                            .gap(8)
+                            .children(|ui| {
+                                if let Some(speed) = &global_speed {
+                                    ui.badge(speed).success();
+                                }
+
+                                // Quota pill (dual-segment bar + hover breakdown + click to manage)
+                                let (_, quota_resp) = ui
+                                    .row()
+                                    .h(28)
+                                    .px(10)
                                     .rounded_full()
                                     .bg(t.surface_low)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .flex()
+                                    .border(1, t.border)
+                                    .hover(move |s| s.bg(t.hover).border(1, t.primary))
                                     .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(t.muted)
-                                            .whitespace_nowrap()
-                                            .child(format!(
-                                                "{} / {}",
-                                                fmt_bytes(used_bytes),
-                                                fmt_bytes(quota_bytes)
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(72.))
-                                            .h(px(6.))
-                                            .rounded_full()
-                                            .bg(t.surface_high)
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .rounded_full()
-                                                    .w(px(72. * ratio / 100.0))
-                                                    .bg(t.primary),
-                                            ),
-                                    ),
-                            )
-                            .child(action_btn(
-                                "btn-copy-dav",
-                                lang.t("Copy WebDAV", "复制 WebDAV"),
-                                false,
-                                t,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(webdav_url.clone()));
-                                    let msg = this.lang.t("WebDAV URL copied", "已复制 WebDAV 挂载地址");
-                                    this.push_toast(msg, cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "btn-refresh",
-                                lang.t("Refresh", "刷新"),
-                                false,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.refresh_account_and_libs(cx);
-                                    if this.browser.is_some() {
-                                        this.refresh_browser_dir(cx);
+                                    .gap(8)
+                                    .children_with_response(|ui| {
+                                        ui.text(format!(
+                                            "{} / {}",
+                                            fmt_bytes(storage.used),
+                                            fmt_bytes(storage.quota)
+                                        ))
+                                        .text_size(11.5)
+                                        .muted();
+                                        render_storage_bar(ui, 68.0, 6.0, cur_frac, hist_frac, t);
+                                    });
+                                if quota_resp.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                ui.tooltip(&quota_resp, &quota_tooltip);
+                                if quota_resp.clicked() {
+                                    self.open_storage_dialog();
+                                }
+
+                                if ui
+                                    .button(lang.t("Copy WebDAV", "复制 WebDAV"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    ui.copy_text(&webdav_url);
+                                    self.push_toast(
+                                        lang.t("WebDAV URL copied", "已复制 WebDAV 挂载地址"),
+                                        ToastKind::Success,
+                                    );
+                                }
+
+                                if ui
+                                    .button(lang.t("Refresh", "刷新"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.refresh_account_and_libs();
+                                    if self.browser.is_some() {
+                                        self.refresh_browser_dir();
                                     }
-                                }),
-                            ))
-                            .child(theme_toggle_btn(
-                                "btn-theme-workspace",
-                                lang,
-                                t,
-                                cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
-                            ))
-                            .child(lang_toggle_btn(
-                                "btn-lang-workspace",
-                                lang,
-                                t,
-                                cx.listener(|this, _, _, cx| this.toggle_language(cx)),
-                            ))
-                            .child(action_btn(
-                                "btn-logout",
-                                lang.t("Sign out", "退出"),
-                                false,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.logout(cx);
-                                }),
-                            )),
-                    ),
-            )
-            // Main body (either library list or cloud file browser)
-            .child(body)
-            // Live activity log panel (elevated rounded card)
-            .child(
-                div()
-                    .mx(px(20.))
-                    .mb(px(14.))
-                    .h(px(142.))
-                    .rounded(px(16.))
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.border)
-                    .shadow(t.card_shadow())
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(16.))
-                            .py(px(8.))
-                            .border_b_1()
-                            .border_color(t.border)
-                            .bg(t.surface_low)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text)
-                                    .child(lang.t(
-                                        "Live Activity (Sync & Cloud Transfer Log)",
-                                        "实时动态（同步记录与云端上传/下载日志）",
-                                    )),
-                            )
-                            .child(small_btn(
-                                "btn-clear-log",
-                                lang.t("Clear Log", "清空日志"),
-                                false,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.logs.clear();
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("log-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .px(px(16.))
-                            .py(px(8.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .children(if self.logs.is_empty() {
-                                vec![div()
-                                    .text_size(px(12.))
-                                    .text_color(t.outline)
-                                    .child(lang.t(
-                                        "No activity yet — click Browse Cloud to manage/transfer files, or link a local folder for auto bidirectional sync.",
-                                        "暂无记录 — 可直接点击「浏览云端」管理/上传/下载文件，或绑定本地目录自动双向同步。",
-                                    ))
-                                    .into_any_element()]
-                            } else {
-                                self.logs
-                                    .iter()
-                                    .map(|log| {
-                                        let text = match &log.content {
-                                            LogContent::Manager(k) => lang.format_manager_log(k),
-                                            LogContent::Text(s) => s.clone(),
-                                        };
-                                        div()
-                                            .flex()
-                                            .gap(px(8.))
-                                            .text_size(px(12.))
-                                            .child(div().text_color(t.outline).child(format!("[{}]", log.time_text)))
-                                            .child(div().font_weight(FontWeight::MEDIUM).text_color(t.text).child(log.library_name.clone()))
-                                            .child(
-                                                div()
-                                                    .text_color(if log.is_error { t.danger } else { t.muted })
-                                                    .child(text),
-                                            )
-                                            .into_any_element()
+                                }
+
+                                self.render_theme_and_lang_controls(ui, current_theme);
+
+                                if ui
+                                    .button(lang.t("Sign out", "退出"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.logout(ui);
+                                }
+                            });
+                    });
+
+                // Main body (library list or cloud file browser)
+                if self.browser.is_some() {
+                    self.render_cloud_browser(ui, &bindings_by_id, t);
+                } else {
+                    self.render_libraries_view(ui, &bindings_by_id, t);
+                }
+
+                // Bottom live activity log panel
+                self.render_log_panel(ui, t);
+            });
+
+        // Modals
+        self.render_name_dialog(ui);
+        self.render_download_dialog(ui, t);
+        self.render_storage_dialog(ui, storage, t);
+    }
+
+    fn render_libraries_view(
+        &mut self,
+        ui: &mut Ui<'_>,
+        bindings_by_id: &HashMap<String, SyncBinding>,
+        t: ThemePalette,
+    ) {
+        let lang = self.lang;
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .children(|ui| {
+                // Toolbar
+                ui.row()
+                    .w_fill()
+                    .px(20)
+                    .py(12)
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.row().items_center().gap(8).children(|ui| {
+                            if ui
+                                .button(lang.t("+ New Library", "+ 新建资料库"))
+                                .primary()
+                                .clicked()
+                            {
+                                self.open_name_dialog(NameDialogKind::CreateLibrary);
+                            }
+                        });
+
+                        ui.row().items_center().gap(10).children(|ui| {
+                            if !self.global_paused
+                                && ui
+                                    .button(lang.t("Sync All", "全部立即同步"))
+                                    .outline()
+                                    .clicked()
+                            {
+                                self.sync_all_linked();
+                            }
+                            let mut auto_sync = !self.global_paused;
+                            if ui
+                                .switch(&mut auto_sync, lang.t("Auto-sync", "自动同步"))
+                                .changed()
+                            {
+                                self.set_global_auto_sync(auto_sync);
+                            }
+                        });
+                    });
+
+                // Scrollable library list
+                let libs = self.libraries.clone();
+                ui.scroll()
+                    .fill()
+                    .px(20)
+                    .pb(12)
+                    .gap(10)
+                    .children(|ui| {
+                        if libs.is_empty() {
+                            ui.column()
+                                .w_fill()
+                                .p(40)
+                                .rounded(16)
+                                .bg(t.surface)
+                                .border(1, t.border)
+                                .shadow(12, 2, t.shadow)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(if self.loading_libs {
+                                        lang.t(
+                                            "Loading cloud libraries...",
+                                            "正在加载云端资料库...",
+                                        )
+                                    } else {
+                                        lang.t(
+                                            "No libraries yet — click \"+ New Library\" above to create one",
+                                            "暂无资料库，点击上方「+ 新建资料库」创建一个资料库",
+                                        )
                                     })
-                                    .collect()
-                            }),
-                    ),
-            )
-            // Create library / folder modal dialog
-            .when_some(self.name_dialog, |el, kind| {
-                el.child(self.render_name_dialog(kind, t, cx))
-            })
-            // Download directory modal dialog
-            .when_some(self.download_dialog.clone(), |el, dlg| {
-                el.child(self.render_download_dialog(dlg, t, cx))
-            })
-            // Floating toast
-            .when_some(self.toast.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right(px(22.))
-                        .bottom(px(22.))
-                        .px(px(16.))
-                        .py(px(9.))
-                        .rounded_full()
-                        .bg(t.toast_bg)
-                        .text_color(t.toast_fg)
-                        .shadow(t.card_shadow())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(msg),
-                )
-            })
+                                    .muted();
+                                });
+                        } else {
+                            for lib in libs {
+                                let binding = bindings_by_id.get(&lib.id).cloned();
+                                let status = self.statuses.get(&lib.id).cloned();
+                                ui.key(&lib.id, |ui| {
+                                    self.render_library_card(ui, &lib, binding, status, t);
+                                });
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn render_library_card(
+        &mut self,
+        ui: &mut Ui<'_>,
+        lib: &LibraryInfo,
+        binding: Option<SyncBinding>,
+        status: Option<BindingStatus>,
+        t: ThemePalette,
+    ) {
+        let lang = self.lang;
+        let (status_label, status_tone) = match (&binding, &status) {
+            (None, _) => (
+                lang.t("Not linked locally", "未绑定本地目录").to_string(),
+                Tone::Neutral,
+            ),
+            (Some(_), Some(BindingStatus::Syncing(stats))) => {
+                (format_syncing_badge(lang, *stats), Tone::Accent)
+            }
+            (Some(_), Some(BindingStatus::Synced { last_sync_ms })) => (
+                match lang {
+                    Lang::En => format!("Synced {}", fmt_clock(*last_sync_ms)),
+                    Lang::Zh => format!("已同步 {}", fmt_clock(*last_sync_ms)),
+                },
+                Tone::Success,
+            ),
+            (Some(_), Some(BindingStatus::Paused)) => {
+                (lang.t("Paused", "已暂停").to_string(), Tone::Warning)
+            }
+            (Some(_), Some(BindingStatus::Error(e))) => (
+                match lang {
+                    Lang::En => format!("Sync error: {}", e.chars().take(36).collect::<String>()),
+                    Lang::Zh => format!("同步异常: {}", e.chars().take(36).collect::<String>()),
+                },
+                Tone::Danger,
+            ),
+            (Some(_), _) => (lang.t("Watching", "监听中").to_string(), Tone::Success),
+        };
+
+        let mode_label = binding.as_ref().map(|b| match b.mode {
+            SyncMode::Bidirectional => lang.t("Bidirectional", "双向同步"),
+            SyncMode::UploadOnly => lang.t("Upload only", "仅上传"),
+        });
+
+        ui.row()
+            .w_fill()
+            .px(18)
+            .py(14)
+            .rounded(16)
+            .bg(t.surface)
+            .border(1, t.border)
+            .shadow(12, 2, t.shadow)
+            .items_center()
+            .justify_between()
+            .gap(14)
+            .children(|ui| {
+                // Left icon + metadata
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(12)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.column()
+                            .size(38, 38)
+                            .rounded(10)
+                            .bg(t.primary_c)
+                            .center()
+                            .children(|ui| {
+                                ui.text("▤")
+                                    .text_size(15)
+                                    .font_bold()
+                                    .text_color(t.primary);
+                            });
+
+                        ui.column()
+                            .w_fill()
+                            .gap(4)
+                            .children(|ui| {
+                                ui.row().items_center().gap(8).children(|ui| {
+                                    if ui.button(&lib.name).link().clicked() {
+                                        self.open_cloud_browser(lib.clone(), ui);
+                                    }
+                                    ui.badge(&status_label).tone(status_tone);
+                                    if let Some(m) = mode_label {
+                                        ui.badge(m);
+                                    }
+                                });
+
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .gap(10)
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        let stats_text = match lang {
+                                            Lang::En => {
+                                                format!("{} file(s) · {}", lib.files, fmt_bytes(lib.bytes))
+                                            }
+                                            Lang::Zh => {
+                                                format!("{} 个文件 · {}", lib.files, fmt_bytes(lib.bytes))
+                                            }
+                                        };
+                                        ui.text(stats_text).text_sm().muted();
+                                        if let Some(b) = &binding {
+                                            ui.text(b.local_dir.display().to_string())
+                                                .text_sm()
+                                                .text_color(t.outline)
+                                                .truncate();
+                                        }
+                                    });
+                            });
+                    });
+
+                // Right action buttons
+                ui.row().items_center().gap(6).children(|ui| {
+                    if ui
+                        .button(lang.t("Browse Cloud", "浏览云端"))
+                        .small()
+                        .clicked()
+                    {
+                        self.open_cloud_browser(lib.clone(), ui);
+                    }
+
+                    match &binding {
+                        None => {
+                            if ui
+                                .button(lang.t("Link Local Sync", "绑定本地目录"))
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                self.start_pick_folder_for_library(lib.clone(), ui);
+                            }
+                        }
+                        Some(b) => {
+                            let show_retry = matches!(status, Some(BindingStatus::Error(_)))
+                                && !b.paused
+                                && !self.global_paused;
+                            if show_retry
+                                && ui.button(lang.t("Retry", "重试")).outline().small().clicked()
+                            {
+                                self.manager.trigger_now(&lib.id);
+                                self.push_toast(
+                                    lang.t("Sync retry triggered", "已触发重试同步"),
+                                    ToastKind::Normal,
+                                );
+                            }
+                            if ui
+                                .button(lang.t("Open Folder", "打开目录"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                reveal_in_file_manager(&b.local_dir);
+                            }
+                            let pause_label = if b.paused {
+                                lang.t("Resume Sync", "恢复同步")
+                            } else {
+                                lang.t("Pause", "暂停同步")
+                            };
+                            if ui.button(pause_label).outline().small().clicked() {
+                                self.toggle_binding_pause(&lib.id);
+                            }
+                            if ui
+                                .button(lang.t("Unlink", "解绑"))
+                                .danger()
+                                .small()
+                                .clicked()
+                            {
+                                self.unbind_library(&lib.id);
+                            }
+                        }
+                    }
+                });
+            });
     }
 
     fn render_cloud_browser(
-        &self,
+        &mut self,
+        ui: &mut Ui<'_>,
         bindings_by_id: &HashMap<String, SyncBinding>,
         t: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) {
         let lang = self.lang;
-        let Some(browser) = self.browser.as_ref() else {
-            return div().into_any_element();
-        };
-        let lib = browser.library.clone();
-        let cur_path = browser.path.clone();
-        let binding = bindings_by_id.get(&lib.id).cloned();
 
-        // Build breadcrumb links
-        let mut crumbs: Vec<AnyElement> = Vec::new();
-        crumbs.push(
-            div()
-                .id("crumb-root")
-                .cursor_pointer()
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if cur_path.is_empty() { t.text } else { t.primary })
-                .hover(move |s| s.text_color(t.primary_h))
-                .on_click(cx.listener(|this, _, _, cx| this.navigate_browser_path(String::new(), cx)))
-                .child(lib.name.clone())
-                .into_any_element(),
-        );
-        if !cur_path.is_empty() {
-            let mut acc = String::new();
-            let segs: Vec<&str> = cur_path.split('/').collect();
-            let last_idx = segs.len().saturating_sub(1);
-            for (idx, seg) in segs.into_iter().enumerate() {
-                acc = join_remote_path(&acc, seg);
-                let target = acc.clone();
-                crumbs.push(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(t.outline)
-                        .child("/")
-                        .into_any_element(),
-                );
-                crumbs.push(
-                    div()
-                        .id(SharedString::from(format!("crumb-{idx}")))
-                        .cursor_pointer()
-                        .text_size(px(14.))
-                        .font_weight(if idx == last_idx {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if idx == last_idx { t.text } else { t.primary })
-                        .hover(move |s| s.text_color(t.primary_h))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate_browser_path(target.clone(), cx);
-                        }))
-                        .child(seg.to_string())
-                        .into_any_element(),
-                );
+        // Handle external drag-and-drop uploads when no modal dialog is active
+        if !ui.is_dialog_open(DLG_NAME) && !ui.is_dialog_open(DLG_DOWNLOAD) {
+            let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+            if !dropped.is_empty() {
+                self.upload_local_paths(dropped);
             }
         }
+        let files_hovering = ui.files_hovering();
+
+        let Some(browser_snap) = self.browser.clone() else {
+            return;
+        };
+        let lib = browser_snap.library.clone();
+        let cur_path = browser_snap.path.clone();
+        let parent_path = parent_remote_path(&cur_path);
+        let binding = bindings_by_id.get(&lib.id).cloned();
+        let is_searching = browser_snap.search_query.is_some();
 
         let download_dir_label = match (&self.config.download_dir, lang) {
             (Some(dir), Lang::En) => format!("Download to: {}", dir.display()),
@@ -2587,564 +2728,659 @@ impl CloudCoveApp {
             (None, Lang::Zh) => "下载目录：每次询问".to_string(),
         };
 
-        let is_searching = browser.search_query.is_some();
-
-        // Build file/folder rows
-        let rows: Vec<AnyElement> = browser
-            .items
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let is_dir = item.kind == ItemKind::Dir;
-                let full_path = item.path.clone();
-                let item_parent = parent_remote_path(&full_path);
-                let is_renaming = browser.renaming_path.as_deref() == Some(full_path.as_str());
-                let is_confirm_del = browser
-                    .confirm_delete
-                    .as_ref()
-                    .is_some_and(|(p, _, _)| p == &full_path);
-
-                let name_cell: AnyElement = if is_renaming {
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(file_type_chip(is_dir, &item.name, t))
-                        .child(div().w(px(280.)).child(self.rename_input.clone()))
-                        .into_any_element()
-                } else {
-                    let nav_path = full_path.clone();
-                    let mut el = div()
-                        .id(SharedString::from(format!("row-name-{idx}")))
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .overflow_hidden()
-                        .child(file_type_chip(is_dir, &item.name, t))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(if is_dir {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(t.text)
-                                .whitespace_nowrap()
-                                .child(item.name.clone()),
-                        )
-                        .when(is_searching, |el| {
-                            let loc = if item_parent.is_empty() {
-                                "/".to_string()
-                            } else {
-                                format!("/{item_parent}")
-                            };
-                            el.child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(t.outline)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .child(loc),
-                            )
-                        });
-                    if is_dir {
-                        el = el
-                            .cursor_pointer()
-                            .hover(move |s| s.text_color(t.primary))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.navigate_browser_path(nav_path.clone(), cx);
-                            }));
-                    }
-                    el.into_any_element()
-                };
-
-                let actions_cell: AnyElement = if is_renaming {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(small_btn(
-                            SharedString::from(format!("ren-ok-{idx}")),
-                            lang.t("Save", "保存"),
-                            true,
-                            t,
-                            cx.listener(|this, _, _, cx| this.submit_rename(cx)),
-                        ))
-                        .child(small_btn(
-                            SharedString::from(format!("ren-cancel-{idx}")),
-                            lang.t("Cancel", "取消"),
-                            false,
-                            t,
-                            cx.listener(|this, _, _, cx| this.cancel_rename(cx)),
-                        ))
-                        .into_any_element()
-                } else if is_confirm_del {
-                    let del_path = full_path.clone();
-                    let del_name = item.name.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(small_danger_btn(
-                            SharedString::from(format!("del-yes-{idx}")),
-                            lang.t("Confirm Delete", "确认删除"),
-                            t,
-                            cx.listener(move |this, _, _, cx| {
-                                this.execute_delete_entry(del_path.clone(), del_name.clone(), cx);
-                            }),
-                        ))
-                        .child(small_btn(
-                            SharedString::from(format!("del-no-{idx}")),
-                            lang.t("Cancel", "取消"),
-                            false,
-                            t,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(b) = this.browser.as_mut() {
-                                    b.confirm_delete = None;
-                                    cx.notify();
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .children(|ui| {
+                // Browser header: back, up, breadcrumbs, download dir setting, sync folder shortcut
+                ui.row()
+                    .w_fill()
+                    .px(20)
+                    .py(10)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .items_center()
+                    .justify_between()
+                    .gap(10)
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .gap(8)
+                            .overflow_hidden()
+                            .children(|ui| {
+                                if ui
+                                    .button(lang.t("← Libraries", "← 返回资料库"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.close_cloud_browser(ui);
+                                    return;
                                 }
-                            }),
-                        ))
-                        .into_any_element()
-                } else {
-                    let dl_target = if is_dir {
-                        DownloadTarget::Dir {
-                            library_id: lib.id.clone(),
-                            library_name: lib.name.clone(),
-                            remote_path: full_path.clone(),
-                            name: item.name.clone(),
+                                if !cur_path.is_empty()
+                                    && ui
+                                        .button(lang.t("Up", "上级目录"))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                {
+                                    self.navigate_browser_path(parent_path.clone());
+                                }
+
+                                let mut nav_target: Option<String> = None;
+                                ui.breadcrumb().children(|bc| {
+                                    if cur_path.is_empty() {
+                                        bc.current(&lib.name);
+                                    } else {
+                                        if bc.item(&lib.name).clicked() {
+                                            nav_target = Some(String::new());
+                                        }
+                                        let mut acc = String::new();
+                                        let segs: Vec<&str> = cur_path.split('/').collect();
+                                        let last_idx = segs.len().saturating_sub(1);
+                                        for (idx, seg) in segs.into_iter().enumerate() {
+                                            acc = join_remote_path(&acc, seg);
+                                            if idx == last_idx {
+                                                bc.current(seg);
+                                            } else if bc.item(seg).clicked() {
+                                                nav_target = Some(acc.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                                if let Some(target) = nav_target {
+                                    self.navigate_browser_path(target);
+                                }
+                            });
+
+                        ui.row().items_center().gap(8).children(|ui| {
+                            if ui
+                                .button(&download_dir_label)
+                                .ghost()
+                                .small()
+                                .clicked()
+                            {
+                                self.open_download_dir_settings();
+                            }
+                            match &binding {
+                                Some(b) => {
+                                    if ui
+                                        .button(lang.t("Open Sync Folder", "打开同步目录"))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        reveal_in_file_manager(&b.local_dir);
+                                    }
+                                }
+                                None => {
+                                    if ui
+                                        .button(lang.t("Link Local Sync", "绑定本地同步"))
+                                        .small()
+                                        .clicked()
+                                    {
+                                        self.start_pick_folder_for_library(lib.clone(), ui);
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                // Action toolbar: mkdir, search, upload files/folder
+                ui.row()
+                    .w_fill()
+                    .px(20)
+                    .py(10)
+                    .items_center()
+                    .justify_between()
+                    .gap(10)
+                    .children(|ui| {
+                        ui.row().items_center().gap(8).children(|ui| {
+                            if ui
+                                .button(lang.t("+ New Folder", "+ 新建文件夹"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                self.open_name_dialog(NameDialogKind::CreateFolder);
+                            }
+                            if ui
+                                .text_input(&mut self.search_text)
+                                .placeholder(lang.t("Search files...", "搜索文件名..."))
+                                .small()
+                                .clearable()
+                                .w(220)
+                                .submitted()
+                            {
+                                self.submit_browser_search();
+                            }
+                            if ui
+                                .button(lang.t("Search", "搜索"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                self.submit_browser_search();
+                            }
+                            if is_searching
+                                && ui
+                                    .button(lang.t("Clear", "清除"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                self.clear_browser_search();
+                            }
+                        });
+
+                        ui.row().items_center().gap(8).children(|ui| {
+                            if let Some(saved) = &browser_snap.last_downloaded_path
+                                && ui
+                                    .button(lang.t("Show Last Download", "打开上次下载位置"))
+                                    .small()
+                                    .clicked()
+                            {
+                                reveal_in_file_manager(saved);
+                            }
+                            if ui
+                                .button(lang.t("Upload Folder", "上传文件夹"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let title = lang.t(
+                                    "Choose a local folder to upload to the current cloud location",
+                                    "选择要上传到当前云端位置的本地文件夹",
+                                );
+                                ui.show_file_dialog(
+                                    FD_UPLOAD_FOLDER,
+                                    FileDialog::open_folder().title(title),
+                                );
+                            }
+                            if ui
+                                .button(lang.t("Upload Files", "上传文件"))
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                let title = lang.t(
+                                    "Choose files to upload to the current cloud folder",
+                                    "选择要上传到当前云端文件夹的文件",
+                                );
+                                ui.show_file_dialog(
+                                    FD_UPLOAD_FILES,
+                                    FileDialog::open_files().title(title),
+                                );
+                            }
+                        });
+                    });
+
+                // Search banner
+                if let Some(q) = &browser_snap.search_query {
+                    let count = browser_snap.items.len();
+                    let summary = match (lang, browser_snap.search_truncated) {
+                        (Lang::En, false) => format!("Search results for \"{q}\" ({count})"),
+                        (Lang::En, true) => {
+                            format!("Search results for \"{q}\" (first {count} matches)")
                         }
-                    } else {
-                        DownloadTarget::File {
-                            library_id: lib.id.clone(),
-                            library_name: lib.name.clone(),
-                            remote_path: full_path.clone(),
-                            name: item.name.clone(),
+                        (Lang::Zh, false) => format!("搜索「{q}」的结果（共 {count} 项）"),
+                        (Lang::Zh, true) => {
+                            format!("搜索「{q}」的结果（仅显示前 {count} 项）")
                         }
                     };
-                    let ren_path = full_path.clone();
-                    let ren_name = item.name.clone();
-                    let del_path = full_path.clone();
-                    let del_name = item.name.clone();
+                    ui.row()
+                        .w_fill()
+                        .px(20)
+                        .pb(8)
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(14)
+                                .py(8)
+                                .rounded(10)
+                                .bg(t.primary_c)
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.text(summary)
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(t.on_primary_c);
+                                    if ui
+                                        .button(lang.t("Clear", "清除"))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        self.clear_browser_search();
+                                    }
+                                });
+                        });
+                }
 
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(small_soft_btn(
-                            SharedString::from(format!("dl-{idx}")),
-                            lang.t("Download", "下载"),
-                            t,
-                            cx.listener(move |this, _, _, cx| {
-                                this.request_download(dl_target.clone(), cx);
-                            }),
-                        ))
-                        .child(small_btn(
-                            SharedString::from(format!("ren-{idx}")),
-                            lang.t("Rename", "重命名"),
-                            false,
-                            t,
-                            cx.listener(move |this, _, window, cx| {
-                                this.start_rename(ren_path.clone(), ren_name.clone(), window, cx);
-                            }),
-                        ))
-                        .child(small_danger_btn(
-                            SharedString::from(format!("del-{idx}")),
-                            lang.t("Delete", "删除"),
-                            t,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(b) = this.browser.as_mut() {
-                                    b.renaming_path = None;
-                                    b.confirm_delete = Some((del_path.clone(), del_name.clone(), is_dir));
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                        .into_any_element()
-                };
+                // Busy banner
+                if let Some(text) = &browser_snap.busy_text {
+                    ui.row().w_fill().px(20).pb(8).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(14)
+                            .py(8)
+                            .rounded(10)
+                            .bg(t.primary_c)
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.spinner().size(14);
+                                ui.text(text).text_sm().text_color(t.on_primary_c);
+                            });
+                    });
+                }
 
-                div()
-                    .px(px(16.))
-                    .py(px(10.))
-                    .border_b_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .hover(move |s| s.bg(t.hover))
-                    .child(name_cell)
-                    .child(
-                        div()
-                            .w(px(86.))
-                            .text_size(px(12.))
-                            .text_color(t.muted)
-                            .child(if is_dir {
-                                "—".to_string()
-                            } else {
-                                fmt_bytes(item.size.unwrap_or(0))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(132.))
-                            .text_size(px(12.))
-                            .text_color(t.muted)
-                            .child(item.mtime.map(fmt_datetime).unwrap_or_else(|| "—".to_string())),
-                    )
-                    .child(div().w(px(210.)).flex().justify_end().child(actions_cell))
-                    .into_any_element()
-            })
-            .collect();
+                // Error banner
+                if let Some(err) = &browser_snap.error {
+                    ui.row().w_fill().px(20).pb(8).children(|ui| {
+                        ui.alert(err).danger();
+                    });
+                }
 
-        let parent_path = parent_remote_path(&cur_path);
-        let lib_for_bind = lib.clone();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            // Browser header: back + breadcrumbs + download-dir setting + sync shortcut
-            .child(
-                div()
-                    .px(px(20.))
-                    .py(px(10.))
-                    .bg(t.surface)
-                    .border_b_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .min_w_0()
-                            .child(action_btn(
-                                "btn-back-libs",
-                                lang.t("← Libraries", "← 返回资料库"),
-                                false,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.close_cloud_browser(cx);
-                                }),
-                            ))
-                            .when(!cur_path.is_empty(), |el| {
-                                el.child(action_btn(
-                                    "btn-up-dir",
-                                    lang.t("Up", "上级目录"),
-                                    false,
-                                    t,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.navigate_browser_path(parent_path.clone(), cx);
-                                    }),
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .overflow_hidden()
-                                    .children(crumbs),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .id("btn-dl-dir-settings")
-                                    .px(px(12.))
-                                    .h(px(32.))
-                                    .rounded_full()
-                                    .bg(t.surface_container)
-                                    .hover(move |s| s.bg(t.surface_high))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .max_w(px(230.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(12.))
-                                    .text_color(t.muted)
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_download_dir_settings(cx)))
-                                    .child(download_dir_label),
-                            )
-                            .child(match binding {
-                                Some(b) => {
-                                    let open_dir = b.local_dir.clone();
-                                    action_btn(
-                                        "btn-browser-open-local",
-                                        lang.t("Open Sync Folder", "打开同步目录"),
-                                        false,
-                                        t,
-                                        cx.listener(move |_, _, _, cx| {
-                                            cx.reveal_path(&open_dir);
-                                        }),
-                                    )
-                                    .into_any_element()
-                                }
-                                None => soft_btn(
-                                    "btn-browser-bind",
-                                    lang.t("Link Local Sync", "绑定本地同步"),
-                                    t,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.pick_folder_for_library(lib_for_bind.clone(), cx);
-                                    }),
-                                )
-                                .into_any_element(),
-                            }),
-                    ),
-            )
-            // Browser action toolbar: mkdir + search + upload file/folder + reveal last download
-            .child(
-                div()
-                    .px(px(20.))
-                    .py(px(12.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(action_btn(
-                                "btn-mkdir",
-                                lang.t("+ New Folder", "+ 新建文件夹"),
-                                false,
-                                t,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_name_dialog(NameDialogKind::CreateFolder, window, cx);
-                                }),
-                            ))
-                            .child(div().w(px(220.)).child(self.search_input.clone()))
-                            .child(action_btn(
-                                "btn-search",
-                                lang.t("Search", "搜索"),
-                                false,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.submit_browser_search(cx);
-                                }),
-                            ))
-                            .when(is_searching, |el| {
-                                el.child(action_btn(
-                                    "btn-clear-search",
-                                    lang.t("Clear", "清除"),
-                                    false,
-                                    t,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.clear_browser_search(cx);
-                                    }),
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .when_some(browser.last_downloaded_path.clone(), |el, saved| {
-                                el.child(soft_btn(
-                                    "btn-reveal-dl",
-                                    lang.t("Show Last Download", "打开上次下载位置"),
-                                    t,
-                                    cx.listener(move |_, _, _, cx| {
-                                        cx.reveal_path(&saved);
-                                    }),
-                                ))
-                            })
-                            .child(action_btn(
-                                "btn-upload-folder",
-                                lang.t("Upload Folder", "上传文件夹"),
-                                false,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.pick_and_upload_folder(cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "btn-upload-files",
-                                lang.t("Upload Files", "上传文件"),
-                                true,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.pick_and_upload_files(cx);
-                                }),
-                            )),
-                    ),
-            )
-            // Search banner
-            .when_some(browser.search_query.clone(), |el, q| {
-                let count = browser.items.len();
-                let summary = match (lang, browser.search_truncated) {
-                    (Lang::En, false) => format!("Search results for \"{q}\" ({count})"),
-                    (Lang::En, true) => format!("Search results for \"{q}\" (first {count} matches)"),
-                    (Lang::Zh, false) => format!("搜索「{q}」的结果（共 {count} 项）"),
-                    (Lang::Zh, true) => format!("搜索「{q}」的结果（仅显示前 {count} 项）"),
-                };
-                el.child(
-                    div()
-                        .mx(px(20.))
-                        .mb(px(8.))
-                        .px(px(14.))
-                        .py(px(8.))
-                        .rounded(px(12.))
-                        .bg(t.primary_c)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.on_primary_c).child(summary))
-                        .child(small_btn(
-                            "btn-banner-clear-search",
-                            lang.t("Clear", "清除"),
-                            false,
-                            t,
-                            cx.listener(|this, _, _, cx| {
-                                this.clear_browser_search(cx);
-                            }),
-                        )),
-                )
-            })
-            // Busy / error banner
-            .when_some(browser.busy_text.clone(), |el, text| {
-                el.child(
-                    div()
-                        .mx(px(20.))
-                        .mb(px(8.))
-                        .px(px(14.))
-                        .py(px(8.))
-                        .rounded(px(12.))
-                        .bg(t.primary_c)
-                        .text_size(px(12.5))
-                        .text_color(t.on_primary_c)
-                        .child(text),
-                )
-            })
-            .when_some(browser.error.clone(), |el, err| {
-                el.child(
-                    div()
-                        .mx(px(20.))
-                        .mb(px(8.))
-                        .px(px(14.))
-                        .py(px(8.))
-                        .rounded(px(12.))
-                        .bg(t.danger_c)
-                        .text_size(px(12.5))
-                        .text_color(t.on_danger_c)
-                        .child(err),
-                )
-            })
-            // File list card (supports external drag & drop upload)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(20.))
-                    .pb(px(12.))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .id("cloud-dropzone")
-                            .flex_1()
-                            .min_h_0()
-                            .rounded(px(18.))
+                // File table card (with drag-and-drop highlight)
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .px(20)
+                    .pb(12)
+                    .children(|ui| {
+                        let border_color = if files_hovering { t.primary } else { t.border };
+                        let border_width = if files_hovering { 2 } else { 1 };
+                        ui.column()
+                            .fill()
+                            .rounded(16)
                             .bg(t.surface)
-                            .border_1()
-                            .border_color(t.border)
-                            .shadow(t.card_shadow())
-                            .flex()
-                            .flex_col()
+                            .border(border_width, border_color)
+                            .shadow(12, 2, t.shadow)
                             .overflow_hidden()
-                            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                                this.upload_local_paths(paths.paths().to_vec(), cx);
-                            }))
-                            // Table header
-                            .child(
-                                div()
-                                    .px(px(16.))
-                                    .py(px(10.))
-                                    .bg(t.surface_low)
-                                    .border_b_1()
-                                    .border_color(t.border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.muted)
-                                    .child(div().flex_1().child(lang.t(
-                                        "Name (drag & drop local files or folders here to upload)",
-                                        "名称（支持直接拖入本地文件或文件夹上传）",
-                                    )))
-                                    .child(div().w(px(86.)).child(lang.t("Size", "大小")))
-                                    .child(div().w(px(132.)).child(lang.t("Modified", "修改时间")))
-                                    .child(div().w(px(210.)).flex().justify_end().child(lang.t("Actions", "操作"))),
-                            )
-                            // Table rows
-                            .child(
-                                div()
-                                    .id("cloud-file-scroll")
-                                    .flex_1()
-                                    .overflow_y_scroll()
-                                    .flex()
-                                    .flex_col()
-                                    .child(if browser.loading && rows.is_empty() {
-                                        div()
-                                            .p(px(40.))
-                                            .flex()
-                                            .justify_center()
-                                            .text_size(px(13.))
-                                            .text_color(t.muted)
-                                            .child(lang.t("Loading cloud files...", "正在加载云端文件列表..."))
-                                            .into_any_element()
-                                    } else if rows.is_empty() {
-                                        let empty_msg = match (&browser.search_query, lang) {
-                                            (Some(q), Lang::En) => format!("No files or folders matching \"{q}\""),
-                                            (Some(q), Lang::Zh) => format!("未找到包含「{q}」的文件或文件夹"),
-                                            (None, Lang::En) => "This folder is empty — click Upload Files / Upload Folder above, or drag local files here".to_string(),
-                                            (None, Lang::Zh) => "此文件夹为空 — 点击上方「上传文件 / 上传文件夹」，或直接将本地文件拖到此处".to_string(),
-                                        };
-                                        div()
-                                            .p(px(40.))
-                                            .flex()
-                                            .justify_center()
-                                            .text_size(px(13.))
-                                            .text_color(t.muted)
-                                            .child(empty_msg)
-                                            .into_any_element()
+                            .children(|ui| {
+                                // Table header
+                                ui.row()
+                                    .w_fill()
+                                    .px(16)
+                                    .py(10)
+                                    .bg(if files_hovering {
+                                        t.primary_c
                                     } else {
-                                        div().flex().flex_col().children(rows).into_any_element()
-                                    }),
-                            ),
-                    ),
-            )
-            .into_any_element()
+                                        t.surface_low
+                                    })
+                                    .border(1, t.border)
+                                    .items_center()
+                                    .gap(12)
+                                    .children(|ui| {
+                                        let name_hdr = if files_hovering {
+                                            lang.t(
+                                                "Drop files or folders to upload here",
+                                                "松开鼠标即可上传文件或文件夹到当前目录",
+                                            )
+                                        } else {
+                                            lang.t(
+                                                "Name (drag & drop local files or folders here to upload)",
+                                                "名称（支持直接拖入本地文件或文件夹上传）",
+                                            )
+                                        };
+                                        ui.column().w_fill().children(|ui| {
+                                            ui.text(name_hdr)
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(if files_hovering {
+                                                    t.on_primary_c
+                                                } else {
+                                                    t.muted
+                                                });
+                                        });
+                                        ui.column().w(86).children(|ui| {
+                                            ui.text(lang.t("Size", "大小"))
+                                                .text_sm()
+                                                .font_semibold()
+                                                .muted();
+                                        });
+                                        ui.column().w(132).children(|ui| {
+                                            ui.text(lang.t("Modified", "修改时间"))
+                                                .text_sm()
+                                                .font_semibold()
+                                                .muted();
+                                        });
+                                        ui.row().w(220).justify_end().children(|ui| {
+                                            ui.text(lang.t("Actions", "操作"))
+                                                .text_sm()
+                                                .font_semibold()
+                                                .muted();
+                                        });
+                                    });
+
+                                // Table rows
+                                ui.scroll().fill().children(|ui| {
+                                    if browser_snap.loading && browser_snap.items.is_empty() {
+                                        ui.column()
+                                            .w_fill()
+                                            .p(36)
+                                            .items_center()
+                                            .gap(8)
+                                            .children(|ui| {
+                                                ui.spinner();
+                                                ui.text(lang.t(
+                                                    "Loading cloud files...",
+                                                    "正在加载云端文件列表...",
+                                                ))
+                                                .muted();
+                                            });
+                                    } else if browser_snap.items.is_empty() {
+                                        let empty_msg = match (&browser_snap.search_query, lang) {
+                                            (Some(q), Lang::En) => {
+                                                format!("No files or folders matching \"{q}\"")
+                                            }
+                                            (Some(q), Lang::Zh) => {
+                                                format!("未找到包含「{q}」的文件或文件夹")
+                                            }
+                                            (None, Lang::En) => {
+                                                "This folder is empty — click Upload Files / Upload Folder above, or drag local files here"
+                                                    .to_string()
+                                            }
+                                            (None, Lang::Zh) => {
+                                                "此文件夹为空 — 点击上方「上传文件 / 上传文件夹」，或直接将本地文件拖到此处"
+                                                    .to_string()
+                                            }
+                                        };
+                                        ui.column()
+                                            .w_fill()
+                                            .p(36)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.text(empty_msg).muted();
+                                            });
+                                    } else {
+                                        for item in &browser_snap.items {
+                                            ui.key(&item.path, |ui| {
+                                                self.render_browser_row(
+                                                    ui,
+                                                    &lib,
+                                                    item,
+                                                    is_searching,
+                                                    browser_snap.renaming_path.as_deref(),
+                                                    browser_snap.confirm_delete.as_ref(),
+                                                    t,
+                                                );
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                    });
+            });
     }
 
-    fn render_name_dialog(
-        &self,
-        kind: NameDialogKind,
+    #[allow(clippy::too_many_arguments)]
+    fn render_browser_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        lib: &LibraryInfo,
+        item: &SearchItem,
+        is_searching: bool,
+        renaming_path: Option<&str>,
+        confirm_delete: Option<&(String, String, bool)>,
         t: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) {
         let lang = self.lang;
-        let (title, subtitle, confirm_label) = match kind {
+        let is_dir = item.kind == ItemKind::Dir;
+        let full_path = item.path.clone();
+        let item_parent = parent_remote_path(&full_path);
+        let is_renaming = renaming_path == Some(full_path.as_str());
+        let is_confirm_del = confirm_delete.is_some_and(|(p, _, _)| p == &full_path);
+
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(9)
+            .items_center()
+            .gap(12)
+            .hover(move |s| s.bg(t.hover))
+            .children(|ui| {
+                // Name cell
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(10)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        render_file_type_chip(ui, is_dir, &item.name, t);
+                        if is_renaming {
+                            if ui
+                                .text_input(&mut self.rename_text)
+                                .placeholder(lang.t("Enter new name", "输入新名称"))
+                                .small()
+                                .autofocus()
+                                .w(260)
+                                .submitted()
+                            {
+                                self.submit_rename();
+                            }
+                        } else {
+                            if is_dir {
+                                if ui.button(&item.name).link().clicked() {
+                                    self.navigate_browser_path(full_path.clone());
+                                }
+                            } else {
+                                ui.text(&item.name).font_medium().truncate();
+                            }
+                            if is_searching {
+                                let loc = if item_parent.is_empty() {
+                                    "/".to_string()
+                                } else {
+                                    format!("/{item_parent}")
+                                };
+                                ui.text(loc)
+                                    .text_size(11.5)
+                                    .text_color(t.outline)
+                                    .truncate();
+                            }
+                        }
+                    });
+
+                // Size cell
+                ui.column().w(86).children(|ui| {
+                    let sz = if is_dir {
+                        "—".to_string()
+                    } else {
+                        fmt_bytes(item.size.unwrap_or(0))
+                    };
+                    ui.text(sz).text_sm().muted();
+                });
+
+                // Modified time cell
+                ui.column().w(132).children(|ui| {
+                    let mt = item
+                        .mtime
+                        .map(fmt_datetime)
+                        .unwrap_or_else(|| "—".to_string());
+                    ui.text(mt).text_sm().muted();
+                });
+
+                // Actions cell
+                ui.row()
+                    .w(220)
+                    .justify_end()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        if is_renaming {
+                            if ui
+                                .button(lang.t("Save", "保存"))
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                self.submit_rename();
+                            }
+                            if ui
+                                .button(lang.t("Cancel", "取消"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                self.cancel_rename();
+                            }
+                        } else if is_confirm_del {
+                            if ui
+                                .button(lang.t("Confirm Delete", "确认删除"))
+                                .danger()
+                                .small()
+                                .clicked()
+                            {
+                                self.execute_delete_entry(full_path.clone(), item.name.clone());
+                            }
+                            if ui
+                                .button(lang.t("Cancel", "取消"))
+                                .outline()
+                                .small()
+                                .clicked()
+                                && let Some(b) = self.browser.as_mut()
+                            {
+                                b.confirm_delete = None;
+                            }
+                        } else {
+                            if ui.button(lang.t("Download", "下载")).small().clicked() {
+                                let target = if is_dir {
+                                    DownloadTarget::Dir {
+                                        library_id: lib.id.clone(),
+                                        library_name: lib.name.clone(),
+                                        remote_path: full_path.clone(),
+                                        name: item.name.clone(),
+                                    }
+                                } else {
+                                    DownloadTarget::File {
+                                        library_id: lib.id.clone(),
+                                        library_name: lib.name.clone(),
+                                        remote_path: full_path.clone(),
+                                        name: item.name.clone(),
+                                    }
+                                };
+                                self.request_download(target);
+                            }
+                            if ui
+                                .button(lang.t("Rename", "重命名"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                self.start_rename(full_path.clone(), item.name.clone());
+                            }
+                            if ui
+                                .button(lang.t("Delete", "删除"))
+                                .danger()
+                                .small()
+                                .clicked()
+                                && let Some(b) = self.browser.as_mut()
+                            {
+                                b.renaming_path = None;
+                                b.confirm_delete =
+                                    Some((full_path.clone(), item.name.clone(), is_dir));
+                            }
+                        }
+                    });
+            });
+        ui.separator();
+    }
+
+    fn render_log_panel(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
+        let lang = self.lang;
+        ui.column()
+            .w_fill()
+            .px(20)
+            .pb(14)
+            .children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .h(140)
+                    .rounded(14)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .shadow(10, 2, t.shadow)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(14)
+                            .py(6)
+                            .bg(t.surface_low)
+                            .border(1, t.border)
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text(lang.t(
+                                    "Live Activity (Sync & Cloud Transfer Log)",
+                                    "实时动态（同步记录与云端上传/下载日志）",
+                                ))
+                                .text_sm()
+                                .font_semibold();
+
+                                if ui
+                                    .button(lang.t("Clear Log", "清空日志"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.logs.clear();
+                                }
+                            });
+
+                        ui.scroll()
+                            .fill()
+                            .px(14)
+                            .py(8)
+                            .gap(4)
+                            .children(|ui| {
+                                if self.logs.is_empty() {
+                                    ui.text(lang.t(
+                                        "No activity yet — click Browse Cloud to manage/transfer files, or link a local folder for auto bidirectional sync.",
+                                        "暂无记录 — 可直接点击「浏览云端」管理/上传/下载文件，或绑定本地目录自动双向同步。",
+                                    ))
+                                    .text_sm()
+                                    .text_color(t.outline);
+                                } else {
+                                    for log in &self.logs {
+                                        let text = match &log.content {
+                                            LogContent::Manager(k) => lang.format_manager_log(k),
+                                            LogContent::Text(s) => s.clone(),
+                                        };
+                                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                            ui.text(format!("[{}]", log.time_text))
+                                                .text_sm()
+                                                .text_color(t.outline);
+                                            ui.text(&log.library_name).text_sm().font_medium();
+                                            ui.text(text)
+                                                .text_sm()
+                                                .text_color(if log.is_error {
+                                                    t.danger
+                                                } else {
+                                                    t.muted
+                                                })
+                                                .truncate();
+                                        });
+                                    }
+                                }
+                            });
+                    });
+            });
+    }
+
+    fn render_name_dialog(&mut self, ui: &mut Ui<'_>) {
+        let lang = self.lang;
+        let (title, subtitle, placeholder, confirm_label) = match self.name_dialog_kind {
             NameDialogKind::CreateLibrary => (
                 lang.t("New Library", "新建资料库"),
-                lang.t("Enter a name for the new cloud library:", "请输入新资料库的名称："),
+                lang.t(
+                    "Enter a name for the new cloud library:",
+                    "请输入新资料库的名称：",
+                ),
+                lang.t("e.g. Work Docs, Photos", "例如：工作文档、照片备份"),
                 lang.t("Create", "创建"),
             ),
             NameDialogKind::CreateFolder => (
@@ -3153,101 +3389,53 @@ impl CloudCoveApp {
                     "Enter a name for the new folder in the current cloud directory:",
                     "请输入要在当前云端目录下新建的文件夹名称：",
                 ),
+                lang.t("New cloud folder name", "输入新建云端文件夹名称"),
                 lang.t("Create", "创建"),
             ),
         };
 
-        div()
-            .id("name-dialog-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(t.backdrop)
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.name_dialog = None;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("name-dialog-card")
-                    .w(px(430.))
-                    .p(px(24.))
-                    .rounded(px(20.))
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.border)
-                    .shadow(t.card_shadow())
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(16.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(t.muted)
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(self.name_dialog_input.clone())
-                    .child(
-                        div()
-                            .pt(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(action_btn(
-                                "btn-name-dlg-cancel",
-                                lang.t("Cancel", "取消"),
-                                false,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.name_dialog = None;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_btn(
-                                "btn-name-dlg-confirm",
-                                confirm_label,
-                                true,
-                                t,
-                                cx.listener(|this, _, _, cx| this.submit_name_dialog(cx)),
-                            )),
-                    ),
-            )
-            .into_any_element()
+        let mut submit = false;
+        ui.dialog(DLG_NAME).title(title).children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| {
+                ui.text(subtitle).text_sm().muted();
+                if ui
+                    .text_input(&mut self.name_dialog_text)
+                    .placeholder(placeholder)
+                    .autofocus()
+                    .w_fill()
+                    .submitted()
+                {
+                    submit = true;
+                }
+                ui.row()
+                    .w_fill()
+                    .justify_end()
+                    .gap(8)
+                    .pt(4)
+                    .children(|ui| {
+                        if ui.button(lang.t("Cancel", "取消")).outline().clicked() {
+                            ui.close_dialog(DLG_NAME);
+                        }
+                        if ui.button(confirm_label).primary().clicked() {
+                            submit = true;
+                        }
+                    });
+            });
+        });
+        if submit {
+            self.submit_name_dialog(ui);
+        }
     }
 
-    fn render_download_dialog(
-        &self,
-        dlg: DownloadDialogState,
-        t: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_download_dialog(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
         let lang = self.lang;
-        let is_settings_only = dlg.target.is_none();
+        let is_settings_only = self.download_dialog.target.is_none();
         let title = if is_settings_only {
-            lang.t("Default Download Folder", "默认下载位置设置").to_string()
+            lang.t("Default Download Folder", "默认下载位置设置")
         } else {
-            lang.t("Choose Download Location", "选择下载保存位置").to_string()
+            lang.t("Choose Download Location", "选择下载保存位置")
         };
-        let subtitle = match (&dlg.target, lang) {
+        let subtitle = match (&self.download_dialog.target, lang) {
             (Some(target), Lang::En) => format!(
                 "Download {} \"{}\" to local folder:",
                 if target.is_dir() { "folder" } else { "file" },
@@ -3268,424 +3456,553 @@ impl CloudCoveApp {
         };
         let has_saved_default = self.config.download_dir.is_some();
 
-        div()
-            .id("dl-dialog-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(t.backdrop)
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.download_dialog = None;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("dl-dialog-card")
-                    .w(px(470.))
-                    .p(px(24.))
-                    .rounded(px(20.))
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.border)
-                    .shadow(t.card_shadow())
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(div().text_size(px(16.5)).font_weight(FontWeight::BOLD).text_color(t.text).child(title))
-                            .child(div().text_size(px(12.5)).text_color(t.muted).child(subtitle)),
-                    )
-                    // Selected folder path + browse button
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(38.))
-                                    .px(px(12.))
-                                    .rounded(px(12.))
-                                    .bg(t.surface_low)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(12.5))
-                                    .text_color(t.text)
-                                    .child(dlg.chosen_dir.display().to_string()),
-                            )
-                            .child(action_btn(
-                                "btn-dlg-pick-dir",
-                                lang.t("Choose Folder...", "选择文件夹..."),
-                                false,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.pick_dialog_download_dir(cx);
-                                }),
-                            )),
-                    )
-                    // Checkbox: remember as default download folder
-                    .when(!is_settings_only, |el| {
-                        el.child(
-                            div()
-                                .id("chk-remember-dl-dir")
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(d) = this.download_dialog.as_mut() {
-                                        d.remember_default = !d.remember_default;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .w(px(16.))
-                                        .h(px(16.))
-                                        .rounded(px(5.))
-                                        .border_1()
-                                        .border_color(if dlg.remember_default { t.primary } else { t.outline })
-                                        .bg(if dlg.remember_default { t.primary } else { t.surface_low })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.))
-                                        .text_color(t.on_primary)
-                                        .child(if dlg.remember_default { "✓" } else { "" }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(t.text)
-                                        .child(lang.t(
-                                            "Always download to this folder by default (don't ask again)",
-                                            "以后默认下载到此文件夹（不再每次弹窗）",
-                                        )),
-                                ),
-                        )
-                    })
-                    // Footer actions
-                    .child(
-                        div()
-                            .pt(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(if is_settings_only && has_saved_default {
-                                danger_btn(
-                                    "btn-dlg-clear-default",
-                                    lang.t("Ask Every Time", "恢复每次询问"),
-                                    t,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.clear_default_download_dir(cx);
-                                    }),
-                                )
-                                .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(action_btn(
-                                        "btn-dlg-cancel",
-                                        lang.t("Cancel", "取消"),
-                                        false,
-                                        t,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.download_dialog = None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(action_btn(
-                                        "btn-dlg-confirm",
-                                        if is_settings_only {
-                                            lang.t("Save Default", "保存为默认目录")
-                                        } else {
-                                            lang.t("Download", "开始下载")
-                                        },
-                                        true,
-                                        t,
-                                        cx.listener(|this, _, _, cx| this.confirm_download_dialog(cx)),
-                                    )),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
+        let mut action = 0u8; // 1 = confirm, 2 = clear default
+        ui.dialog(DLG_DOWNLOAD).title(title).children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| {
+                ui.text(&subtitle).text_sm().muted();
 
-    fn render_library_card(
-        &self,
-        lib: LibraryInfo,
-        binding: Option<SyncBinding>,
-        status: Option<BindingStatus>,
-        t: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let lang = self.lang;
-        let (status_label, st_bg, st_fg) = match (&binding, &status) {
-            (None, _) => (
-                lang.t("Not linked locally", "未绑定本地目录").to_string(),
-                t.surface_container,
-                t.muted,
-            ),
-            (Some(_), Some(BindingStatus::Syncing(stats))) => (
-                format_syncing_badge(lang, *stats),
-                t.primary_c,
-                t.on_primary_c,
-            ),
-            (Some(_), Some(BindingStatus::Synced { last_sync_ms })) => (
-                match lang {
-                    Lang::En => format!("Synced {}", fmt_clock(*last_sync_ms)),
-                    Lang::Zh => format!("已同步 {}", fmt_clock(*last_sync_ms)),
-                },
-                t.success_c,
-                t.on_success_c,
-            ),
-            (Some(_), Some(BindingStatus::Paused)) => (
-                lang.t("Paused", "已暂停").to_string(),
-                t.tertiary_c,
-                t.on_tertiary_c,
-            ),
-            (Some(_), Some(BindingStatus::Error(e))) => (
-                match lang {
-                    Lang::En => format!("Sync error: {}", e.chars().take(36).collect::<String>()),
-                    Lang::Zh => format!("同步异常: {}", e.chars().take(36).collect::<String>()),
-                },
-                t.danger_c,
-                t.on_danger_c,
-            ),
-            (Some(_), _) => (
-                lang.t("Watching", "监听中").to_string(),
-                t.success_c,
-                t.on_success_c,
-            ),
-        };
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.row()
+                        .w(Sizing::FILL)
+                        .h(34)
+                        .px(10)
+                        .rounded(8)
+                        .bg(t.surface_low)
+                        .border(1, t.border)
+                        .items_center()
+                        .overflow_hidden()
+                        .children(|ui| {
+                            ui.text(self.download_dialog.chosen_dir.display().to_string())
+                                .text_sm()
+                                .truncate();
+                        });
+                    if ui
+                        .button(lang.t("Choose Folder...", "选择文件夹..."))
+                        .outline()
+                        .clicked()
+                    {
+                        let dialog = FileDialog::open_folder()
+                            .title(lang.t("Choose local download folder", "选择本地下载保存文件夹"))
+                            .directory(self.download_dialog.chosen_dir.clone());
+                        ui.show_file_dialog(FD_PICK_DL_DIR, dialog);
+                    }
+                });
 
-        let lib_id = lib.id.clone();
-        let lib_for_browse = lib.clone();
-        let lib_for_title = lib.clone();
-        let right_actions = match binding.clone() {
-            None => {
-                let lib_for_pick = lib.clone();
-                div()
-                    .flex()
+                if !is_settings_only {
+                    ui.checkbox(
+                        &mut self.download_dialog.remember_default,
+                        lang.t(
+                            "Always download to this folder by default (don't ask again)",
+                            "以后默认下载到此文件夹（不再每次弹窗）",
+                        ),
+                    );
+                }
+
+                ui.row()
+                    .w_fill()
+                    .justify_between()
                     .items_center()
-                    .gap(px(8.))
-                    .child(soft_btn(
-                        SharedString::from(format!("browse-{lib_id}")),
-                        lang.t("Browse Cloud", "浏览云端"),
-                        t,
-                        cx.listener(move |this, _, _, cx| this.open_cloud_browser(lib_for_browse.clone(), cx)),
-                    ))
-                    .child(action_btn(
-                        SharedString::from(format!("pick-{lib_id}")),
-                        lang.t("Link Local Sync", "绑定本地目录"),
-                        true,
-                        t,
-                        cx.listener(move |this, _, _, cx| this.pick_folder_for_library(lib_for_pick.clone(), cx)),
-                    ))
-                    .into_any_element()
-            }
-            Some(b) => {
-                let open_path = b.local_dir.clone();
-                let id_sync = lib_id.clone();
-                let id_pause = lib_id.clone();
-                let id_unbind = lib_id.clone();
-                let show_retry =
-                    matches!(status, Some(BindingStatus::Error(_))) && !b.paused && !self.global_paused;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(soft_btn(
-                        SharedString::from(format!("browse-{lib_id}")),
-                        lang.t("Browse Cloud", "浏览云端"),
-                        t,
-                        cx.listener(move |this, _, _, cx| this.open_cloud_browser(lib_for_browse.clone(), cx)),
-                    ))
-                    .when(show_retry, |el| {
-                        el.child(action_btn(
-                            SharedString::from(format!("sync-{lib_id}")),
-                            lang.t("Retry", "重试"),
-                            false,
-                            t,
-                            cx.listener(move |this, _, _, cx| {
-                                this.manager.trigger_now(&id_sync);
-                                let msg = this.lang.t("Sync retry triggered", "已触发重试同步");
-                                this.push_toast(msg, cx);
-                            }),
-                        ))
-                    })
-                    .child(action_btn(
-                        SharedString::from(format!("open-{lib_id}")),
-                        lang.t("Open Folder", "打开目录"),
-                        false,
-                        t,
-                        cx.listener(move |_this, _, _, cx| cx.reveal_path(&open_path)),
-                    ))
-                    .child(action_btn(
-                        SharedString::from(format!("pause-{lib_id}")),
-                        if b.paused {
-                            lang.t("Resume Sync", "恢复同步")
+                    .pt(4)
+                    .children(|ui| {
+                        if is_settings_only && has_saved_default {
+                            if ui
+                                .button(lang.t("Ask Every Time", "恢复每次询问"))
+                                .danger()
+                                .clicked()
+                            {
+                                action = 2;
+                            }
                         } else {
-                            lang.t("Pause", "暂停同步")
-                        },
-                        false,
-                        t,
-                        cx.listener(move |this, _, _, cx| this.toggle_binding_pause(&id_pause, cx)),
-                    ))
-                    .child(danger_btn(
-                        SharedString::from(format!("unbind-{lib_id}")),
-                        lang.t("Unlink", "解绑"),
-                        t,
-                        cx.listener(move |this, _, _, cx| this.unbind_library(&id_unbind, cx)),
-                    ))
-                    .into_any_element()
-            }
-        };
+                            ui.spacer();
+                        }
 
-        let mode_badge = binding.as_ref().map(|b| {
-            let label = match b.mode {
-                SyncMode::Bidirectional => lang.t("Bidirectional", "双向同步"),
-                SyncMode::UploadOnly => lang.t("Upload only", "仅上传"),
-            };
-            badge(label, t.surface_container, t.muted)
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button(lang.t("Cancel", "取消")).outline().clicked() {
+                                ui.close_dialog(DLG_DOWNLOAD);
+                            }
+                            let confirm_label = if is_settings_only {
+                                lang.t("Save Default", "保存为默认目录")
+                            } else {
+                                lang.t("Download", "开始下载")
+                            };
+                            if ui.button(confirm_label).primary().clicked() {
+                                action = 1;
+                            }
+                        });
+                    });
+            });
         });
 
-        div()
-            .px(px(18.))
-            .py(px(15.))
-            .rounded(px(18.))
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
-            .shadow(t.card_shadow())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .w(px(40.))
-                            .h(px(40.))
-                            .rounded(px(12.))
-                            .bg(t.primary_c)
-                            .text_color(t.primary)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("▤"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("lib-title-{lib_id}")))
-                                            .cursor_pointer()
-                                            .text_size(px(15.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text)
-                                            .hover(move |s| s.text_color(t.primary))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_cloud_browser(lib_for_title.clone(), cx);
-                                            }))
-                                            .child(lib.name.clone()),
-                                    )
-                                    .child(badge(&status_label, st_bg, st_fg))
-                                    .when_some(mode_badge, |el, b| el.child(b)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .text_size(px(12.))
-                                    .text_color(t.muted)
-                                    .child(match lang {
-                                        Lang::En => format!("{} file(s) · {}", lib.files, fmt_bytes(lib.bytes)),
-                                        Lang::Zh => format!("{} 个文件 · {}", lib.files, fmt_bytes(lib.bytes)),
-                                    })
-                                    .when_some(binding, |el, b| {
-                                        el.child(
-                                            div()
-                                                .text_color(t.outline)
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(b.local_dir.display().to_string()),
-                                        )
-                                    }),
-                            ),
-                    ),
-            )
-            .child(right_actions)
-            .into_any_element()
+        match action {
+            1 => self.confirm_download_dialog(ui),
+            2 => self.clear_default_download_dir(ui),
+            _ => {}
+        }
     }
-}
 
-impl Render for CloudCoveApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.config.account.is_none() {
-            self.render_auth(cx).into_any_element()
-        } else {
-            self.render_workspace(cx).into_any_element()
+    fn open_storage_dialog(&mut self) {
+        self.confirm_clear_all_history = false;
+        self.confirm_clear_lib_history = None;
+        self.open_storage_dialog_next = true;
+        self.refresh_storage_detail();
+    }
+
+    fn refresh_storage_detail(&mut self) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        self.loading_storage = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.storage_detail().await;
+            send_event(&tx, &waker, UiEvent::StorageDetailLoaded(result));
+        });
+    }
+
+    fn run_storage_cleanup(&mut self, clear_history: bool) {
+        if self.gc_busy {
+            return;
+        }
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        self.gc_busy = true;
+        let label = self.lang.t("Storage", "存储空间").to_string();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.run_gc(0, clear_history).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::GcDone {
+                    label,
+                    clear_history,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn clear_single_library_history(&mut self, lib_id: String, lib_name: String) {
+        if self.gc_busy {
+            return;
+        }
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        self.gc_busy = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.clear_library_history(&lib_id).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::GcDone {
+                    label: lib_name,
+                    clear_history: true,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn render_storage_dialog(
+        &mut self,
+        ui: &mut Ui<'_>,
+        storage: StorageBreakdown,
+        t: ThemePalette,
+    ) {
+        let lang = self.lang;
+        let detail = self.storage_detail.clone();
+        let display_storage = match &detail {
+            Some(d) => StorageBreakdown {
+                current: d.current,
+                history: d.history.saturating_add(d.reclaimable),
+                used: d.used,
+                quota: d.quota.max(1),
+            },
+            None => storage,
+        };
+        let reclaimable = detail.as_ref().map_or(0, |d| d.reclaimable);
+        let detail_by_id: HashMap<String, LibraryStorageInfo> = detail
+            .as_ref()
+            .map(|d| {
+                d.libraries
+                    .iter()
+                    .map(|l| (l.id.clone(), l.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (cur_frac, hist_frac) = display_storage.fractions();
+        let libs = self.libraries.clone();
+        let mut run_gc_only = false;
+        let mut run_clear_all = false;
+        let mut clear_single: Option<(String, String)> = None;
+
+        ui.dialog(DLG_STORAGE)
+            .title(lang.t("Storage Management", "存储空间管理"))
+            .children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    // Dual-segment progress bar
+                    render_storage_bar(ui, Sizing::FILL, 10.0, cur_frac, hist_frac, t);
+
+                    // 3-column breakdown stats
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        render_storage_stat_box(
+                            ui,
+                            lang.t("Current Files", "当前文件"),
+                            fmt_bytes(display_storage.current),
+                            Some(t.primary),
+                            t,
+                        );
+                        render_storage_stat_box(
+                            ui,
+                            lang.t("History & Reclaimable", "历史与待回收"),
+                            fmt_bytes(display_storage.history),
+                            Some(HISTORY_COLOR),
+                            t,
+                        );
+                        render_storage_stat_box(
+                            ui,
+                            lang.t("Total / Quota", "已用 / 配额"),
+                            format!(
+                                "{} / {}",
+                                fmt_bytes(display_storage.used),
+                                fmt_bytes(display_storage.quota)
+                            ),
+                            None,
+                            t,
+                        );
+                    });
+
+                    ui.text(lang.t(
+                        "CloudCove keeps deleted and overwritten files in snapshot history so you can restore them. Reclaim unreferenced space now, or clear historical snapshots to free space immediately (current files remain untouched).",
+                        "为防止误删，CloudCove 默认保留历史快照版本。你可以立即回收无引用残留数据，或清理旧历史快照以立即释放云端空间（当前最新文件不受影响）。",
+                    ))
+                    .text_sm()
+                    .muted();
+
+                    if reclaimable > 0 {
+                        let note = match lang {
+                            Lang::En => format!(
+                                "Additional {} of unreferenced space (deleted libraries or orphan chunks) can be freed via \"Reclaim Space Now\".",
+                                fmt_bytes(reclaimable)
+                            ),
+                            Lang::Zh => format!(
+                                "另有 {} 无引用待回收空间（来自已删除资料库或中断上传残留），可点击「立即回收空间」释放。",
+                                fmt_bytes(reclaimable)
+                            ),
+                        };
+                        ui.text(note).text_sm().muted();
+                    }
+
+                    // Per-library history cleanup list (when there are libraries)
+                    if !libs.is_empty() {
+                        ui.column()
+                            .w_fill()
+                            .gap(6)
+                            .p(10)
+                            .rounded(10)
+                            .bg(t.surface_low)
+                            .border(1, t.border)
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().justify_between().children(|ui| {
+                                    ui.text(lang.t(
+                                        "Clear history by library",
+                                        "按资料库清理历史版本",
+                                    ))
+                                    .text_sm()
+                                    .font_medium()
+                                    .muted();
+                                    if self.loading_storage {
+                                        ui.text(lang.t("Calculating...", "统计中..."))
+                                            .text_sm()
+                                            .muted();
+                                    }
+                                });
+
+                                for lib in &libs {
+                                    let confirming = self
+                                        .confirm_clear_lib_history
+                                        .as_deref()
+                                        == Some(lib.id.as_str());
+                                    let lib_info = detail_by_id.get(&lib.id);
+                                    let has_history = lib_info
+                                        .map(|i| i.history_commits > 0)
+                                        .unwrap_or(true);
+                                    let meta_text = match lib_info {
+                                        Some(info) if info.history_commits > 0 => match lang {
+                                            Lang::En => format!(
+                                                "History {} · {} old snapshot(s)",
+                                                fmt_bytes(info.history_bytes),
+                                                info.history_commits
+                                            ),
+                                            Lang::Zh => format!(
+                                                "历史占用 {} · {} 条旧快照",
+                                                fmt_bytes(info.history_bytes),
+                                                info.history_commits
+                                            ),
+                                        },
+                                        Some(_) => lang
+                                            .t("No old snapshots", "无历史版本")
+                                            .to_string(),
+                                        None if self.loading_storage => lang
+                                            .t("Calculating history...", "正在统计历史占用...")
+                                            .to_string(),
+                                        None => match lang {
+                                            Lang::En => {
+                                                format!("Current {}", fmt_bytes(lib.bytes))
+                                            }
+                                            Lang::Zh => {
+                                                format!("当前文件 {}", fmt_bytes(lib.bytes))
+                                            }
+                                        },
+                                    };
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(8)
+                                        .children(|ui| {
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .gap(8)
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(&lib.name)
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .truncate();
+                                                    ui.text(&meta_text)
+                                                        .text_sm()
+                                                        .muted()
+                                                        .truncate();
+                                                });
+                                            ui.row().items_center().gap(6).children(|ui| {
+                                                if confirming {
+                                                    if ui
+                                                        .button(lang.t("Confirm", "确认清理"))
+                                                        .danger()
+                                                        .small()
+                                                        .disabled(self.gc_busy)
+                                                        .clicked()
+                                                    {
+                                                        clear_single =
+                                                            Some((lib.id.clone(), lib.name.clone()));
+                                                    }
+                                                    if ui
+                                                        .button(lang.t("Cancel", "取消"))
+                                                        .outline()
+                                                        .small()
+                                                        .disabled(self.gc_busy)
+                                                        .clicked()
+                                                    {
+                                                        self.confirm_clear_lib_history = None;
+                                                    }
+                                                } else if ui
+                                                    .button(lang.t("Clear History", "清理历史"))
+                                                    .outline()
+                                                    .small()
+                                                    .disabled(self.gc_busy || !has_history)
+                                                    .clicked()
+                                                {
+                                                    self.confirm_clear_all_history = false;
+                                                    self.confirm_clear_lib_history =
+                                                        Some(lib.id.clone());
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                    }
+
+                    // Global cleanup actions
+                    if self.confirm_clear_all_history {
+                        ui.alert(lang.t(
+                            "Clear all old snapshots across every library and empty deleted-library trash? Current files will NOT be affected, and history cannot be restored.",
+                            "确定清理所有资料库的旧历史快照并清空回收站吗？当前最新文件不受影响，清理后历史版本无法恢复。",
+                        ))
+                        .warning();
+                    }
+
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .gap(8)
+                        .pt(4)
+                        .children(|ui| {
+                            ui.row().items_center().gap(8).children(|ui| {
+                                if self.confirm_clear_all_history {
+                                    if ui
+                                        .button(lang.t(
+                                            "Confirm Clear All History",
+                                            "确认清理全部历史",
+                                        ))
+                                        .danger()
+                                        .loading(self.gc_busy)
+                                        .clicked()
+                                    {
+                                        run_clear_all = true;
+                                    }
+                                    if ui
+                                        .button(lang.t("Cancel", "取消"))
+                                        .outline()
+                                        .disabled(self.gc_busy)
+                                        .clicked()
+                                    {
+                                        self.confirm_clear_all_history = false;
+                                    }
+                                } else {
+                                    if ui
+                                        .button(lang.t("Reclaim Space Now", "立即回收空间"))
+                                        .outline()
+                                        .loading(self.gc_busy)
+                                        .clicked()
+                                    {
+                                        run_gc_only = true;
+                                    }
+                                    if ui
+                                        .button(lang.t(
+                                            "Clear All History & Reclaim",
+                                            "清理全部历史并回收",
+                                        ))
+                                        .danger()
+                                        .disabled(self.gc_busy)
+                                        .clicked()
+                                    {
+                                        self.confirm_clear_lib_history = None;
+                                        self.confirm_clear_all_history = true;
+                                    }
+                                }
+                            });
+
+                            if ui
+                                .button(lang.t("Close", "关闭"))
+                                .outline()
+                                .disabled(self.gc_busy)
+                                .clicked()
+                            {
+                                ui.close_dialog(DLG_STORAGE);
+                            }
+                        });
+                });
+            });
+
+        if ui.dialog_dismissed(DLG_STORAGE) {
+            self.confirm_clear_all_history = false;
+            self.confirm_clear_lib_history = None;
+        }
+        if run_gc_only {
+            self.run_storage_cleanup(false);
+        } else if run_clear_all {
+            self.run_storage_cleanup(true);
+        } else if let Some((id, name)) = clear_single {
+            self.clear_single_library_history(id, name);
         }
     }
 }
 
-fn brand_icon_image() -> Arc<Image> {
-    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    ICON.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../assets/brand-mark.png").to_vec(),
-        ))
-    })
-    .clone()
+impl App for CloudCoveApp {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(app.waker());
+        }
+        self.start_background_tasks();
+        self.drain_events();
+
+        // macOS: keep syncing in background when window is closed, and reopen when clicking Dock icon.
+        #[cfg(target_os = "macos")]
+        {
+            if app.reopened() && app.windows().is_empty() {
+                app.open_window(Window::MAIN, self.window_options());
+            }
+        }
+        // Windows / Linux: quit when the main window closes.
+        #[cfg(not(target_os = "macos"))]
+        {
+            if app.windows().is_empty() {
+                self.manager.stop_all();
+                app.quit();
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.poll_file_dialogs(ui);
+        self.flush_pending_ui_state(ui);
+
+        let current_theme = self.effective_theme(ui);
+        let t = current_theme.palette();
+
+        if self.config.account.is_none() {
+            self.render_auth(ui, current_theme, t);
+        } else {
+            self.render_workspace(ui, current_theme, t);
+        }
+    }
 }
 
-fn brand_mark(_t: ThemePalette, large: bool) -> impl IntoElement {
-    let size = if large { px(60.) } else { px(38.) };
-    img(brand_icon_image())
-        .w(size)
-        .h(size)
-        .flex_shrink_0()
+const HISTORY_COLOR: Color = Color::hex(0xf59e0b);
+
+fn render_storage_bar(
+    ui: &mut Ui<'_>,
+    width: impl Into<Sizing>,
+    height: f32,
+    cur_frac: f32,
+    hist_frac: f32,
+    t: ThemePalette,
+) {
+    let track = t.surface_container;
+    let cur_col = t.primary;
+    let r = height * 0.5;
+    ui.canvas(width, height).paint(move |p| {
+        let (w, h) = p.size();
+        p.rounded(Rect::new(0.0, 0.0, w, h), r, track);
+        let cur_w = (w * cur_frac).clamp(0.0, w);
+        let hist_w = (w * hist_frac).clamp(0.0, w - cur_w);
+        if cur_w > 0.0 {
+            let draw_w = cur_w.max(h.min(w));
+            p.rounded(Rect::new(0.0, 0.0, draw_w, h), r, cur_col);
+        }
+        if hist_w > 0.0 {
+            let start_x = cur_w.min(w);
+            let draw_w = hist_w.max(h.min(w - start_x));
+            p.rounded(Rect::new(start_x, 0.0, draw_w, h), r, HISTORY_COLOR);
+        }
+    });
 }
 
-fn file_type_chip(is_dir: bool, name: &str, t: ThemePalette) -> impl IntoElement {
+fn render_storage_stat_box(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: String,
+    dot_color: Option<Color>,
+    t: ThemePalette,
+) {
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(4)
+        .rounded(10)
+        .bg(t.surface_low)
+        .border(1, t.border)
+        .children(|ui| {
+            ui.row().items_center().gap(6).children(|ui| {
+                if let Some(col) = dot_color {
+                    ui.column().size(8, 8).rounded_full().bg(col).children(|_| {});
+                }
+                ui.text(label).text_size(11.5).muted();
+            });
+            ui.text(value).font_semibold();
+        });
+}
+
+fn render_file_type_chip(ui: &mut Ui<'_>, is_dir: bool, name: &str, t: ThemePalette) {
     let (bg, fg, glyph) = if is_dir {
         (t.primary_c, t.primary, "▤")
     } else {
@@ -3698,364 +4015,162 @@ fn file_type_chip(is_dir: bool, name: &str, t: ThemePalette) -> impl IntoElement
             "zip" | "tar" | "gz" | "tgz" | "rar" | "7z" | "bz2" | "xz" => {
                 (t.tertiary_c, t.tertiary, "ZIP")
             }
-            "md" | "txt" | "json" | "xml" | "csv" | "yaml" | "yml" | "js" | "ts" | "rs"
-            | "py" | "css" | "html" | "log" | "toml" | "sh" | "doc" | "docx" => {
+            "md" | "txt" | "json" | "xml" | "csv" | "yaml" | "yml" | "js" | "ts" | "rs" | "py"
+            | "css" | "html" | "log" | "toml" | "sh" | "doc" | "docx" => {
                 (t.surface_container, t.secondary, "DOC")
             }
             _ => (t.surface_container, t.muted, "FILE"),
         }
     };
-    let text_sz = if is_dir { px(13.) } else { px(9.5) };
-    div()
-        .w(px(30.))
-        .h(px(30.))
-        .rounded(px(9.))
+    let text_sz = if is_dir { 13.0 } else { 9.0 };
+    ui.column()
+        .size(30, 30)
+        .rounded(8)
         .bg(bg)
-        .text_color(fg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(text_sz)
-        .font_weight(FontWeight::BOLD)
-        .child(glyph)
-}
-
-fn field_block(label: &'static str, input: Entity<TextInput>, t: ThemePalette) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.muted)
-                .child(label),
-        )
-        .child(input)
-}
-
-fn badge(text: &str, bg: Rgba, fg: Rgba) -> impl IntoElement {
-    div()
-        .px(px(10.))
-        .py(px(3.))
-        .rounded_full()
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(11.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .whitespace_nowrap()
-        .child(text.to_string())
-}
-
-fn theme_toggle_btn(
-    id: impl Into<ElementId>,
-    lang: Lang,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let label = if t.is_dark {
-        lang.t("☾ Dark", "☾ 深色")
-    } else {
-        lang.t("☀ Light", "☀ 浅色")
-    };
-    let bg = if t.is_dark { t.primary_c } else { t.surface };
-    let fg = if t.is_dark { t.on_primary_c } else { t.text };
-    let border = if t.is_dark { t.primary_c } else { t.border };
-    let hover_bg = if t.is_dark { t.surface_high } else { t.hover };
-    div()
-        .id(id.into())
-        .px(px(12.))
-        .h(px(32.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-        .bg(bg)
-        .text_color(fg)
-        .border_1()
-        .border_color(border)
-        .hover(move |s| s.bg(hover_bg))
-        .on_click(on_click)
-        .child(label)
-}
-
-fn lang_toggle_btn(
-    id: impl Into<ElementId>,
-    lang: Lang,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let en_active = lang == Lang::En;
-    div()
-        .id(id.into())
-        .px(px(12.))
-        .h(px(32.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(4.))
-        .cursor_pointer()
-        .text_size(px(12.))
-        .whitespace_nowrap()
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.border)
-        .hover(move |s| s.bg(t.hover))
-        .on_click(on_click)
-        .child(
-            div()
-                .font_weight(if en_active {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if en_active { t.primary } else { t.muted })
-                .child("EN"),
-        )
-        .child(div().text_color(t.border).child("/"))
-        .child(
-            div()
-                .font_weight(if !en_active {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if !en_active { t.primary } else { t.muted })
-                .child("中文"),
-        )
-}
-
-fn switch_toggle(
-    id: impl Into<ElementId>,
-    label: &str,
-    checked: bool,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let track_bg = if checked { t.primary } else { t.surface_high };
-    let track_border = if checked { t.primary } else { t.outline };
-    let thumb_bg = if checked { t.on_primary } else { t.outline };
-    div()
-        .id(id.into())
-        .px(px(12.))
-        .h(px(32.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .cursor_pointer()
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.border)
-        .hover(move |s| s.bg(t.hover))
-        .on_click(on_click)
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if checked { t.text } else { t.muted })
-                .whitespace_nowrap()
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .w(px(34.))
-                .h(px(20.))
-                .px(px(2.))
-                .rounded_full()
-                .bg(track_bg)
-                .border_1()
-                .border_color(track_border)
-                .flex()
-                .items_center()
-                .when(checked, |el| el.justify_end())
-                .child(div().w(px(14.)).h(px(14.)).rounded_full().bg(thumb_bg)),
-        )
-}
-
-fn action_btn(
-    id: impl Into<ElementId>,
-    label: &str,
-    primary: bool,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px(px(14.))
-        .h(px(32.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.5))
-        .font_weight(if primary {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .whitespace_nowrap()
-        .bg(if primary { t.primary } else { t.surface })
-        .text_color(if primary { t.on_primary } else { t.text })
-        .border_1()
-        .border_color(if primary { t.primary } else { t.border })
-        .hover(move |s| s.bg(if primary { t.primary_h } else { t.hover }))
-        .on_click(on_click)
-        .child(label.to_string())
-}
-
-fn soft_btn(
-    id: impl Into<ElementId>,
-    label: &str,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px(px(14.))
-        .h(px(32.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .whitespace_nowrap()
-        .bg(t.primary_c)
-        .text_color(t.on_primary_c)
-        .hover(move |s| s.bg(t.surface_high))
-        .on_click(on_click)
-        .child(label.to_string())
-}
-
-fn danger_btn(
-    id: impl Into<ElementId>,
-    label: &str,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px(px(12.))
-        .h(px(32.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.5))
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-        .bg(t.surface)
-        .text_color(t.danger)
-        .border_1()
-        .border_color(t.border)
-        .hover(move |s| s.bg(t.danger_c).text_color(t.on_danger_c).border_color(t.danger_c))
-        .on_click(on_click)
-        .child(label.to_string())
-}
-
-fn small_btn(
-    id: impl Into<ElementId>,
-    label: &str,
-    primary: bool,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px(px(11.))
-        .h(px(27.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-        .bg(if primary { t.primary } else { t.surface })
-        .text_color(if primary { t.on_primary } else { t.text })
-        .border_1()
-        .border_color(if primary { t.primary } else { t.border })
-        .hover(move |s| s.bg(if primary { t.primary_h } else { t.hover }))
-        .on_click(on_click)
-        .child(label.to_string())
-}
-
-fn small_soft_btn(
-    id: impl Into<ElementId>,
-    label: &str,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px(px(11.))
-        .h(px(27.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .whitespace_nowrap()
-        .bg(t.primary_c)
-        .text_color(t.on_primary_c)
-        .hover(move |s| s.bg(t.surface_high))
-        .on_click(on_click)
-        .child(label.to_string())
-}
-
-fn small_danger_btn(
-    id: impl Into<ElementId>,
-    label: &str,
-    t: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px(px(11.))
-        .h(px(27.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-        .bg(t.surface)
-        .text_color(t.danger)
-        .border_1()
-        .border_color(t.border)
-        .hover(move |s| s.bg(t.danger_c).text_color(t.on_danger_c).border_color(t.danger_c))
-        .on_click(on_click)
-        .child(label.to_string())
+        .center()
+        .children(|ui| {
+            ui.text(glyph).text_size(text_sz).font_bold().text_color(fg);
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BindingStatus, HashMap, Lang, ThemeMode, TransferStats, WindowAppearance, fmt_speed,
-        format_global_speed, format_syncing_badge,
+        AccountConfig, Arc, BindingStatus, CloudBrowserState, CloudCoveApp, HashMap, ItemKind,
+        Lang, LibraryInfo, PathBuf, Runtime, SearchItem, StorageBreakdown, SyncManager, ThemeMode,
+        TransferStats, Usage, dark_cpui_theme, fmt_speed, format_global_speed,
+        format_syncing_badge, light_cpui_theme,
     };
 
     #[test]
+    fn computes_storage_breakdown_with_inferred_history() {
+        let empty_lib = LibraryInfo {
+            id: "l1".into(),
+            name: "myfile".into(),
+            head: None,
+            seq: 2,
+            bytes: 0,
+            files: 0,
+            created: 0,
+            updated: 0,
+        };
+        // Even before GC updates server `history`, deleting all files from libraries infers history/reclaimable space.
+        let pre_gc = Usage {
+            current: 678 * 1024 * 1024,
+            history: 0,
+            quota: 9 * 1024 * 1024 * 1024,
+        };
+        let bd = StorageBreakdown::from_usage(Some(&pre_gc), &[empty_lib]);
+        assert_eq!(bd.current, 0);
+        assert_eq!(bd.history, 678 * 1024 * 1024);
+        assert_eq!(bd.used, 678 * 1024 * 1024);
+
+        // With active files + explicit server history
+        let active_lib = LibraryInfo {
+            id: "l2".into(),
+            name: "docs".into(),
+            head: None,
+            seq: 3,
+            bytes: 200,
+            files: 1,
+            created: 0,
+            updated: 0,
+        };
+        let post_gc = Usage {
+            current: 200,
+            history: 300,
+            quota: 1000,
+        };
+        let bd2 = StorageBreakdown::from_usage(Some(&post_gc), &[active_lib]);
+        assert_eq!(bd2.current, 200);
+        assert_eq!(bd2.history, 300);
+        assert_eq!(bd2.fractions(), (0.2, 0.3));
+    }
+
+    #[test]
+    fn renders_auth_workspace_and_browser_offscreen() {
+        let rt = Arc::new(Runtime::new().unwrap());
+        let dir = std::env::temp_dir().join("cloudcove-cpui-render-test");
+        let manager = SyncManager::new(rt.handle().clone());
+        let mut app = CloudCoveApp::new(rt, dir, manager);
+        app.config.account = None;
+
+        let mut target = cpui::Offscreen::new(960.0, 640.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(light_cpui_theme());
+
+        // 1. Auth screen (light)
+        ctx.frame(&mut target, &mut app);
+        let snap = target.snapshot();
+        assert_eq!((snap.width, snap.height), (960, 640));
+        assert!(snap.pixels.iter().any(|&p| p != snap.pixels[0]));
+
+        // 2. Workspace library list (dark)
+        app.config.account = Some(AccountConfig {
+            server_url: "http://localhost:8787".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            token: "tok".into(),
+            device_id: "dev1".into(),
+            device_name: "Mac".into(),
+        });
+        let lib = LibraryInfo {
+            id: "lib-1".into(),
+            name: "Documents".into(),
+            head: None,
+            seq: 1,
+            files: 3,
+            bytes: 4096,
+            created: 0,
+            updated: 0,
+        };
+        app.libraries = vec![lib.clone()];
+        let mut dark_ctx = cpui::Context::new(dark_cpui_theme());
+        dark_ctx.frame(&mut target, &mut app);
+        assert_eq!(target.snapshot().pixels.len(), 960 * 640);
+
+        // 3. Cloud file browser
+        app.browser = Some(CloudBrowserState {
+            library: lib,
+            path: "work/reports".into(),
+            items: vec![
+                SearchItem {
+                    path: "work/reports/2026".into(),
+                    name: "2026".into(),
+                    kind: ItemKind::Dir,
+                    sha: String::new(),
+                    size: None,
+                    mtime: Some(1_700_000_000_000),
+                    chunks: None,
+                },
+                SearchItem {
+                    path: "work/reports/summary.pdf".into(),
+                    name: "summary.pdf".into(),
+                    kind: ItemKind::File,
+                    sha: "abc".into(),
+                    size: Some(2048),
+                    mtime: Some(1_700_000_000_000),
+                    chunks: None,
+                },
+            ],
+            search_query: None,
+            search_truncated: false,
+            loading: false,
+            error: None,
+            busy_text: None,
+            renaming_path: None,
+            confirm_delete: None,
+            last_downloaded_path: Some(PathBuf::from("/tmp/summary.pdf")),
+        });
+        dark_ctx.frame(&mut target, &mut app);
+        assert_eq!(target.snapshot().pixels.len(), 960 * 640);
+    }
+
+    #[test]
     fn resolves_and_toggles_theme_mode() {
-        assert_eq!(ThemeMode::resolve(Some("dark"), WindowAppearance::Light), ThemeMode::Dark);
-        assert_eq!(ThemeMode::resolve(Some("light"), WindowAppearance::Dark), ThemeMode::Light);
-        assert_eq!(ThemeMode::resolve(None, WindowAppearance::Dark), ThemeMode::Dark);
-        assert_eq!(ThemeMode::resolve(None, WindowAppearance::Light), ThemeMode::Light);
+        assert_eq!(ThemeMode::resolve(Some("dark"), false), ThemeMode::Dark);
+        assert_eq!(ThemeMode::resolve(Some("light"), true), ThemeMode::Light);
+        assert_eq!(ThemeMode::resolve(None, true), ThemeMode::Dark);
+        assert_eq!(ThemeMode::resolve(None, false), ThemeMode::Light);
         assert_eq!(ThemeMode::Light.toggle(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
         assert_eq!(ThemeMode::Dark.code(), "dark");

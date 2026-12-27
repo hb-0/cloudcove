@@ -1,8 +1,8 @@
-# CloudCove Desktop Sync Client (Rust + GPUI)
+# CloudCove Desktop Sync Client (Rust + CPUI)
 
 English | [简体中文](README.zh-CN.md)
 
-Cross-platform native desktop sync client built with Rust and GPUI 0.3 for **macOS** and **Windows**:
+Cross-platform native desktop sync client built with Rust and CPUI 0.4 (pure CPU rendering, no GPU required) for **macOS** and **Windows**:
 
 - **Native GUI**: Login/registration, cloud library management, native OS folder picker binding, real-time sync status badges, and live activity logs.
 - **Automatic Bidirectional Sync**: Native OS filesystem watcher (macOS FSEvents / Windows ReadDirectoryChangesW, 500ms debounce) + remote WebSocket push notifications.
@@ -28,7 +28,7 @@ cd client
 ./scripts/bundle-macos.sh --dmg  # Output: client/dist/CloudCove-macos-<arch>.dmg
 ```
 
-> Note: `gpui_platform` is configured with `runtime_shaders`, so only macOS Command Line Tools are required (no full Xcode installation needed).
+> Note: CPUI renders entirely on the CPU without Metal shaders, so only macOS Command Line Tools are required (no full Xcode installation needed).
 
 ### Windows (build locally or via GitHub Actions)
 

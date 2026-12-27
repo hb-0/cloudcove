@@ -218,19 +218,70 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
     });
   }
 
+  if (is("GET", "v1", "me", "storage")) {
+    const libs = await listLibraries(env, who.user);
+    const refs = await Promise.all(
+      libs.map(async (l) => {
+        const r = await libraryStub(env, l.id).snapshotRefs(who.user);
+        return { id: l.id, head: r.head, historyCommits: r.historyCommits };
+      }),
+    );
+    const breakdown = await account.storageBreakdown(refs);
+    const byId = new Map(breakdown.libraries.map((l) => [l.id, l]));
+    return json({
+      current: breakdown.current,
+      history: breakdown.history,
+      reclaimable: breakdown.reclaimable,
+      used: breakdown.used,
+      quota: breakdown.quota,
+      libraries: libs.map((l) => {
+        const info = byId.get(l.id);
+        return {
+          id: l.id,
+          name: l.name,
+          current_bytes: l.bytes,
+          history_bytes: info?.history_bytes ?? 0,
+          history_commits: info?.history_commits ?? 0,
+        };
+      }),
+    });
+  }
+
   if (is("POST", "v1", "me", "gc")) {
     const text = await req.text();
-    let b: { grace_ms?: number } = {};
+    let b: { grace_ms?: number; clear_history?: boolean } = {};
     if (text.trim()) {
       try {
-        b = JSON.parse(text) as { grace_ms?: number };
+        b = JSON.parse(text) as { grace_ms?: number; clear_history?: boolean };
       } catch {
         fail("bad_request", "请求体不是有效的 JSON");
       }
     }
-    const graceMs = typeof b.grace_ms === "number" && b.grace_ms >= 0 ? b.grace_ms : 7 * 86_400_000;
+    const clearHistory = b.clear_history === true;
+    let clearedCommits = 0;
+    let purgedLibraries = 0;
+    if (clearHistory) {
+      const libs = (
+        await env.DB.prepare("SELECT id, deleted_at FROM libraries WHERE user_id = ? ORDER BY id")
+          .bind(who.user)
+          .all<{ id: string; deleted_at: number | null }>()
+      ).results;
+      for (const l of libs) {
+        const stub = libraryStub(env, l.id);
+        if (l.deleted_at !== null) {
+          await stub.purge(who.user);
+          await env.DB.prepare("DELETE FROM libraries WHERE id = ? AND user_id = ?").bind(l.id, who.user).run();
+          purgedLibraries++;
+        } else {
+          const res = await stub.clearHistory(who.user);
+          clearedCommits += res.clearedCommits;
+        }
+      }
+    }
+    const defaultGrace = clearHistory ? 0 : 7 * 86_400_000;
+    const graceMs = typeof b.grace_ms === "number" && b.grace_ms >= 0 ? b.grace_ms : defaultGrace;
     const result = await account.runGcNow(who.user, graceMs);
-    return json({ ok: true, ...result, usage: await account.usage() });
+    return json({ ok: true, ...result, clearedCommits, purgedLibraries, usage: await account.usage() });
   }
 
   if (is("POST", "v1", "admin", "users")) {
@@ -361,6 +412,17 @@ async function routeLibrary(
     const segs = typeof b.path === "string" ? splitPath(b.path) : null;
     if (!segs || segs.length === 0) fail("bad_request", "path 不合法");
     return json({ versions: await lib.history(who.user, segs!.join("/")) });
+  }
+
+  if (m === "POST" && r === "history/clear") {
+    const cleared = await lib.clearHistory(who.user);
+    const gc = await account.runGcNow(who.user, 0);
+    return json({
+      ok: true,
+      clearedCommits: cleared.clearedCommits,
+      ...gc,
+      usage: await account.usage(),
+    });
   }
 
   if (m === "POST" && r === "restore") {

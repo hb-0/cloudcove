@@ -294,4 +294,56 @@ describe("Multi-user auth, isolation, CAS sync, WebSocket, history & GC", () => 
     expect(dl.status).toBe(200);
     expect((await dl.arrayBuffer()).byteLength).toBe(70 * 1024);
   });
+
+  it("clears library history and reclaims deleted file space while preserving current files", async () => {
+    const u = await registerAndLogin("hist_gc_user");
+    const lib = await createLib(u.token, "HistLib");
+
+    const bigBytes = new Uint8Array(80 * 1024).fill(0x55);
+    const keepBytes = new Uint8Array(70 * 1024).fill(0x66);
+    const c1 = await makeCommit(u.token, { "old.bin": bigBytes, "keep.bin": keepBytes }, null);
+    expect((await call(u.token, "POST", `/v1/libraries/${lib.id}/head`, { expect: null, commit: c1 })).status).toBe(200);
+
+    // Delete old.bin in c2: old.bin stays referenced by history snapshot c1
+    const c2 = await makeCommit(u.token, { "keep.bin": keepBytes }, c1);
+    expect((await call(u.token, "POST", `/v1/libraries/${lib.id}/head`, { expect: c1, commit: c2 })).status).toBe(200);
+
+    // Per-library storage breakdown reports exact historical bytes even before GC runs
+    const st1 = (await (await call(u.token, "GET", "/v1/me/storage")).json()) as any;
+    expect(st1.history).toBeGreaterThanOrEqual(80 * 1024);
+    expect(st1.current).toBeGreaterThanOrEqual(70 * 1024);
+    expect(st1.libraries).toHaveLength(1);
+    expect(st1.libraries[0].history_bytes).toBeGreaterThanOrEqual(80 * 1024);
+    expect(st1.libraries[0].history_commits).toBe(1);
+
+    // Plain GC classifies old.bin as history but keeps it
+    const gc1 = (await (await call(u.token, "POST", "/v1/me/gc", { grace_ms: 0 })).json()) as any;
+    expect(gc1.usage.history).toBeGreaterThanOrEqual(80 * 1024);
+
+    // Clear history + GC reclaims old.bin immediately while keeping keep.bin intact
+    const gc2 = (await (await call(u.token, "POST", "/v1/me/gc", { grace_ms: 0, clear_history: true })).json()) as any;
+    expect(gc2.clearedCommits).toBe(1);
+    expect(gc2.freedBytes).toBeGreaterThanOrEqual(80 * 1024);
+    expect(gc2.usage.history).toBe(0);
+    expect(gc2.usage.current).toBeGreaterThanOrEqual(70 * 1024);
+
+    const st2 = (await (await call(u.token, "GET", "/v1/me/storage")).json()) as any;
+    expect(st2.history).toBe(0);
+    expect(st2.libraries[0].history_bytes).toBe(0);
+    expect(st2.libraries[0].history_commits).toBe(0);
+
+    // Current file remains downloadable
+    const dl = await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=keep.bin`);
+    expect(dl.status).toBe(200);
+    expect((await dl.arrayBuffer()).byteLength).toBe(70 * 1024);
+
+    // Single-library history clear endpoint also works after deleting keep.bin
+    const c3 = await makeCommit(u.token, {}, c2);
+    expect((await call(u.token, "POST", `/v1/libraries/${lib.id}/head`, { expect: c2, commit: c3 })).status).toBe(200);
+    const clearLib = (await (await call(u.token, "POST", `/v1/libraries/${lib.id}/history/clear`)).json()) as any;
+    expect(clearLib.ok).toBe(true);
+    expect(clearLib.clearedCommits).toBe(1);
+    expect(clearLib.freedBytes).toBeGreaterThanOrEqual(70 * 1024);
+    expect(clearLib.usage.history).toBe(0);
+  });
 });

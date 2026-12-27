@@ -357,6 +357,34 @@ export class Library extends DurableObject<Env> {
     };
   }
 
+  /** Return the current head commit and all older historical commit SHAs. */
+  snapshotRefs(user: string): { head: string | null; historyCommits: string[] } {
+    if (this.gone || !this.owns(user)) return { head: null, historyCommits: [] };
+    const rows = this.sql
+      .exec("SELECT commit_sha FROM log ORDER BY seq DESC")
+      .toArray() as { commit_sha: string }[];
+    if (!rows.length) return { head: null, historyCommits: [] };
+    return {
+      head: rows[0].commit_sha,
+      historyCommits: rows.slice(1).map((r) => r.commit_sha),
+    };
+  }
+
+  /** Remove all historical snapshots while keeping the latest head commit intact. */
+  clearHistory(user: string): { clearedCommits: number; head: string | null } {
+    if (this.gone || !this.owns(user)) return { clearedCommits: 0, head: null };
+    const head = this.head();
+    if (!head.commit || head.seq <= 1) {
+      return { clearedCommits: 0, head: head.commit };
+    }
+    const clearedCommits = this.sql
+      .exec("SELECT COUNT(*) AS n FROM log WHERE seq < ?", head.seq)
+      .one().n as number;
+    this.sql.exec("DELETE FROM log WHERE seq < ?", head.seq);
+    this.sql.exec("DELETE FROM file_versions WHERE seq < ?", head.seq);
+    return { clearedCommits, head: head.commit };
+  }
+
   async purge(user: string): Promise<boolean> {
     if (!this.gone && !this.owns(user)) return false;
     for (const ws of this.ctx.getWebSockets()) {

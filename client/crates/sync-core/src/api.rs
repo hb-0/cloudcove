@@ -179,6 +179,44 @@ pub struct Usage {
     pub quota: u64,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct GcResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub removed: u64,
+    #[serde(default, rename = "freedBytes")]
+    pub freed_bytes: u64,
+    #[serde(default, rename = "clearedCommits")]
+    pub cleared_commits: u64,
+    #[serde(default, rename = "purgedLibraries")]
+    pub purged_libraries: u64,
+    pub usage: Usage,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct LibraryStorageInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub current_bytes: u64,
+    #[serde(default)]
+    pub history_bytes: u64,
+    #[serde(default)]
+    pub history_commits: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct StorageDetail {
+    pub current: u64,
+    pub history: u64,
+    #[serde(default)]
+    pub reclaimable: u64,
+    pub used: u64,
+    pub quota: u64,
+    #[serde(default)]
+    pub libraries: Vec<LibraryStorageInfo>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeResponse {
     pub user: UserInfo,
@@ -528,6 +566,40 @@ impl ApiClient {
 
     pub async fn me(&self) -> Result<MeResponse> {
         let resp = self.req(Method::GET, "/v1/me").send().await?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn storage_detail(&self) -> Result<StorageDetail> {
+        let resp = self.req(Method::GET, "/v1/me/storage").send().await?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn run_gc(&self, grace_ms: u64, clear_history: bool) -> Result<GcResponse> {
+        let resp = self
+            .req(Method::POST, "/v1/me/gc")
+            .json(&serde_json::json!({
+                "grace_ms": grace_ms,
+                "clear_history": clear_history,
+            }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn clear_library_history(&self, library_id: &str) -> Result<GcResponse> {
+        let resp = self
+            .req(Method::POST, &format!("/v1/libraries/{library_id}/history/clear"))
+            .send()
+            .await?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }

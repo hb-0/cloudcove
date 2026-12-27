@@ -190,6 +190,97 @@ export class Account extends DurableObject<Env> {
     return { current: used - history, history, quota: this.quota() };
   }
 
+  /**
+   * Compute live, per-library historical, and reclaimable storage directly from the
+   * Account DO SQLite object graph (zero external R2 I/O).
+   * ponytail: bounded to 50,000 visited objects per traversal to stay within Worker CPU limits;
+   * for very large accounts, switch to incremental cached counters maintained by stepGc.
+   */
+  storageBreakdown(libs: { id: string; head: string | null; historyCommits: string[] }[]): {
+    current: number;
+    history: number;
+    reclaimable: number;
+    used: number;
+    quota: number;
+    libraries: { id: string; history_bytes: number; history_commits: number }[];
+  } {
+    const MAX_VISITED = 50_000;
+    const collect = (roots: string[], exclude?: Set<string>) => {
+      const sizes = new Map<string, number>();
+      const stack: string[] = [];
+      for (const r of roots) {
+        if (r && !exclude?.has(r)) stack.push(r);
+      }
+      while (stack.length && sizes.size < MAX_VISITED) {
+        const sha = stack.pop()!;
+        if (sizes.has(sha) || exclude?.has(sha)) continue;
+        const row = this.sql
+          .exec("SELECT kind, size, bytes FROM objects WHERE sha = ? AND state = 1", sha)
+          .toArray()[0];
+        if (!row) continue;
+        sizes.set(sha, row.size as number);
+        const kind = row.kind as Kind;
+        const raw = row.bytes ? new Uint8Array(row.bytes as ArrayBuffer) : null;
+        if (!raw) continue;
+        try {
+          if (kind === "commit") {
+            const c = decodeCommit(raw);
+            if (!exclude?.has(c.tree) && !sizes.has(c.tree)) stack.push(c.tree);
+          } else if (kind === "tree") {
+            for (const it of decodeTree(raw)) {
+              const [childSha] = stored(it);
+              if (!exclude?.has(childSha) && !sizes.has(childSha)) stack.push(childSha);
+            }
+          } else if (kind === "chunks") {
+            for (const chunkSha of decodeChunks(raw).chunks) {
+              if (!exclude?.has(chunkSha) && !sizes.has(chunkSha)) stack.push(chunkSha);
+            }
+          }
+        } catch (e) {
+          if (!(e instanceof BadObject)) throw e;
+        }
+      }
+      let bytes = 0;
+      for (const sz of sizes.values()) bytes += sz;
+      return { sizes, bytes };
+    };
+
+    const used = this.used();
+    const headRoots = libs.map((l) => l.head).filter((h): h is string => !!h);
+    const live = collect(headRoots);
+    const liveSet = new Set(live.sizes.keys());
+
+    const unionHistory = new Map<string, number>();
+    const perLib: { id: string; history_bytes: number; history_commits: number }[] = [];
+    for (const lib of libs) {
+      if (!lib.historyCommits.length) {
+        perLib.push({ id: lib.id, history_bytes: 0, history_commits: 0 });
+        continue;
+      }
+      const h = collect(lib.historyCommits, liveSet);
+      for (const [sha, sz] of h.sizes) unionHistory.set(sha, sz);
+      perLib.push({
+        id: lib.id,
+        history_bytes: h.bytes,
+        history_commits: lib.historyCommits.length,
+      });
+    }
+
+    let history = 0;
+    for (const sz of unionHistory.values()) history += sz;
+    const current = Math.min(used, live.bytes);
+    history = Math.min(used - current, history);
+    const reclaimable = Math.max(0, used - current - history);
+    return {
+      current,
+      history,
+      reclaimable,
+      used,
+      quota: this.quota(),
+      libraries: perLib,
+    };
+  }
+
   private touch(shas: string[]) {
     const t = Date.now();
     for (let i = 0; i < shas.length; i += 90) {
@@ -1004,7 +1095,7 @@ export class Account extends DurableObject<Env> {
       const batch = await this.ctx.blockConcurrencyWhile(async () => {
         const rows = this.sql
           .exec(
-            "SELECT sha, kind, size, bytes IS NULL AS r2 FROM objects WHERE (epoch IS NULL OR epoch != ?) AND created <= ? LIMIT 500",
+            "SELECT sha, kind, size, bytes IS NULL AS r2 FROM objects WHERE state = 1 AND (epoch IS NULL OR epoch != ?) AND created <= ? LIMIT 500",
             epoch,
             cutoff,
           )
