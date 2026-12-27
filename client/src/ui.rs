@@ -555,6 +555,27 @@ fn format_global_speed(statuses: &HashMap<String, BindingStatus>) -> Option<Stri
     }
 }
 
+fn encode_path_segment(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn library_webdav_url(base: &str, lib_name: &str) -> String {
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        encode_path_segment(lib_name)
+    )
+}
+
 fn format_library_stats(lang: Lang, lib: &LibraryInfo, mac_mode: bool) -> String {
     let prefix = if mac_mode {
         "Mac · "
@@ -1268,6 +1289,19 @@ impl CloudCoveApp {
         self.config.theme = Some(next.code().to_string());
         let _ = self.config.save(&self.config_dir);
         self.pending_appearance = Some(next.appearance());
+    }
+
+    fn current_webdav_url(&self) -> String {
+        if let Some(m) = &self.me {
+            return m.webdav_url.clone();
+        }
+        let server = self
+            .config
+            .account
+            .as_ref()
+            .map(|a| a.server_url.trim_end_matches('/'))
+            .unwrap_or("");
+        format!("{server}/dav")
     }
 
     fn current_api(&self) -> Option<ApiClient> {
@@ -2379,22 +2413,20 @@ impl CloudCoveApp {
     fn render_workspace(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
         let lang = self.lang;
         let acct = self.config.account.clone().unwrap();
-        let (storage_label, storage_tooltip, webdav_url) = match &self.me {
+        let (storage_label, storage_tooltip) = match &self.me {
             Some(m) if m.storage == "r2" => (
                 "R2",
                 lang.t(
                     "Stores large files in Cloudflare R2 object storage; metadata lives in D1 / Durable Objects",
                     "使用 Cloudflare R2 对象存储保存大文件，元数据存于 D1 / Durable Objects",
                 ),
-                m.webdav_url.clone(),
             ),
-            Some(m) => (
+            Some(_) => (
                 "DO Blobs",
                 lang.t(
                     "Emulates object storage in Durable Objects SQLite (no-card test mode); enable R2 for long-term or heavy use",
                     "使用 Durable Objects SQLite 模拟对象存储（免绑卡测试模式），长期/大流量使用建议开启 R2",
                 ),
-                m.webdav_url.clone(),
             ),
             None => (
                 "...",
@@ -2402,7 +2434,6 @@ impl CloudCoveApp {
                     "Loading server storage backend info...",
                     "正在获取服务端存储后端信息...",
                 ),
-                format!("{}/dav", acct.server_url),
             ),
         };
         let storage = StorageBreakdown::from_usage(
@@ -2500,19 +2531,6 @@ impl CloudCoveApp {
                                 ui.tooltip(&quota_resp, &quota_tooltip);
                                 if quota_resp.clicked() {
                                     self.open_storage_dialog();
-                                }
-
-                                if ui
-                                    .button(lang.t("Copy WebDAV", "复制 WebDAV"))
-                                    .outline()
-                                    .small()
-                                    .clicked()
-                                {
-                                    ui.copy_text(&webdav_url);
-                                    self.push_toast(
-                                        lang.t("WebDAV URL copied", "已复制 WebDAV 挂载地址"),
-                                        ToastKind::Success,
-                                    );
                                 }
 
                                 if ui
@@ -2916,6 +2934,27 @@ impl CloudCoveApp {
                             });
 
                         ui.row().items_center().gap(8).children(|ui| {
+                            let lib_dav_url =
+                                library_webdav_url(&self.current_webdav_url(), &lib.name);
+                            if ui
+                                .button(lang.t("Copy WebDAV", "复制 WebDAV"))
+                                .outline()
+                                .small()
+                                .tooltip(lang.t(
+                                    "Copy the WebDAV URL for this library",
+                                    "复制当前资料库的 WebDAV 挂载地址",
+                                ))
+                                .clicked()
+                            {
+                                ui.copy_text(&lib_dav_url);
+                                self.push_toast(
+                                    lang.t(
+                                        "Library WebDAV URL copied",
+                                        "已复制当前资料库 WebDAV 地址",
+                                    ),
+                                    ToastKind::Success,
+                                );
+                            }
                             match &binding {
                                 Some(b) => {
                                     if ui
@@ -3662,10 +3701,12 @@ impl CloudCoveApp {
             (None, Lang::En) => "Ask every time".to_string(),
             (None, Lang::Zh) => "每次询问".to_string(),
         };
+        let webdav_url = self.current_webdav_url();
         let mut theme_choice = self.saved_theme;
         let mut lang_choice = self.lang;
         let mut mac_mode = self.config.mac_display;
         let mut pick_download = false;
+        let mut copy_dav = false;
         let mut do_logout = false;
 
         ui.dialog(DLG_SETTINGS)
@@ -3727,6 +3768,21 @@ impl CloudCoveApp {
                             }
                         },
                     );
+                    settings_row(
+                        ui,
+                        lang.t("WebDAV URL", "WebDAV 挂载地址"),
+                        &webdav_url,
+                        |ui| {
+                            if ui
+                                .button(lang.t("Copy", "复制"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                copy_dav = true;
+                            }
+                        },
+                    );
                     if let Some(a) = &acct {
                         settings_row(
                             ui,
@@ -3758,6 +3814,13 @@ impl CloudCoveApp {
         if pick_download {
             ui.close_dialog(DLG_SETTINGS);
             self.open_download_dir_settings();
+        }
+        if copy_dav {
+            ui.copy_text(&webdav_url);
+            self.push_toast(
+                lang.t("WebDAV URL copied", "已复制 WebDAV 挂载地址"),
+                ToastKind::Success,
+            );
         }
         if do_logout {
             self.logout(ui);
@@ -4303,8 +4366,25 @@ mod tests {
         AccountConfig, Arc, BindingStatus, CloudBrowserState, CloudCoveApp, HashMap, ItemKind,
         Lang, LibraryInfo, PathBuf, Runtime, SearchItem, StorageBreakdown, SyncManager, ThemeMode,
         TransferStats, Usage, dark_cpui_theme, fmt_bytes_mode, fmt_speed, fmt_u64_commas,
-        format_global_speed, format_library_stats, format_syncing_badge, light_cpui_theme,
+        format_global_speed, format_library_stats, format_syncing_badge, library_webdav_url,
+        light_cpui_theme,
     };
+
+    #[test]
+    fn builds_library_webdav_urls_with_encoding() {
+        assert_eq!(
+            library_webdav_url("https://pan.example.com/dav", "myfile"),
+            "https://pan.example.com/dav/myfile"
+        );
+        assert_eq!(
+            library_webdav_url("https://pan.example.com/dav/", "Work Docs"),
+            "https://pan.example.com/dav/Work%20Docs"
+        );
+        assert_eq!(
+            library_webdav_url("https://pan.example.com/dav", "工作文档"),
+            "https://pan.example.com/dav/%E5%B7%A5%E4%BD%9C%E6%96%87%E6%A1%A3"
+        );
+    }
 
     #[test]
     fn formats_library_stats_in_standard_and_mac_modes() {
