@@ -343,7 +343,11 @@ export class Account extends DurableObject<Env> {
       let total = 0;
       try {
         for (const it of decodeTree(raw)) {
-          if (it.name.startsWith(".")) continue;
+          if (it.name.startsWith(".")) {
+            // Finder Get Info skips hidden files but counts a hidden directory itself as 1 item without recursing inside.
+            if (it.kind === "dir") total += 1;
+            continue;
+          }
           total += 1;
           if (it.kind === "dir" && !isMacBundle(it.name)) {
             total += countFinder(it.sha, depth + 1);

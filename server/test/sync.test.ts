@@ -387,10 +387,10 @@ describe("Multi-user auth, isolation, CAS sync, WebSocket, history & GC", () => 
     }
 
     // Dirs: existing 4 + .wind, .wind/profiles, Demo.app, Demo.app/Contents, Demo.app/Contents/MacOS = 9
-    // Finder items: existing 4 + visible.txt (1) + Demo.app package (1) = 6
-    // (skips .gitignore, .wind/*, and Demo.app internals)
+    // Finder items: existing 4 + visible.txt (1) + .wind hidden dir itself (1) + Demo.app package (1) = 7
+    // (skips .gitignore, .wind internals, and Demo.app internals)
     const after = (await (await call(u.token, "GET", `/v1/libraries/${lib.id}`)).json()) as any;
     expect(after.dirs).toBe(9);
-    expect(after.finder_items).toBe(6);
+    expect(after.finder_items).toBe(7);
   });
 });
