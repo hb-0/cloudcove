@@ -133,6 +133,7 @@ class TooBig extends Error {}
 export class Account extends DurableObject<Env> {
   sql: SqlStorage;
   private buckets = new Map<string, { tokens: number; at: number; saved: number }>();
+  private dirCountCache = new Map<string, number>();
   private running = false;
   private gcKnown = false;
 
@@ -279,6 +280,52 @@ export class Account extends DurableObject<Env> {
       quota: this.quota(),
       libraries: perLib,
     };
+  }
+
+  /**
+   * Count total subdirectories reachable from each commit head (zero external R2 I/O).
+   * Memoizes per tree SHA so identical/empty subtrees are only decoded once while still
+   * counting every directory path accurately.
+   * ponytail: in-memory head cache capped at 256 entries (cleared on overflow).
+   */
+  countDirs(heads: (string | null)[]): number[] {
+    const treeMemo = new Map<string, number>([[EMPTY_TREE_SHA, 0]]);
+    const countSubtree = (treeSha: string, depth = 0): number => {
+      const cached = treeMemo.get(treeSha);
+      if (cached !== undefined) return cached;
+      if (depth > 256) return 0;
+      const raw = this.small(treeSha, "tree");
+      if (!raw) return 0;
+      let total = 0;
+      try {
+        for (const it of decodeTree(raw)) {
+          if (it.kind === "dir") {
+            total += 1 + countSubtree(it.sha, depth + 1);
+          }
+        }
+      } catch (e) {
+        if (!(e instanceof BadObject)) throw e;
+      }
+      treeMemo.set(treeSha, total);
+      return total;
+    };
+
+    return heads.map((head) => {
+      if (!head) return 0;
+      const hit = this.dirCountCache.get(head);
+      if (hit !== undefined) return hit;
+      const cb = this.small(head, "commit");
+      if (!cb) return 0;
+      let dirs = 0;
+      try {
+        dirs = countSubtree(decodeCommit(cb).tree);
+      } catch (e) {
+        if (!(e instanceof BadObject)) throw e;
+      }
+      if (this.dirCountCache.size >= 256) this.dirCountCache.clear();
+      this.dirCountCache.set(head, dirs);
+      return dirs;
+    });
   }
 
   private touch(shas: string[]) {

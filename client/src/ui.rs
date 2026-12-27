@@ -523,6 +523,28 @@ fn format_global_speed(statuses: &HashMap<String, BindingStatus>) -> Option<Stri
     }
 }
 
+fn format_library_stats(lang: Lang, lib: &LibraryInfo) -> String {
+    let size = fmt_bytes(lib.bytes);
+    if lib.dirs > 0 {
+        let total = lib.files.saturating_add(lib.dirs);
+        match lang {
+            Lang::En => format!(
+                "{} file(s) · {} folder(s) ({} items) · {}",
+                lib.files, lib.dirs, total, size
+            ),
+            Lang::Zh => format!(
+                "{} 个文件 · {} 个文件夹（共 {} 项）· {}",
+                lib.files, lib.dirs, total, size
+            ),
+        }
+    } else {
+        match lang {
+            Lang::En => format!("{} file(s) · {}", lib.files, size),
+            Lang::Zh => format!("{} 个文件 · {}", lib.files, size),
+        }
+    }
+}
+
 fn fmt_clock(ms: u64) -> String {
     let secs = (ms / 1000) as i64;
     let dt = chrono::DateTime::from_timestamp(secs, 0)
@@ -2612,14 +2634,7 @@ impl CloudCoveApp {
                                     .gap(10)
                                     .overflow_hidden()
                                     .children(|ui| {
-                                        let stats_text = match lang {
-                                            Lang::En => {
-                                                format!("{} file(s) · {}", lib.files, fmt_bytes(lib.bytes))
-                                            }
-                                            Lang::Zh => {
-                                                format!("{} 个文件 · {}", lib.files, fmt_bytes(lib.bytes))
-                                            }
-                                        };
+                                        let stats_text = format_library_stats(lang, lib);
                                         ui.text(stats_text).text_sm().muted();
                                         if let Some(b) = &binding {
                                             ui.text(b.local_dir.display().to_string())
@@ -4040,8 +4055,35 @@ mod tests {
         AccountConfig, Arc, BindingStatus, CloudBrowserState, CloudCoveApp, HashMap, ItemKind,
         Lang, LibraryInfo, PathBuf, Runtime, SearchItem, StorageBreakdown, SyncManager, ThemeMode,
         TransferStats, Usage, dark_cpui_theme, fmt_speed, format_global_speed,
-        format_syncing_badge, light_cpui_theme,
+        format_library_stats, format_syncing_badge, light_cpui_theme,
     };
+
+    #[test]
+    fn formats_library_stats_with_and_without_folders() {
+        let mut lib = LibraryInfo {
+            id: "l1".into(),
+            name: "myfile".into(),
+            head: None,
+            seq: 1,
+            bytes: 2 * 1024 * 1024,
+            files: 1972,
+            dirs: 0,
+            created: 0,
+            updated: 0,
+        };
+        assert_eq!(format_library_stats(Lang::Zh, &lib), "1972 个文件 · 2.0 MB");
+        assert_eq!(format_library_stats(Lang::En, &lib), "1972 file(s) · 2.0 MB");
+
+        lib.dirs = 200;
+        assert_eq!(
+            format_library_stats(Lang::Zh, &lib),
+            "1972 个文件 · 200 个文件夹（共 2172 项）· 2.0 MB"
+        );
+        assert_eq!(
+            format_library_stats(Lang::En, &lib),
+            "1972 file(s) · 200 folder(s) (2172 items) · 2.0 MB"
+        );
+    }
 
     #[test]
     fn computes_storage_breakdown_with_inferred_history() {
@@ -4052,6 +4094,7 @@ mod tests {
             seq: 2,
             bytes: 0,
             files: 0,
+            dirs: 0,
             created: 0,
             updated: 0,
         };
@@ -4074,6 +4117,7 @@ mod tests {
             seq: 3,
             bytes: 200,
             files: 1,
+            dirs: 0,
             created: 0,
             updated: 0,
         };
@@ -4120,6 +4164,7 @@ mod tests {
             head: None,
             seq: 1,
             files: 3,
+            dirs: 1,
             bytes: 4096,
             created: 0,
             updated: 0,

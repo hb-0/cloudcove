@@ -239,6 +239,8 @@ pub struct LibraryInfo {
     pub seq: u64,
     pub bytes: u64,
     pub files: u64,
+    #[serde(default)]
+    pub dirs: u64,
     pub created: u64,
     pub updated: u64,
 }

@@ -346,7 +346,10 @@ async function routeLibrary(
   const m = req.method.toUpperCase();
   const r = rest.join("/");
 
-  if (m === "GET" && r === "") return json(formatLibrary(row));
+  if (m === "GET" && r === "") {
+    const [dirs] = row.head ? await account.countDirs([row.head]) : [0];
+    return json(formatLibrary(row, dirs));
+  }
 
   if (m === "PATCH" && r === "") {
     const b = await readJson<{ name?: string }>(req);

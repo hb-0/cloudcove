@@ -346,4 +346,30 @@ describe("Multi-user auth, isolation, CAS sync, WebSocket, history & GC", () => 
     expect(clearLib.freedBytes).toBeGreaterThanOrEqual(70 * 1024);
     expect(clearLib.usage.history).toBe(0);
   });
+
+  it("counts nested and duplicate empty directories accurately in library listing", async () => {
+    const u = await registerAndLogin("dir_count_user");
+    const lib = await createLib(u.token, "DirLib");
+
+    // Initially 0 files and 0 dirs
+    const initList = (await (await call(u.token, "GET", "/v1/libraries")).json()) as any;
+    expect(initList.libraries[0].dirs).toBe(0);
+
+    // Create two empty dirs (sharing EMPTY_TREE_SHA) plus a nested dir with a file
+    expect(
+      (await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/mkdir`, { path: "empty-a" })).status,
+    ).toBe(201);
+    expect(
+      (await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/mkdir`, { path: "empty-b" })).status,
+    ).toBe(201);
+    expect(
+      (await call(u.token, "POST", `/v1/libraries/${lib.id}/fs/mkdir`, { path: "work/sub", recursive: true })).status,
+    ).toBe(201);
+
+    // Total dirs: empty-a, empty-b, work, work/sub = 4
+    const listed = (await (await call(u.token, "GET", "/v1/libraries")).json()) as any;
+    expect(listed.libraries[0].dirs).toBe(4);
+    const single = (await (await call(u.token, "GET", `/v1/libraries/${lib.id}`)).json()) as any;
+    expect(single.dirs).toBe(4);
+  });
 });
