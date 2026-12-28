@@ -426,6 +426,32 @@ code.box{
   padding:11px 0;border-bottom:1px solid var(--border);gap:12px;
 }
 .hist-row:last-child{border-bottom:none}
+.badge-btn{
+  border:none;font-size:11.5px;padding:3px 10px;border-radius:9999px;
+  background:var(--primary-c);color:var(--on-primary-c);
+  font-weight:600;letter-spacing:.1px;cursor:pointer;
+}
+.badge-btn:hover{filter:brightness(.95)}
+.bk-card{
+  padding:12px 14px;border-radius:12px;border:1px solid var(--border);
+  background:var(--surface-low);margin-bottom:8px;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+}
+.bk-card.active{border-color:var(--primary);background:var(--primary-c)}
+.bk-meta{font-size:12px;color:var(--muted);margin-top:2px}
+.bk-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.bk-section{margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+.bk-section h4{margin:0 0 8px;font-size:13.5px;font-weight:600}
+.bk-form{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.bk-form .full{grid-column:1 / -1}
+.bk-form label{display:block;font-size:11.5px;color:var(--muted);margin-bottom:3px}
+.bk-check{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text)}
+.bk-check input{width:auto}
+.job-box{
+  padding:10px 12px;border-radius:12px;border:1px solid var(--border);
+  background:var(--surface-container);font-size:12.5px;margin-top:8px;
+}
+@media(max-width:600px){.bk-form{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -665,6 +691,46 @@ const I18N = {
     storageLibHistory: "History {bytes} · {commits} old snapshot(s)",
     storageNoHistory: "No old snapshots",
     storageReclaimableNote: 'Additional {bytes} of unreferenced space (deleted libraries or orphan chunks) can be freed via "Reclaim Space Now".',
+    bkTitle: "Storage Backends & Migration",
+    bkDesc: "Switching takes effect immediately: reads and writes go straight to the new backend without auto-migrating. Old data stays untouched unless you manually delete it.",
+    bkActive: "Active",
+    bkUnavailable: "Not bound",
+    bkSwitch: "Switch Here",
+    bkMigrateToActive: "Migrate to Active",
+    bkDeleteOld: "Delete Old Data",
+    bkIncludeUnmigrated: "Also delete unmigrated originals (permanent data loss!)",
+    bkStatsLine: "Primary: {pCount} ({pBytes}) · Migrated copies: {cCount} ({cBytes})",
+    bkConfirmSwitch: 'Switch active backend to "{name}" immediately? Existing files on the old backend will NOT be migrated automatically.',
+    bkConfirmMigrate: 'Copy all unmigrated blobs from "{name}" to the active backend? Source data will be kept.',
+    bkConfirmPurgeCopies: 'Delete migrated copies left on "{name}"? Active backend files will NOT be affected.',
+    bkConfirmPurgeAll: 'WARNING: Permanently delete ALL objects on "{name}", including unmigrated originals? This CANNOT be undone.',
+    bkSwitched: 'Switched active backend to "{name}"',
+    bkJobTitle: "Background Jobs",
+    bkJobMigrate: "Migrate",
+    bkJobPurge: "Purge",
+    bkJobCancel: "Cancel",
+    bkJobCancelled: "Cancelled",
+    bkJobStatusRunning: "Running",
+    bkJobStatusDone: "Completed",
+    bkJobStatusFailed: "Failed",
+    bkJobStatusCancelled: "Cancelled",
+    bkJobProgress: "{done} object(s) · {bytes} · Skipped {skipped} · Users {uDone}/{uTotal}",
+    bkJobStarted: "Background job started",
+    bkAddS3Title: "Add / Update S3 Profile",
+    bkName: "Display Name",
+    bkEndpoint: "Endpoint URL",
+    bkBucket: "Bucket",
+    bkRegion: "Region",
+    bkAk: "Access Key ID",
+    bkSk: "Secret Access Key (leave blank when updating to keep existing)",
+    bkPathStyle: "Force path-style URL (recommended for MinIO / B2 / OCI)",
+    bkTest: "Test Connection",
+    bkSave: "Save Profile",
+    bkDeleteProfile: "Remove",
+    bkConfirmDeleteProfile: 'Remove S3 profile "{name}"? Bucket contents are untouched.',
+    bkTestOk: "Connection OK ({ms} ms)",
+    bkSaved: "S3 profile saved",
+    bkNoR2Hint: "Tip: To switch back to R2, deploy this Worker with the R2 OBJECTS binding enabled.",
   },
   zh: {
     pageTitle: "CloudCove 网盘",
@@ -769,6 +835,46 @@ const I18N = {
     storageLibHistory: "历史占用 {bytes} · {commits} 条旧快照",
     storageNoHistory: "无历史版本",
     storageReclaimableNote: "另有 {bytes} 无引用待回收空间（来自已删除资料库或中断上传残留），可点击「立即回收空间」释放。",
+    bkTitle: "存储后端与迁移管理",
+    bkDesc: "切换立即生效：读写直接走新后端，不会自动迁移。旧后端数据会一直保留，除非你手动触发删除。",
+    bkActive: "当前使用",
+    bkUnavailable: "未绑定",
+    bkSwitch: "切换到此",
+    bkMigrateToActive: "迁移到当前后端",
+    bkDeleteOld: "清理旧数据",
+    bkIncludeUnmigrated: "同时删除未迁移原件（永久丢失，不可恢复！）",
+    bkStatsLine: "主份：{pCount} 个（{pBytes}）· 已迁移副本：{cCount} 个（{cBytes}）",
+    bkConfirmSwitch: "确定立即切换到「{name}」吗？旧后端已有文件不会自动迁移。",
+    bkConfirmMigrate: "确定手动把「{name}」的未迁移大文件复制到当前后端吗？源数据会继续保留。",
+    bkConfirmPurgeCopies: "确定删除留在「{name}」上的已迁移副本吗？当前后端文件不受影响。",
+    bkConfirmPurgeAll: "警告：确定永久清空「{name}」上的全部对象（包含尚未迁移的原件）吗？此操作无法撤销！",
+    bkSwitched: "已切换至「{name}」",
+    bkJobTitle: "后台任务",
+    bkJobMigrate: "迁移",
+    bkJobPurge: "清理",
+    bkJobCancel: "取消",
+    bkJobCancelled: "已取消任务",
+    bkJobStatusRunning: "进行中",
+    bkJobStatusDone: "已完成",
+    bkJobStatusFailed: "失败",
+    bkJobStatusCancelled: "已取消",
+    bkJobProgress: "已处理 {done} 个 · {bytes} · 跳过 {skipped} · 用户 {uDone}/{uTotal}",
+    bkJobStarted: "已启动后台任务",
+    bkAddS3Title: "添加 / 更新 S3 配置",
+    bkName: "显示名称",
+    bkEndpoint: "Endpoint 地址",
+    bkBucket: "Bucket 名称",
+    bkRegion: "Region",
+    bkAk: "Access Key ID",
+    bkSk: "Secret Access Key（更新时留空则保留原密钥）",
+    bkPathStyle: "强制 Path-Style URL（MinIO / B2 / OCI 建议勾选）",
+    bkTest: "测试连通性",
+    bkSave: "保存配置",
+    bkDeleteProfile: "移除配置",
+    bkConfirmDeleteProfile: "确定移除 S3 配置「{name}」吗？不会删除云端桶内数据。",
+    bkTestOk: "连接成功（{ms} ms）",
+    bkSaved: "S3 配置已保存",
+    bkNoR2Hint: "提示：如需从 S3 切回 R2，部署 Worker 时需保留 R2（OBJECTS）绑定。",
   },
 };
 
@@ -970,8 +1076,8 @@ function showModal(titleFn, renderFn) {
   render();
   if (!$("modal").open) $("modal").showModal();
 }
-$("modalClose").onclick = () => { state.modalRenderer = null; $("modal").close(); };
-$("modal").onclose = () => { state.modalRenderer = null; };
+$("modalClose").onclick = () => { stopBkPoll(); state.modalRenderer = null; $("modal").close(); };
+$("modal").onclose = () => { stopBkPoll(); state.modalRenderer = null; };
 
 function setAuthMode(mode) {
   state.mode = mode;
@@ -1174,8 +1280,261 @@ async function refreshMe() {
   const display = state.me.user.display_name || state.me.user.username;
   $("userLabel").textContent = display;
   $("userAvatar").textContent = (display || "U").slice(0, 1).toUpperCase();
-  $("storageBadge").textContent = state.me.storage === "r2" ? "R2" : state.me.storage === "s3" ? "S3" : "DO Blobs";
+  const badge = $("storageBadge");
+  badge.textContent = state.me.storage === "r2" ? "R2" : state.me.storage === "s3" ? "S3" : "DO Blobs";
+  if (state.me.user.role === "admin") {
+    badge.className = "badge-btn";
+    badge.title = t("bkTitle");
+    badge.onclick = () => openBackendModal();
+  } else {
+    badge.className = "badge";
+    badge.title = "";
+    badge.onclick = null;
+  }
   renderQuotaPill();
+}
+
+let bkPollTimer = null;
+function stopBkPoll() {
+  if (bkPollTimer) { clearTimeout(bkPollTimer); bkPollTimer = null; }
+}
+
+function openBackendModal() {
+  let latest = null;
+  let draft = { name: "", endpoint: "", bucket: "", region: "auto", access_key_id: "", secret_access_key: "", force_path_style: true };
+  let includeUnmigrated = {};
+  let loading = true;
+
+  const loadData = async () => {
+    try {
+      latest = await api("/v1/admin/storage");
+      loading = false;
+      if (state.modalRenderer) state.modalRenderer();
+      stopBkPoll();
+      const running = (latest.jobs || []).some((j) => j.status === "running");
+      if (running && $("modal").open) {
+        bkPollTimer = setTimeout(() => { void loadData(); }, 2000);
+      }
+    } catch (err) {
+      loading = false;
+      toast(err.message);
+    }
+  };
+
+  openModal(() => t("bkTitle"), (el) => {
+    const desc = document.createElement("p"); desc.className = "muted"; desc.style.marginTop = "0"; desc.style.fontSize = "12.5px";
+    desc.textContent = t("bkDesc");
+    el.append(desc);
+
+    if (loading || !latest) {
+      const p = document.createElement("div"); p.className = "muted"; p.textContent = t("storageLoading");
+      el.append(p);
+      return;
+    }
+
+    if (!latest.capabilities || !latest.capabilities.has_r2) {
+      const hint = document.createElement("p"); hint.className = "muted"; hint.style.fontSize = "12px"; hint.style.margin = "0 0 10px";
+      hint.textContent = t("bkNoR2Hint");
+      el.append(hint);
+    }
+
+    const busyJob = (latest.jobs || []).some((j) => j.status === "running");
+    const profilesById = new Map((latest.profiles || []).map((p) => [p.id, p]));
+
+    for (const bk of latest.backends || []) {
+      const card = document.createElement("div");
+      card.className = "bk-card" + (bk.active ? " active" : "");
+
+      const left = document.createElement("div");
+      const title = document.createElement("div"); title.style.fontWeight = "600";
+      title.textContent = bk.label + " ";
+      const idSpan = document.createElement("span"); idSpan.className = "mono muted"; idSpan.style.fontSize = "11.5px";
+      idSpan.textContent = "(" + bk.id + ")";
+      title.append(idSpan);
+      if (bk.active) {
+        const tag = document.createElement("span"); tag.className = "badge"; tag.style.marginLeft = "6px"; tag.textContent = t("bkActive");
+        title.append(tag);
+      } else if (!bk.available) {
+        const tag = document.createElement("span"); tag.className = "badge"; tag.style.marginLeft = "6px"; tag.textContent = t("bkUnavailable");
+        title.append(tag);
+      }
+      const meta = document.createElement("div"); meta.className = "bk-meta mono";
+      meta.textContent = t("bkStatsLine", {
+        pCount: bk.primary_count,
+        pBytes: fmtBytes(bk.primary_bytes),
+        cCount: bk.copy_count,
+        cBytes: fmtBytes(bk.copy_bytes),
+      });
+      left.append(title, meta);
+
+      const right = document.createElement("div"); right.className = "bk-actions";
+      if (!bk.active && bk.available) {
+        const btnSw = document.createElement("button"); btnSw.className = "sm primary"; btnSw.textContent = t("bkSwitch");
+        btnSw.onclick = async () => {
+          if (!confirm(t("bkConfirmSwitch", { name: bk.label }))) return;
+          btnSw.disabled = true;
+          try {
+            await api("/v1/admin/storage/switch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ backend_id: bk.id }) });
+            await refreshMe();
+            toast(t("bkSwitched", { name: bk.label }));
+            await loadData();
+          } catch (err) { toast(err.message); btnSw.disabled = false; }
+        };
+        right.append(btnSw);
+      }
+      if (!bk.active && bk.primary_count > 0) {
+        const btnMig = document.createElement("button"); btnMig.className = "sm soft"; btnMig.textContent = t("bkMigrateToActive");
+        btnMig.disabled = busyJob || !bk.available;
+        btnMig.onclick = async () => {
+          if (!confirm(t("bkConfirmMigrate", { name: bk.label }))) return;
+          btnMig.disabled = true;
+          try {
+            await api("/v1/admin/storage/migrate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_backend: bk.id }) });
+            toast(t("bkJobStarted"));
+            await loadData();
+          } catch (err) { toast(err.message); btnMig.disabled = false; }
+        };
+        right.append(btnMig);
+      }
+      if (!bk.active && (bk.copy_count > 0 || bk.primary_count > 0)) {
+        const chkWrap = document.createElement("label"); chkWrap.className = "bk-check";
+        const chk = document.createElement("input"); chk.type = "checkbox"; chk.checked = Boolean(includeUnmigrated[bk.id]);
+
+        const btnPurge = document.createElement("button"); btnPurge.className = "sm danger"; btnPurge.textContent = t("bkDeleteOld");
+        const syncPurgeBtn = () => {
+          btnPurge.disabled = busyJob || !bk.available || (!includeUnmigrated[bk.id] && bk.copy_count === 0);
+        };
+        chk.onchange = () => { includeUnmigrated[bk.id] = chk.checked; syncPurgeBtn(); };
+        syncPurgeBtn();
+        chkWrap.append(chk, document.createTextNode(t("bkIncludeUnmigrated")));
+        btnPurge.onclick = async () => {
+          const all = Boolean(includeUnmigrated[bk.id]);
+          const msg = all ? t("bkConfirmPurgeAll", { name: bk.label }) : t("bkConfirmPurgeCopies", { name: bk.label });
+          if (!confirm(msg)) return;
+          btnPurge.disabled = true;
+          try {
+            await api("/v1/admin/storage/purge", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ backend: bk.id, include_unmigrated: all }),
+            });
+            toast(t("bkJobStarted"));
+            await loadData();
+          } catch (err) { toast(err.message); btnPurge.disabled = false; }
+        };
+        const purgeRow = document.createElement("div"); purgeRow.style.width = "100%"; purgeRow.style.display = "flex"; purgeRow.style.justifyContent = "space-between"; purgeRow.style.alignItems = "center"; purgeRow.style.gap = "8px"; purgeRow.style.marginTop = "4px";
+        purgeRow.append(chkWrap, btnPurge);
+        card.append(left, right, purgeRow);
+      } else {
+        card.append(left, right);
+      }
+
+      const prof = profilesById.get(bk.id);
+      if (prof && !prof.from_env && !bk.active) {
+        const btnDelProf = document.createElement("button"); btnDelProf.className = "xs ghost"; btnDelProf.textContent = t("bkDeleteProfile");
+        btnDelProf.onclick = async () => {
+          if (!confirm(t("bkConfirmDeleteProfile", { name: bk.label }))) return;
+          try {
+            await api("/v1/admin/storage/profiles/" + encodeURIComponent(prof.id), { method: "DELETE" });
+            await loadData();
+          } catch (err) { toast(err.message); }
+        };
+        right.append(btnDelProf);
+      }
+      el.append(card);
+    }
+
+    if ((latest.jobs || []).length) {
+      const sec = document.createElement("div"); sec.className = "bk-section";
+      const h = document.createElement("h4"); h.textContent = t("bkJobTitle");
+      sec.append(h);
+      for (const j of latest.jobs.slice(0, 5)) {
+        const box = document.createElement("div"); box.className = "job-box";
+        const top = document.createElement("div"); top.style.display = "flex"; top.style.justifyContent = "space-between"; top.style.alignItems = "center";
+        const stMap = { running: t("bkJobStatusRunning"), done: t("bkJobStatusDone"), failed: t("bkJobStatusFailed"), cancelled: t("bkJobStatusCancelled") };
+        const label = document.createElement("strong");
+        label.textContent = (j.kind === "migrate" ? t("bkJobMigrate") : t("bkJobPurge")) + " (" + j.source_backend + (j.target_backend ? " → " + j.target_backend : "") + ") · " + (stMap[j.status] || j.status);
+        top.append(label);
+        if (j.status === "running") {
+          const btnCancel = document.createElement("button"); btnCancel.className = "xs danger"; btnCancel.textContent = t("bkJobCancel");
+          btnCancel.onclick = async () => {
+            try {
+              await api("/v1/admin/storage/jobs/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: j.id }) });
+              toast(t("bkJobCancelled"));
+              await loadData();
+            } catch (err) { toast(err.message); }
+          };
+          top.append(btnCancel);
+        }
+        const prog = document.createElement("div"); prog.className = "muted mono"; prog.style.marginTop = "4px";
+        prog.textContent = t("bkJobProgress", {
+          done: j.objects_done || 0,
+          bytes: fmtBytes(j.bytes_done || 0),
+          skipped: j.skipped || 0,
+          uDone: j.users_done || 0,
+          uTotal: j.users_total || 0,
+        });
+        box.append(top, prog);
+        if (j.error) {
+          const er = document.createElement("div"); er.className = "err"; er.style.margin = "4px 0 0"; er.textContent = j.error;
+          box.append(er);
+        }
+        sec.append(box);
+      }
+      el.append(sec);
+    }
+
+    const formSec = document.createElement("div"); formSec.className = "bk-section";
+    const fh = document.createElement("h4"); fh.textContent = t("bkAddS3Title");
+    const form = document.createElement("div"); form.className = "bk-form";
+    const mkInput = (labelKey, field, type, cls) => {
+      const wrap = document.createElement("div"); if (cls) wrap.className = cls;
+      const lb = document.createElement("label"); lb.textContent = t(labelKey);
+      const inp = document.createElement("input"); inp.type = type || "text"; inp.value = draft[field] || "";
+      inp.oninput = () => { draft[field] = inp.value; };
+      wrap.append(lb, inp);
+      return wrap;
+    };
+    form.append(
+      mkInput("bkName", "name", "text"),
+      mkInput("bkRegion", "region", "text"),
+      mkInput("bkEndpoint", "endpoint", "text", "full"),
+      mkInput("bkBucket", "bucket", "text"),
+      mkInput("bkAk", "access_key_id", "text"),
+      mkInput("bkSk", "secret_access_key", "password", "full"),
+    );
+    const psWrap = document.createElement("label"); psWrap.className = "bk-check full";
+    const psChk = document.createElement("input"); psChk.type = "checkbox"; psChk.checked = draft.force_path_style !== false;
+    psChk.onchange = () => { draft.force_path_style = psChk.checked; };
+    psWrap.append(psChk, document.createTextNode(t("bkPathStyle")));
+    form.append(psWrap);
+
+    const formBtns = document.createElement("div"); formBtns.className = "bk-actions full"; formBtns.style.marginTop = "4px";
+    const btnTest = document.createElement("button"); btnTest.className = "sm"; btnTest.textContent = t("bkTest");
+    btnTest.onclick = async () => {
+      btnTest.disabled = true;
+      try {
+        const res = await api("/v1/admin/storage/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(draft) });
+        toast(t("bkTestOk", { ms: res.latency_ms }));
+      } catch (err) { toast(err.message); } finally { btnTest.disabled = false; }
+    };
+    const btnSave = document.createElement("button"); btnSave.className = "sm primary"; btnSave.textContent = t("bkSave");
+    btnSave.onclick = async () => {
+      btnSave.disabled = true;
+      try {
+        await api("/v1/admin/storage/profiles", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(draft) });
+        draft = { name: "", endpoint: "", bucket: "", region: "auto", access_key_id: "", secret_access_key: "", force_path_style: true };
+        toast(t("bkSaved"));
+        await loadData();
+      } catch (err) { toast(err.message); } finally { btnSave.disabled = false; }
+    };
+    formBtns.append(btnTest, btnSave);
+    form.append(formBtns);
+    formSec.append(fh, form);
+    el.append(formSec);
+  });
+
+  void loadData();
 }
 
 async function refreshLibs() {

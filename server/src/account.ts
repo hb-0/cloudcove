@@ -7,7 +7,7 @@
 // in DO alarms to stay well within Cloudflare Workers Free plan limits.
 
 import { DurableObject } from "cloudflare:workers";
-import { withObjects } from "./blobs";
+import { activeBackendId, bucketForBackend, bucketFromState, defaultBackendId, loadStorageState, withObjects } from "./blobs";
 import type { Env } from "./env";
 import { P } from "./http";
 import {
@@ -121,7 +121,37 @@ export type MutationResult =
   | { ok: true; commit: string; replaced: boolean }
   | { ok: false; code: "not_found" | "conflict" | "precondition_failed" | "bad_request" | "quota_exceeded"; message: string };
 
-type JobName = "drop" | "gc";
+type JobName = "drop" | "gc" | "migrate" | "purge_backend";
+
+export interface BackendStat {
+  backend: string;
+  count: number;
+  bytes: number;
+}
+
+export interface MigrateJobState {
+  jobId: string;
+  sourceBackend: string;
+  targetBackend: string;
+  done: number;
+  bytes: number;
+  skipped: number;
+  retries: number;
+}
+
+export interface PurgeBackendJobState {
+  jobId: string;
+  backend: string;
+  includeUnmigrated: boolean;
+  done: number;
+  bytes: number;
+  retries: number;
+}
+
+const MIGRATE_BATCH_LIMIT = 10;
+const MIGRATE_BATCH_BYTES = 16 * 1024 * 1024;
+const PURGE_BATCH_LIMIT = 50;
+const JOB_MAX_RETRIES = 5;
 
 class MissingObj extends Error {
   constructor(public sha: string) {
@@ -150,14 +180,31 @@ export class Account extends DurableObject<Env> {
         bytes BLOB,                      -- trees, commits, chunks, and blobs <= INLINE_BLOB
         created INTEGER NOT NULL,
         epoch INTEGER,                   -- NULL: never committed yet; 0: committed; >0: last GC epoch
-        cur INTEGER                      -- 1: reachable from a head; 0: history only
+        cur INTEGER,                     -- 1: reachable from a head; 0: history only
+        backend TEXT                     -- external blob storage id ('r2' | 'do' | 's3:<id>'); NULL = deployment default
       );
       CREATE INDEX IF NOT EXISTS objects_created ON objects(created);
+      CREATE TABLE IF NOT EXISTS blob_copies (
+        sha TEXT NOT NULL,
+        backend TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL,
+        PRIMARY KEY (sha, backend)
+      );
+      CREATE INDEX IF NOT EXISTS blob_copies_backend ON blob_copies(backend);
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v);
       CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, due INTEGER NOT NULL, state TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS gc_todo (sha TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS gc_roots (sha TEXT PRIMARY KEY);
     `);
+    // Upgrade existing Account DOs created before `backend` existed.
+    const cols = this.sql.exec("PRAGMA table_info(objects)").toArray();
+    if (!cols.some((c) => c.name === "backend")) {
+      this.sql.exec("ALTER TABLE objects ADD COLUMN backend TEXT");
+    }
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS objects_backend ON objects(backend) WHERE state = 1 AND bytes IS NULL AND kind = 'blob'",
+    );
   }
 
   private getMeta(k: string): any {
@@ -407,19 +454,30 @@ export class Account extends DurableObject<Env> {
     return shas.filter((s) => !have.has(s));
   }
 
-  reserve(sha: string, size: number): boolean {
+  reserve(sha: string, size: number, backend?: string): boolean {
     const row = this.sql.exec("SELECT state FROM objects WHERE sha = ?", sha).toArray()[0];
     if (row) {
       this.touch([sha]);
       return true;
     }
     if (this.used() + size > this.quota()) return false;
-    this.sql.exec("INSERT INTO objects (sha, kind, size, state, created) VALUES (?, 'blob', ?, 0, ?)", sha, size, Date.now());
+    const bid = backend ?? activeBackendId(this.env);
+    this.sql.exec(
+      "INSERT INTO objects (sha, kind, size, state, created, backend) VALUES (?, 'blob', ?, 0, ?, ?)",
+      sha,
+      size,
+      Date.now(),
+      bid,
+    );
     return true;
   }
 
-  stored(sha: string) {
-    this.sql.exec("UPDATE objects SET state = 1 WHERE sha = ?", sha);
+  stored(sha: string, backend?: string) {
+    if (backend) {
+      this.sql.exec("UPDATE objects SET state = 1, backend = ? WHERE sha = ?", backend, sha);
+    } else {
+      this.sql.exec("UPDATE objects SET state = 1 WHERE sha = ?", sha);
+    }
   }
 
   release(sha: string) {
@@ -443,7 +501,7 @@ export class Account extends DurableObject<Env> {
     return true;
   }
 
-  accept(objs: { sha: string; kind: Kind; size: number; bytes?: ArrayBuffer }[]): { ok: boolean; put: string[] } {
+  accept(objs: { sha: string; kind: Kind; size: number; bytes?: ArrayBuffer }[], backend?: string): { ok: boolean; put: string[] } {
     const have = new Map<string, number>();
     for (let i = 0; i < objs.length; i += 90) {
       const part = objs.slice(i, i + 90).map((o) => o.sha);
@@ -455,9 +513,16 @@ export class Account extends DurableObject<Env> {
     const adding = fresh.reduce((n, o) => n + o.size, 0);
     if (adding && this.used() + adding > this.quota()) return { ok: false, put: [] };
     const t = Date.now();
+    const bid = backend ?? activeBackendId(this.env);
     for (const o of fresh) {
       if (o.kind === "blob" && !o.bytes) {
-        this.sql.exec("INSERT INTO objects (sha, kind, size, state, created) VALUES (?, 'blob', ?, 0, ?)", o.sha, o.size, t);
+        this.sql.exec(
+          "INSERT INTO objects (sha, kind, size, state, created, backend) VALUES (?, 'blob', ?, 0, ?, ?)",
+          o.sha,
+          o.size,
+          t,
+          bid,
+        );
       } else {
         this.sql.exec(
           "INSERT INTO objects (sha, kind, size, state, bytes, created) VALUES (?, ?, ?, 1, ?, ?)",
@@ -471,7 +536,7 @@ export class Account extends DurableObject<Env> {
     }
     for (const o of objs) {
       if (o.kind === "blob" && o.bytes && have.get(o.sha) === 0) {
-        this.sql.exec("UPDATE objects SET state = 1, bytes = ? WHERE sha = ?", o.bytes, o.sha);
+        this.sql.exec("UPDATE objects SET state = 1, bytes = ?, backend = NULL WHERE sha = ?", o.bytes, o.sha);
       }
     }
     if (have.size) this.touch([...have.keys()]);
@@ -481,8 +546,28 @@ export class Account extends DurableObject<Env> {
     };
   }
 
-  storedMany(shas: string[]) {
-    for (const s of shas) this.stored(s);
+  storedMany(shas: string[], backend?: string) {
+    for (const s of shas) this.stored(s, backend);
+  }
+
+  /** Counts and bytes of external blobs currently living on each backend (primary vs migrated copies). */
+  backendStats(): { primary: BackendStat[]; copies: BackendStat[] } {
+    const def = defaultBackendId(this.env);
+    const primary = this.sql
+      .exec(
+        "SELECT COALESCE(backend, ?) AS backend, COUNT(*) AS count, COALESCE(SUM(size), 0) AS bytes FROM objects WHERE state = 1 AND kind = 'blob' AND bytes IS NULL GROUP BY COALESCE(backend, ?)",
+        def,
+        def,
+      )
+      .toArray()
+      .map((r) => ({ backend: r.backend as string, count: r.count as number, bytes: r.bytes as number }));
+    const copies = this.sql
+      .exec(
+        "SELECT backend, COUNT(*) AS count, COALESCE(SUM(size), 0) AS bytes FROM blob_copies GROUP BY backend",
+      )
+      .toArray()
+      .map((r) => ({ backend: r.backend as string, count: r.count as number, bytes: r.bytes as number }));
+    return { primary, copies };
   }
 
   getSmall(shas: string[]): SmallObject[] {
@@ -1187,20 +1272,20 @@ export class Account extends DurableObject<Env> {
     this.setMeta("history", historyBytes);
 
     const cutoff = t - graceMs;
+    const storageState = await loadStorageState(this.env, { force: true });
     let removed = 0;
     let freedBytes = 0;
     for (;;) {
       const batch = await this.ctx.blockConcurrencyWhile(async () => {
         const rows = this.sql
           .exec(
-            "SELECT sha, kind, size, bytes IS NULL AS r2 FROM objects WHERE state = 1 AND (epoch IS NULL OR epoch != ?) AND created <= ? LIMIT 500",
+            "SELECT sha, kind, size, backend, bytes IS NULL AS r2 FROM objects WHERE state = 1 AND (epoch IS NULL OR epoch != ?) AND created <= ? LIMIT 500",
             epoch,
             cutoff,
           )
           .toArray();
         if (!rows.length) return { count: 0, freed: 0 };
-        const keys = rows.filter((r) => r.kind === "blob" && r.r2).map((r) => blobKey(user, r.sha as string));
-        if (keys.length) await this.env.OBJECTS.delete(keys);
+        await this.deleteGrouped(user, rows, storageState);
         for (let i = 0; i < rows.length; i += 90) {
           const part = rows.slice(i, i + 90).map((r) => r.sha as string);
           this.sql.exec(`DELETE FROM objects WHERE sha IN (${part.map(() => "?").join(",")})`, ...part);
@@ -1284,10 +1369,17 @@ export class Account extends DurableObject<Env> {
           .toArray()
           .map((r) => [r.name as JobName, JSON.parse(r.state as string)]),
       );
-      const name = (["drop", "gc"] as JobName[]).find((n) => due.has(n));
+      const name = (["drop", "migrate", "purge_backend", "gc"] as JobName[]).find((n) => due.has(n));
       if (name) {
         const state = due.get(name);
-        const next = name === "drop" ? await this.stepDrop(user, state) : await this.stepGc(user, state);
+        const next =
+          name === "drop"
+            ? await this.stepDrop(user, state)
+            : name === "migrate"
+              ? await this.stepMigrate(user, state as MigrateJobState)
+              : name === "purge_backend"
+                ? await this.stepPurgeBackend(user, state as PurgeBackendJobState)
+                : await this.stepGc(user, state);
         if (next === null) this.dropJob(name);
         else this.putJob(name, next.due ?? Date.now(), next.state);
       }
@@ -1295,6 +1387,295 @@ export class Account extends DurableObject<Env> {
       this.running = false;
     }
     await this.schedule();
+  }
+
+  private async deleteGrouped(user: string, rows: Record<string, SqlStorageValue>[], storageState: Awaited<ReturnType<typeof loadStorageState>>) {
+    const def = defaultBackendId(this.env);
+    const byBackend = new Map<string, string[]>();
+    for (const r of rows) {
+      if (r.kind !== "blob" || !r.r2) continue;
+      const bid = (r.backend as string | null) ?? def;
+      const list = byBackend.get(bid);
+      const key = blobKey(user, r.sha as string);
+      if (list) list.push(key);
+      else byBackend.set(bid, [key]);
+    }
+    for (const [bid, keys] of byBackend) {
+      const bucket = bucketFromState(this.env, bid, storageState);
+      if (bucket && keys.length) await bucket.delete(keys);
+    }
+  }
+
+  async startMigrateJob(user: string, jobId: string, sourceBackend: string, targetBackend: string) {
+    this.remember(user);
+    const state: MigrateJobState = { jobId, sourceBackend, targetBackend, done: 0, bytes: 0, skipped: 0, retries: 0 };
+    this.putJob("migrate", Date.now(), state);
+    await this.schedule();
+  }
+
+  async startPurgeBackendJob(user: string, jobId: string, backend: string, includeUnmigrated: boolean) {
+    this.remember(user);
+    const state: PurgeBackendJobState = { jobId, backend, includeUnmigrated, done: 0, bytes: 0, retries: 0 };
+    this.putJob("purge_backend", Date.now(), state);
+    await this.schedule();
+  }
+
+  async cancelStorageJob(jobId: string) {
+    for (const name of ["migrate", "purge_backend"] as const) {
+      const j = this.job(name);
+      if (j?.state?.jobId === jobId) this.dropJob(name);
+    }
+    await this.schedule();
+  }
+
+  private async jobCancelled(jobId: string): Promise<boolean> {
+    const row = await this.env.DB.prepare("SELECT status FROM storage_jobs WHERE id = ?").bind(jobId).first<{ status: string }>();
+    return !row || row.status === "cancelled";
+  }
+
+  private async reportJobUser(
+    jobId: string,
+    user: string,
+    status: "running" | "done" | "failed" | "cancelled",
+    objectsDone: number,
+    bytesDone: number,
+    skipped: number,
+    error = "",
+  ) {
+    const t = Date.now();
+    await this.env.DB.prepare(
+      `INSERT INTO storage_job_users (job_id, user_id, status, objects_done, bytes_done, skipped, error, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(job_id, user_id) DO UPDATE SET
+         status = excluded.status,
+         objects_done = excluded.objects_done,
+         bytes_done = excluded.bytes_done,
+         skipped = excluded.skipped,
+         error = excluded.error,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(jobId, user, status, objectsDone, bytesDone, skipped, error.slice(0, 500), t)
+      .run();
+
+    const agg = await this.env.DB.prepare(
+      `SELECT
+         COUNT(*) AS users_total,
+         SUM(CASE WHEN status IN ('done', 'failed', 'cancelled') THEN 1 ELSE 0 END) AS users_done,
+         SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS users_running,
+         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS users_failed,
+         COALESCE(SUM(objects_done), 0) AS objects_done,
+         COALESCE(SUM(bytes_done), 0) AS bytes_done,
+         COALESCE(SUM(skipped), 0) AS skipped,
+         MAX(CASE WHEN status = 'failed' THEN error ELSE '' END) AS last_error
+       FROM storage_job_users WHERE job_id = ?`,
+    )
+      .bind(jobId)
+      .first<{
+        users_total: number;
+        users_done: number;
+        users_running: number;
+        users_failed: number;
+        objects_done: number;
+        bytes_done: number;
+        skipped: number;
+        last_error: string | null;
+      }>();
+
+    if (!agg) return;
+    const curJob = await this.env.DB.prepare("SELECT status FROM storage_jobs WHERE id = ?")
+      .bind(jobId)
+      .first<{ status: string }>();
+    if (!curJob || curJob.status === "cancelled") return;
+    const nextStatus =
+      (agg.users_running ?? 0) > 0 ? "running" : (agg.users_failed ?? 0) > 0 ? "failed" : "done";
+    await this.env.DB.prepare(
+      `UPDATE storage_jobs
+       SET status = ?, users_total = ?, users_done = ?, objects_done = ?, bytes_done = ?, skipped = ?, error = ?, updated_at = ?
+       WHERE id = ? AND status != 'cancelled'`,
+    )
+      .bind(
+        nextStatus,
+        agg.users_total ?? 0,
+        agg.users_done ?? 0,
+        agg.objects_done ?? 0,
+        agg.bytes_done ?? 0,
+        agg.skipped ?? 0,
+        agg.last_error ?? "",
+        t,
+        jobId,
+      )
+      .run();
+  }
+
+  private async stepMigrate(user: string, s: MigrateJobState): Promise<{ state: MigrateJobState; due?: number } | null> {
+    if (await this.jobCancelled(s.jobId)) {
+      await this.reportJobUser(s.jobId, user, "cancelled", s.done, s.bytes, s.skipped);
+      return null;
+    }
+    const def = defaultBackendId(this.env);
+    const rows = this.sql
+      .exec(
+        `SELECT sha, size, COALESCE(backend, ?) AS src
+         FROM objects
+         WHERE state = 1 AND kind = 'blob' AND bytes IS NULL
+           AND COALESCE(backend, ?) != ?
+           AND (? = '*' OR COALESCE(backend, ?) = ?)
+         ORDER BY sha LIMIT ?`,
+        def,
+        def,
+        s.targetBackend,
+        s.sourceBackend,
+        def,
+        s.sourceBackend,
+        MIGRATE_BATCH_LIMIT,
+      )
+      .toArray();
+
+    if (!rows.length) {
+      await this.reportJobUser(s.jobId, user, "done", s.done, s.bytes, s.skipped);
+      return null;
+    }
+
+    let next: MigrateJobState = { ...s, retries: 0 };
+    try {
+      const dstBucket = await bucketForBackend(this.env, s.targetBackend, { force: true });
+      const srcCache = new Map<string, R2Bucket>();
+      let batchBytes = 0;
+
+      for (const r of rows) {
+        const sha = r.sha as string;
+        const size = r.size as number;
+        const src = r.src as string;
+        if (src === s.targetBackend) continue;
+
+        const key = blobKey(user, sha);
+        const existing = await dstBucket.head(key);
+        if (existing && existing.size === size) {
+          this.ctx.storage.transactionSync(() => {
+            this.sql.exec("UPDATE objects SET backend = ? WHERE sha = ?", s.targetBackend, sha);
+            this.sql.exec(
+              "INSERT OR IGNORE INTO blob_copies (sha, backend, size, created) VALUES (?, ?, ?, ?)",
+              sha,
+              src,
+              size,
+              Date.now(),
+            );
+          });
+          next.skipped++;
+          continue;
+        }
+
+        let srcBucket = srcCache.get(src);
+        if (!srcBucket) {
+          srcBucket = await bucketForBackend(this.env, src, { force: true });
+          srcCache.set(src, srcBucket);
+        }
+        const obj = await srcBucket.get(key);
+        if (!obj) {
+          throw new Error(`源对象缺失 (${src}): ${sha.slice(0, 12)}`);
+        }
+        const buf = await obj.arrayBuffer();
+        if (buf.byteLength !== size) {
+          throw new Error(`源对象大小不匹配 (${src}): ${sha.slice(0, 12)} expected=${size} got=${buf.byteLength}`);
+        }
+        await dstBucket.put(key, buf);
+        this.ctx.storage.transactionSync(() => {
+          this.sql.exec("UPDATE objects SET backend = ? WHERE sha = ?", s.targetBackend, sha);
+          this.sql.exec(
+            "INSERT OR IGNORE INTO blob_copies (sha, backend, size, created) VALUES (?, ?, ?, ?)",
+            sha,
+            src,
+            size,
+            Date.now(),
+          );
+        });
+        next.done++;
+        next.bytes += size;
+        batchBytes += size;
+        if (batchBytes >= MIGRATE_BATCH_BYTES) break;
+      }
+
+      await this.reportJobUser(s.jobId, user, "running", next.done, next.bytes, next.skipped);
+      return { state: next, due: Date.now() };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const retries = s.retries + 1;
+      if (retries > JOB_MAX_RETRIES) {
+        await this.reportJobUser(s.jobId, user, "failed", next.done, next.bytes, next.skipped, msg);
+        return null;
+      }
+      await this.reportJobUser(s.jobId, user, "running", next.done, next.bytes, next.skipped, msg);
+      return { state: { ...next, retries }, due: Date.now() + 5000 * 2 ** (retries - 1) };
+    }
+  }
+
+  private async stepPurgeBackend(
+    user: string,
+    s: PurgeBackendJobState,
+  ): Promise<{ state: PurgeBackendJobState; due?: number } | null> {
+    if (await this.jobCancelled(s.jobId)) {
+      await this.reportJobUser(s.jobId, user, "cancelled", s.done, s.bytes, 0);
+      return null;
+    }
+
+    let next: PurgeBackendJobState = { ...s, retries: 0 };
+    try {
+      const copyRows = this.sql
+        .exec("SELECT sha, size FROM blob_copies WHERE backend = ? ORDER BY sha LIMIT ?", s.backend, PURGE_BATCH_LIMIT)
+        .toArray();
+      if (copyRows.length) {
+        const bucket = await bucketForBackend(this.env, s.backend, { force: true });
+        await bucket.delete(copyRows.map((r) => blobKey(user, r.sha as string)));
+        this.ctx.storage.transactionSync(() => {
+          for (const r of copyRows) {
+            this.sql.exec("DELETE FROM blob_copies WHERE backend = ? AND sha = ?", s.backend, r.sha);
+          }
+        });
+        next.done += copyRows.length;
+        next.bytes += copyRows.reduce((n, r) => n + (r.size as number), 0);
+        await this.reportJobUser(s.jobId, user, "running", next.done, next.bytes, 0);
+        return { state: next, due: Date.now() };
+      }
+
+      if (s.includeUnmigrated) {
+        const def = defaultBackendId(this.env);
+        const objRows = this.sql
+          .exec(
+            `SELECT sha, size FROM objects
+             WHERE state = 1 AND kind = 'blob' AND bytes IS NULL AND COALESCE(backend, ?) = ?
+             ORDER BY sha LIMIT ?`,
+            def,
+            s.backend,
+            PURGE_BATCH_LIMIT,
+          )
+          .toArray();
+        if (objRows.length) {
+          const bucket = await bucketForBackend(this.env, s.backend, { force: true });
+          await bucket.delete(objRows.map((r) => blobKey(user, r.sha as string)));
+          this.ctx.storage.transactionSync(() => {
+            for (const r of objRows) {
+              this.sql.exec("DELETE FROM objects WHERE sha = ?", r.sha);
+            }
+          });
+          next.done += objRows.length;
+          next.bytes += objRows.reduce((n, r) => n + (r.size as number), 0);
+          await this.reportJobUser(s.jobId, user, "running", next.done, next.bytes, 0);
+          return { state: next, due: Date.now() };
+        }
+      }
+
+      await this.reportJobUser(s.jobId, user, "done", next.done, next.bytes, 0);
+      return null;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const retries = s.retries + 1;
+      if (retries > JOB_MAX_RETRIES) {
+        await this.reportJobUser(s.jobId, user, "failed", next.done, next.bytes, 0, msg);
+        return null;
+      }
+      await this.reportJobUser(s.jobId, user, "running", next.done, next.bytes, 0, msg);
+      return { state: { ...next, retries }, due: Date.now() + 5000 * 2 ** (retries - 1) };
+    }
   }
 
   private async stepDrop(user: string, s: { libs: string[]; now?: string[] }): Promise<{ state: any; due?: number } | null> {
@@ -1385,18 +1766,18 @@ export class Account extends DurableObject<Env> {
       case "sweep": {
         const cutoff = s.started - GRACE_MS;
         const released = s.release ? s.started - RELEASE_GRACE_MS : cutoff;
+        const storageState = await loadStorageState(this.env, { force: true });
         for (let k = 0; k < 4; k++) {
           const n = await this.ctx.blockConcurrencyWhile(async () => {
             const rows = this.sql
               .exec(
-                "SELECT sha, kind, size, created, bytes IS NULL AS r2 FROM objects WHERE (epoch IS NULL OR epoch != ?) AND (created < ? OR (epoch IS NOT NULL AND created < ?)) LIMIT 500",
+                "SELECT sha, kind, size, created, backend, bytes IS NULL AS r2 FROM objects WHERE (epoch IS NULL OR epoch != ?) AND (created < ? OR (epoch IS NOT NULL AND created < ?)) LIMIT 500",
                 s.epoch,
                 cutoff,
                 released,
               )
               .toArray();
-            const keys = rows.filter((r) => r.kind === "blob" && r.r2).map((r) => blobKey(user, r.sha as string));
-            if (keys.length) await this.env.OBJECTS.delete(keys);
+            await this.deleteGrouped(user, rows, storageState);
             for (let i = 0; i < rows.length; i += 90) {
               const part = rows.slice(i, i + 90).map((r) => r.sha as string);
               this.sql.exec(`DELETE FROM objects WHERE sha IN (${part.map(() => "?").join(",")})`, ...part);

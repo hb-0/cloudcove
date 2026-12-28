@@ -23,6 +23,7 @@ A lightweight, self-hosted serverless cloud drive and file sync platform powered
 - **R2 Edition (Recommended)**: Uses Cloudflare Workers + R2 + Durable Objects (SQLite) + D1. Ideal for daily and long-term use.
 - **External S3-Compatible Edition**: No R2 required — store large blobs in **Backblaze B2 (10 GB free, no card) / Oracle OCI (20 GB) / AWS S3 / MinIO**, while keeping compute and metadata on Cloudflare's free tier.
 - **DO Blobs No-Card Fallback**: Emulates object storage inside Durable Objects SQLite for Cloudflare accounts without R2 enabled. **Intended for lightweight personal testing only — enable R2 or external S3 for long-term or high-traffic usage.**
+- **Web UI Switching & Manual Migration**: Admins can click the storage badge in the Web UI to add/test S3 profiles and switch immediately between `R2`, `S3`, and `DO Blobs` without redeploying. Switching takes effect immediately (no auto-migration or dual-read); old data stays untouched unless you manually trigger a background migration or old-backend cleanup (to switch back to R2, keep the R2 `OBJECTS` binding enabled at deploy time).
 - **One-Command Docker Self-Hosting**: Pre-bundled multi-arch image (`linux/amd64`, `linux/arm64`) built on the official `docker.io/cloudflare/workerd` runtime — no build step, automatic schema setup on first boot (also supports S3 hybrid mode via custom config mount):
 
   ```bash

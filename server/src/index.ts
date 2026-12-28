@@ -15,7 +15,7 @@ import {
   sessionCookieHeader,
   type Who,
 } from "./auth";
-import { storageBackend, withObjects } from "./blobs";
+import { activeBackendId, applyActiveStorage, storageBackend } from "./blobs";
 import type { Env } from "./env";
 import { decodeBatch, decodeFramed, encodeBatch } from "./framing";
 import { detectRequestLang, type Lang } from "./i18n";
@@ -40,6 +40,16 @@ import {
 import { pullChanges } from "./pull";
 import { renderFavicon } from "./icon";
 import { ensureSchema } from "./schema";
+import {
+  handleAdminStorageCancelJob,
+  handleAdminStorageDeleteProfile,
+  handleAdminStorageGet,
+  handleAdminStorageMigrate,
+  handleAdminStoragePurge,
+  handleAdminStorageSaveProfile,
+  handleAdminStorageSwitch,
+  handleAdminStorageTest,
+} from "./storage-admin";
 import { renderUi } from "./ui";
 import { handleWebDav } from "./webdav";
 
@@ -52,8 +62,8 @@ const FRAMING_OVERHEAD = 64 * 1024;
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    withObjects(env);
     await ensureSchema(env.DB);
+    await applyActiveStorage(env);
     const url = new URL(req.url);
 
     // WebDAV routes manage their own OPTIONS/401/DAV headers.
@@ -86,8 +96,8 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    withObjects(env);
     await ensureSchema(env.DB);
+    await applyActiveStorage(env, { force: true });
     ctx.waitUntil(runCronDue(env));
   },
 } satisfies ExportedHandler<Env>;
@@ -160,6 +170,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
       protocol: P.protocol,
       hash_algorithm: P.hash_algorithm,
       storage: storageBackend(env),
+      storage_backend: activeBackendId(env),
       signup: signupOpen || (userCount?.n ?? 0) === 0 ? "open" : "closed",
       bootstrap: (userCount?.n ?? 0) === 0,
       limits: {
@@ -212,6 +223,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
       user: { ...u, quota_bytes: usage.quota },
       usage,
       storage: storageBackend(env),
+      storage_backend: activeBackendId(env),
       webdav_url: `${url.origin}/dav`,
       limits: {
         max_file_bytes: P.max_file_bytes,
@@ -291,6 +303,19 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
     if (who.role !== "admin") fail("forbidden", "仅管理员可创建用户");
     const res = await registerUser(env, req, { asAdmin: true });
     return json({ user: res.user }, 201);
+  }
+
+  // Admin storage management & manual migration / purge
+  if (parts[0] === "v1" && parts[1] === "admin" && parts[2] === "storage") {
+    if (who.role !== "admin") fail("forbidden", "仅管理员可管理存储后端");
+    if (is("GET", "v1", "admin", "storage")) return handleAdminStorageGet(env);
+    if (is("POST", "v1", "admin", "storage", "profiles")) return handleAdminStorageSaveProfile(env, req);
+    if (is("DELETE", "v1", "admin", "storage", "profiles", "*")) return handleAdminStorageDeleteProfile(env, parts[4]);
+    if (is("POST", "v1", "admin", "storage", "test")) return handleAdminStorageTest(env, req);
+    if (is("POST", "v1", "admin", "storage", "switch")) return handleAdminStorageSwitch(env, req);
+    if (is("POST", "v1", "admin", "storage", "migrate")) return handleAdminStorageMigrate(env, req);
+    if (is("POST", "v1", "admin", "storage", "purge")) return handleAdminStoragePurge(env, req);
+    if (is("POST", "v1", "admin", "storage", "jobs", "cancel")) return handleAdminStorageCancelJob(env, req);
   }
 
   // Libraries CRUD
@@ -691,14 +716,15 @@ async function handlePutObject(
     fail("rate_limited", "上传流量超过限制", { retry_after: 60 });
   }
   if (kind === "blob" && bytes.length > INLINE_BLOB) {
-    if (!(await account.reserve(sha, bytes.length))) fail("quota_exceeded", "存储空间已满");
+    const bid = activeBackendId(env);
+    if (!(await account.reserve(sha, bytes.length, bid))) fail("quota_exceeded", "存储空间已满");
     try {
       await env.OBJECTS.put(blobKey(who.user, sha), bytes);
     } catch (e) {
       await account.release(sha);
       throw e;
     }
-    await account.stored(sha);
+    await account.stored(sha, bid);
   } else if (bytes.length > 4 * 1024 * 1024) {
     fail("too_large", "元数据对象最大 4 MB");
   } else if (!(await account.putSmall(sha, kind as Kind, bytes.slice().buffer as ArrayBuffer))) {
@@ -757,13 +783,14 @@ async function storeObjects(
     size: bytes.length,
     ...(kind === "blob" && bytes.length > INLINE_BLOB ? {} : { bytes: bytes.slice().buffer as ArrayBuffer }),
   }));
-  const r = await account.accept(list);
+  const bid = activeBackendId(env);
+  const r = await account.accept(list, bid);
   if (!r.ok) fail("quota_exceeded", "存储空间已满");
   const blobs = new Map(objs.map(([s, , b]) => [s, b]));
   if (r.put.length) {
     try {
       await Promise.all(r.put.map((s) => env.OBJECTS.put(blobKey(who.user, s), blobs.get(s)!)));
-      await account.storedMany(r.put);
+      await account.storedMany(r.put, bid);
     } catch (e) {
       await Promise.all(r.put.map((s) => account.release(s).catch(() => {})));
       throw e;

@@ -23,6 +23,7 @@
 - **R2 完整版（推荐）**：使用 Cloudflare Workers + R2 + Durable Objects (SQLite) + D1，适合日常与长期使用。
 - **外部 S3 兼容存储版**：无需开通 R2，可将大文件存入 **Backblaze B2（免绑卡 10 GB）/ Oracle OCI（20 GB）/ AWS S3 / MinIO** 等任意 S3 兼容存储，计算与元数据仍运行在 Cloudflare 免费层。
 - **DO Blobs 免绑卡版**：使用 Durable Objects SQLite 模拟对象存储；**仅适合个人轻量体验，长期/大流量使用请开启 R2 或外部 S3 存储**。
+- **Web 页面动态切换与手动迁移**：管理员登录后点击顶栏存储徽章，即可添加/测试 S3 配置并在 `R2`、`S3`、`DO Blobs` 之间即时切换，无需重新部署。切换后立即读写新后端（不自动迁移或双读）；旧后端数据会原样保留，除非手动触发后台迁移或清理旧后端数据（如需切回 R2，部署时需保留 R2 `OBJECTS` 绑定）。
 - **Docker 一条命令自托管**：基于官方 `docker.io/cloudflare/workerd` 预打包双架构镜像（`linux/amd64`、`linux/arm64`），免构建、启动自动建表（也支持挂配置切换到 S3 混合模式）：
 
   ```bash

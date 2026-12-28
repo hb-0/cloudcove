@@ -5,7 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
-import { hasS3Config, isS3Bucket, s3Bucket } from "./s3";
+import { envS3Profile, isS3Bucket, s3BucketFromConfig, type S3Profile } from "./s3";
 
 export const PIECE = 1024 * 1024;
 const CALL = 8 * 1024 * 1024;
@@ -220,8 +220,134 @@ function hinted(ns: any, hint: DurableObjectLocationHint): any {
   return proxy;
 }
 
-/** Attach S3 adapter or `Blobs` DO onto `env.OBJECTS` when R2 isn't bound, and apply optional `LOCATION_HINT`. */
+interface RawBindings {
+  r2?: R2Bucket;
+  doNs?: DurableObjectNamespace<Blobs>;
+  envS3?: S3Profile | null;
+}
+
+interface StorageCache {
+  at: number;
+  activeBackend: string | null;
+  profiles: Map<string, S3Profile>;
+}
+
+const STORAGE_CACHE_TTL_MS = 10_000;
+const rawBindingsMap = new WeakMap<Env, RawBindings>();
+const activeBackendMap = new WeakMap<Env, string>();
+let storageCache: StorageCache | null = null;
+
+function captureRaw(env: Env): RawBindings {
+  let raw = rawBindingsMap.get(env);
+  if (!raw) {
+    const obj = env.OBJECTS;
+    raw = {
+      r2: obj && !isS3Bucket(obj) && !isDoBucket(obj) ? obj : undefined,
+      doNs: env.BLOBS,
+      envS3: envS3Profile(env),
+    };
+    rawBindingsMap.set(env, raw);
+  }
+  return raw;
+}
+
+export function rawCapabilities(env: Env): { has_r2: boolean; has_do: boolean; env_s3_id: string | null } {
+  const raw = captureRaw(env);
+  return {
+    has_r2: Boolean(raw.r2),
+    has_do: Boolean(raw.doNs),
+    env_s3_id: raw.envS3?.id ?? null,
+  };
+}
+
+export function defaultBackendId(env: Env): string {
+  const raw = captureRaw(env);
+  if (raw.r2) return "r2";
+  if (raw.envS3) return raw.envS3.id;
+  return "do";
+}
+
+export function activeBackendId(env: Env): string {
+  return activeBackendMap.get(env) ?? defaultBackendId(env);
+}
+
+export function invalidateStorageCache() {
+  storageCache = null;
+}
+
+export async function loadStorageState(env: Env, opts?: { force?: boolean }): Promise<StorageCache> {
+  const t = Date.now();
+  if (!opts?.force && storageCache && t - storageCache.at < STORAGE_CACHE_TTL_MS) {
+    return storageCache;
+  }
+  const setting = await env.DB.prepare("SELECT active_backend FROM storage_settings WHERE id = 1").first<{
+    active_backend: string;
+  }>();
+  const rows = (
+    await env.DB.prepare(
+      "SELECT id, name, endpoint, bucket, region, access_key_id, secret_access_key, force_path_style FROM storage_profiles ORDER BY created_at, id",
+    ).all<{
+      id: string;
+      name: string;
+      endpoint: string;
+      bucket: string;
+      region: string;
+      access_key_id: string;
+      secret_access_key: string;
+      force_path_style: number;
+    }>()
+  ).results;
+
+  const profiles = new Map<string, S3Profile>();
+  for (const r of rows) {
+    profiles.set(r.id, {
+      id: r.id,
+      name: r.name,
+      endpoint: r.endpoint,
+      bucket: r.bucket,
+      region: r.region,
+      access_key_id: r.access_key_id,
+      secret_access_key: r.secret_access_key,
+      force_path_style: r.force_path_style !== 0,
+    });
+  }
+  const raw = captureRaw(env);
+  if (raw.envS3 && !profiles.has(raw.envS3.id)) {
+    profiles.set(raw.envS3.id, raw.envS3);
+  }
+  storageCache = { at: t, activeBackend: setting?.active_backend ?? null, profiles };
+  return storageCache;
+}
+
+export function bucketFromState(env: Env, backendId: string, state: StorageCache): R2Bucket | null {
+  const raw = captureRaw(env);
+  const hint = (env.LOCATION_HINT || undefined) as DurableObjectLocationHint | undefined;
+  if (backendId === "r2") return raw.r2 ?? null;
+  if (backendId === "do") return raw.doNs ? doBucket(raw.doNs, hint) : null;
+  if (backendId.startsWith("s3:")) {
+    const profile = state.profiles.get(backendId) ?? (raw.envS3?.id === backendId ? raw.envS3 : undefined);
+    return profile ? s3BucketFromConfig(profile) : null;
+  }
+  return null;
+}
+
+export async function bucketForBackend(env: Env, backendId: string, opts?: { force?: boolean }): Promise<R2Bucket> {
+  const state = await loadStorageState(env, opts);
+  const b = bucketFromState(env, backendId, state);
+  if (!b) throw new Error(`Storage backend '${backendId}' is not available`);
+  return b;
+}
+
+export function backendLabel(backendId: string, profiles: Map<string, S3Profile>, envS3?: S3Profile | null): string {
+  if (backendId === "r2") return "R2";
+  if (backendId === "do") return "DO Blobs";
+  const p = profiles.get(backendId) ?? (envS3?.id === backendId ? envS3 : undefined);
+  return p ? p.name || p.bucket : backendId;
+}
+
+/** Attach default adapter onto `env.OBJECTS` synchronously and apply optional `LOCATION_HINT`. */
 export function withObjects(env: Env): Env {
+  const raw = captureRaw(env);
   const hint = (env.LOCATION_HINT || undefined) as DurableObjectLocationHint | undefined;
   if (hint) {
     const e = env as any;
@@ -229,13 +355,54 @@ export function withObjects(env: Env): Env {
       if (e[k]) e[k] = hinted(e[k], hint);
     }
   }
-  if (!env.OBJECTS && hasS3Config(env)) {
-    (env as { OBJECTS: R2Bucket }).OBJECTS = s3Bucket(env);
-  } else if (!env.OBJECTS && env.BLOBS) {
-    (env as { OBJECTS: R2Bucket }).OBJECTS = doBucket(env.BLOBS, hint);
+  const fallbackId = defaultBackendId(env);
+  if (fallbackId === "r2" && raw.r2) {
+    (env as { OBJECTS: R2Bucket }).OBJECTS = raw.r2;
+    activeBackendMap.set(env, "r2");
+  } else if (fallbackId.startsWith("s3:") && raw.envS3) {
+    (env as { OBJECTS: R2Bucket }).OBJECTS = s3BucketFromConfig(raw.envS3);
+    activeBackendMap.set(env, raw.envS3.id);
+  } else if (raw.doNs) {
+    (env as { OBJECTS: R2Bucket }).OBJECTS = doBucket(raw.doNs, hint);
+    activeBackendMap.set(env, "do");
   }
   return env;
 }
 
-export const storageBackend = (env: Env): "r2" | "s3" | "do" =>
-  isS3Bucket(env.OBJECTS) ? "s3" : !env.OBJECTS || isDoBucket(env.OBJECTS) ? "do" : "r2";
+/** Refresh `env.OBJECTS` from D1 `storage_settings` (falls back to deployment default). */
+export async function applyActiveStorage(env: Env, opts?: { force?: boolean }): Promise<string> {
+  withObjects(env);
+  const state = await loadStorageState(env, opts);
+  const desired = state.activeBackend ?? defaultBackendId(env);
+  const bucket = bucketFromState(env, desired, state);
+  if (bucket) {
+    (env as { OBJECTS: R2Bucket }).OBJECTS = bucket;
+    activeBackendMap.set(env, desired);
+    return desired;
+  }
+  return activeBackendId(env);
+}
+
+/** Verify a bucket supports PUT, GET, HEAD, and DELETE via a tiny probe object. */
+export async function probeBucket(bucket: R2Bucket): Promise<void> {
+  const key = `_cloudcove_probe/${crypto.randomUUID()}`;
+  const payload = new TextEncoder().encode(`cloudcove-probe-${Date.now()}`);
+  try {
+    await bucket.put(key, payload);
+    const got = await bucket.get(key);
+    if (!got) throw new Error("probe GET returned null");
+    const text = await got.text();
+    if (text !== new TextDecoder().decode(payload)) throw new Error("probe content mismatch");
+    const meta = await bucket.head(key);
+    if (!meta || meta.size !== payload.length) throw new Error("probe HEAD size mismatch");
+  } finally {
+    await bucket.delete(key).catch(() => {});
+  }
+}
+
+export const storageBackend = (env: Env): "r2" | "s3" | "do" => {
+  const id = activeBackendId(env);
+  if (id.startsWith("s3:")) return "s3";
+  if (id === "do") return "do";
+  return "r2";
+};

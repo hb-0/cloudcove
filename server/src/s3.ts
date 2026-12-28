@@ -8,6 +8,22 @@ import type { Env } from "./env";
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const DELETE_BATCH_LIMIT = 500;
 
+export interface S3Profile {
+  id: string;
+  name: string;
+  endpoint: string;
+  bucket: string;
+  region: string;
+  access_key_id: string;
+  secret_access_key: string;
+  force_path_style: boolean;
+}
+
+export type S3ConfigInput = Pick<
+  S3Profile,
+  "endpoint" | "bucket" | "region" | "access_key_id" | "secret_access_key" | "force_path_style"
+>;
+
 interface S3Config {
   endpoint: URL;
   basePath: string;
@@ -21,6 +37,20 @@ interface S3Config {
 const s3Buckets = new WeakSet<object>();
 export const isS3Bucket = (b: unknown): boolean => typeof b === "object" && b !== null && s3Buckets.has(b);
 
+export function normalizeS3Endpoint(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  const u = new URL(trimmed);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error("S3 endpoint must use http or https");
+  }
+  return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+}
+
+export function s3ProfileId(endpoint: string, bucket: string): string {
+  const norm = `${normalizeS3Endpoint(endpoint)}|${bucket.trim()}`;
+  return `s3:${createHash("sha256").update(norm).digest("hex").slice(0, 12)}`;
+}
+
 export function hasS3Config(env: Env): boolean {
   return Boolean(
     env.S3_ENDPOINT?.trim() &&
@@ -30,8 +60,24 @@ export function hasS3Config(env: Env): boolean {
   );
 }
 
-function parseConfig(env: Env): S3Config {
-  const raw = env.S3_ENDPOINT!.trim().replace(/\/+$/, "");
+export function envS3Profile(env: Env): S3Profile | null {
+  if (!hasS3Config(env)) return null;
+  const endpoint = normalizeS3Endpoint(env.S3_ENDPOINT!);
+  const bucket = env.S3_BUCKET!.trim();
+  return {
+    id: s3ProfileId(endpoint, bucket),
+    name: `${bucket} (env)`,
+    endpoint,
+    bucket,
+    region: env.S3_REGION?.trim() || "auto",
+    access_key_id: env.S3_ACCESS_KEY_ID!.trim(),
+    secret_access_key: env.S3_SECRET_ACCESS_KEY!.trim(),
+    force_path_style: (env.S3_FORCE_PATH_STYLE ?? "true").trim().toLowerCase() !== "false",
+  };
+}
+
+function parseS3Config(input: S3ConfigInput): S3Config {
+  const raw = normalizeS3Endpoint(input.endpoint);
   const endpoint = new URL(raw);
   const basePath = endpoint.pathname.replace(/\/+$/, "");
   endpoint.pathname = "/";
@@ -40,11 +86,11 @@ function parseConfig(env: Env): S3Config {
   return {
     endpoint,
     basePath,
-    bucket: env.S3_BUCKET!.trim(),
-    region: env.S3_REGION?.trim() || "auto",
-    accessKeyId: env.S3_ACCESS_KEY_ID!.trim(),
-    secretAccessKey: env.S3_SECRET_ACCESS_KEY!.trim(),
-    forcePathStyle: (env.S3_FORCE_PATH_STYLE ?? "true").trim().toLowerCase() !== "false",
+    bucket: input.bucket.trim(),
+    region: input.region?.trim() || "auto",
+    accessKeyId: input.access_key_id.trim(),
+    secretAccessKey: input.secret_access_key.trim(),
+    forcePathStyle: input.force_path_style !== false,
   };
 }
 
@@ -158,7 +204,13 @@ async function responseError(op: string, key: string, res: Response): Promise<Er
 }
 
 export function s3Bucket(env: Env): R2Bucket {
-  const cfg = parseConfig(env);
+  const p = envS3Profile(env);
+  if (!p) throw new Error("S3 configuration is incomplete");
+  return s3BucketFromConfig(p);
+}
+
+export function s3BucketFromConfig(input: S3ConfigInput): R2Bucket {
+  const cfg = parseS3Config(input);
 
   const send = (method: string, url: URL, body?: Uint8Array, extraHeaders?: Record<string, string>) => {
     const payloadHash = body ? sha256Hex(body) : EMPTY_SHA256;

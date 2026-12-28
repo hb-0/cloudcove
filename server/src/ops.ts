@@ -10,6 +10,7 @@ import {
   type ResolvedNode,
   type TreeMutation,
 } from "./account";
+import { activeBackendId } from "./blobs";
 import type { Env } from "./env";
 import { ApiError, fail, newId, now, P } from "./http";
 import type { Head, Moved } from "./library";
@@ -200,7 +201,8 @@ async function storeBlob(env: Env, user: string, account: DurableObjectStub<Acco
     if (!ok) fail("quota_exceeded", "存储空间已满");
     return;
   }
-  const reserved = await account.reserve(sha, bytes.length);
+  const bid = activeBackendId(env);
+  const reserved = await account.reserve(sha, bytes.length, bid);
   if (!reserved) fail("quota_exceeded", "存储空间已满");
   try {
     await env.OBJECTS.put(blobKey(user, sha), bytes);
@@ -208,7 +210,7 @@ async function storeBlob(env: Env, user: string, account: DurableObjectStub<Acco
     await account.release(sha);
     throw e;
   }
-  await account.stored(sha);
+  await account.stored(sha, bid);
 }
 
 /**
