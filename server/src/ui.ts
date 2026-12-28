@@ -427,11 +427,15 @@ code.box{
 }
 .hist-row:last-child{border-bottom:none}
 .badge-btn{
-  border:none;font-size:11.5px;padding:3px 10px;border-radius:9999px;
+  display:inline-flex;align-items:center;gap:4px;
+  border:1px solid color-mix(in srgb,var(--primary) 35%,transparent);
+  font-size:11.5px;padding:3px 10px;border-radius:9999px;
   background:var(--primary-c);color:var(--on-primary-c);
   font-weight:600;letter-spacing:.1px;cursor:pointer;
+  transition:filter .16s var(--ease),border-color .16s var(--ease);
 }
-.badge-btn:hover{filter:brightness(.95)}
+.badge-btn:hover{filter:brightness(.95);border-color:var(--primary)}
+.badge-btn svg.ico{width:12px;height:12px}
 .bk-card{
   padding:12px 14px;border-radius:12px;border:1px solid var(--border);
   background:var(--surface-low);margin-bottom:8px;
@@ -1270,6 +1274,11 @@ $("btnStorage").onclick = () => {
     const btnClear = document.createElement("button"); btnClear.className = "sm danger"; btnClear.textContent = t("btnClearAllHistory");
     btnClear.onclick = () => runCleanup(true, btnClear);
     actions.append(btnGc, btnClear);
+    if (state.me && state.me.user && state.me.user.role === "admin") {
+      const btnBk = document.createElement("button"); btnBk.className = "sm soft"; btnBk.textContent = t("bkTitle");
+      btnBk.onclick = () => openBackendModal();
+      actions.append(btnBk);
+    }
     el.append(actions);
   });
   void refreshStorageDetail();
@@ -1281,15 +1290,27 @@ async function refreshMe() {
   $("userLabel").textContent = display;
   $("userAvatar").textContent = (display || "U").slice(0, 1).toUpperCase();
   const badge = $("storageBadge");
-  badge.textContent = state.me.storage === "r2" ? "R2" : state.me.storage === "s3" ? "S3" : "DO Blobs";
+  const labelText = state.me.storage === "r2" ? "R2" : state.me.storage === "s3" ? "S3" : "DO Blobs";
+  badge.innerHTML = "";
+  badge.append(document.createTextNode(labelText));
   if (state.me.user.role === "admin") {
     badge.className = "badge-btn";
+    badge.setAttribute("role", "button");
+    badge.tabIndex = 0;
     badge.title = t("bkTitle");
+    badge.append(makeIcon([
+      "M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z",
+      "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z",
+    ], { sw: 1.8 }));
     badge.onclick = () => openBackendModal();
+    badge.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openBackendModal(); } };
   } else {
     badge.className = "badge";
+    badge.removeAttribute("role");
+    badge.removeAttribute("tabindex");
     badge.title = "";
     badge.onclick = null;
+    badge.onkeydown = null;
   }
   renderQuotaPill();
 }
@@ -1321,7 +1342,7 @@ function openBackendModal() {
     }
   };
 
-  openModal(() => t("bkTitle"), (el) => {
+  showModal(() => t("bkTitle"), (el) => {
     const desc = document.createElement("p"); desc.className = "muted"; desc.style.marginTop = "0"; desc.style.fontSize = "12.5px";
     desc.textContent = t("bkDesc");
     el.append(desc);
