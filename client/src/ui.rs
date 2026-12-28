@@ -448,6 +448,7 @@ pub struct CloudCoveApp {
     config: AppConfig,
     lang: Lang,
     saved_theme: Option<ThemeMode>,
+    launch_at_login: bool,
     manager: SyncManager,
 
     // Background -> UI event bridge
@@ -784,6 +785,7 @@ impl CloudCoveApp {
             config,
             lang,
             saved_theme,
+            launch_at_login: crate::autostart::is_enabled(),
             manager,
             tx,
             rx,
@@ -1539,6 +1541,37 @@ impl CloudCoveApp {
         }
         self.config.mac_display = enabled;
         let _ = self.config.save(&self.config_dir);
+    }
+
+    fn set_launch_at_login(&mut self, enabled: bool) {
+        if self.launch_at_login == enabled {
+            return;
+        }
+        match crate::autostart::set_enabled(enabled) {
+            Ok(()) => {
+                self.launch_at_login = enabled;
+                let msg = if enabled {
+                    self.lang.t(
+                        "Launch at login enabled",
+                        "已开启开机自动启动",
+                    )
+                } else {
+                    self.lang.t(
+                        "Launch at login disabled",
+                        "已关闭开机自动启动",
+                    )
+                };
+                self.push_toast(msg, ToastKind::Success);
+            }
+            Err(err) => {
+                self.launch_at_login = crate::autostart::is_enabled();
+                let prefix = self.lang.t(
+                    "Failed to update launch at login: ",
+                    "更新开机自启设置失败：",
+                );
+                self.push_toast(format!("{prefix}{err:#}"), ToastKind::Danger);
+            }
+        }
     }
 
     fn toggle_theme(&mut self, current: ThemeMode) {
@@ -2645,6 +2678,7 @@ impl CloudCoveApp {
             ui.open_dialog(DLG_STORAGE);
         }
         if std::mem::take(&mut self.open_settings_dialog_next) {
+            self.launch_at_login = crate::autostart::is_enabled();
             ui.open_dialog(DLG_SETTINGS);
         }
         if std::mem::take(&mut self.open_speed_stats_dialog_next) {
@@ -2689,7 +2723,7 @@ impl CloudCoveApp {
             .children(|ui| {
                 render_title_bar(ui, t.bg);
                 ui.column().fill().p(20).children(|ui| {
-                    // Top-right theme & language toggles
+                    // Top-right theme, language & settings controls
                     ui.row()
                         .w_fill()
                         .justify_end()
@@ -2697,6 +2731,14 @@ impl CloudCoveApp {
                         .gap(8)
                         .children(|ui| {
                             self.render_theme_and_lang_controls(ui, current_theme);
+                            if ui
+                                .button(lang.t("Settings", "设置"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                self.open_settings_dialog_next = true;
+                            }
                         });
 
                 // Centered auth card
@@ -2991,9 +3033,7 @@ impl CloudCoveApp {
         // Modals
         self.render_name_dialog(ui);
         self.render_move_dialog(ui, t);
-        self.render_download_dialog(ui, t);
         self.render_storage_dialog(ui, storage, t);
-        self.render_settings_dialog(ui);
         self.render_speed_stats_dialog(ui, t);
         self.render_verify_dialog(ui, t);
     }
@@ -4575,6 +4615,8 @@ impl CloudCoveApp {
         let mut theme_choice = self.saved_theme;
         let mut lang_choice = self.lang;
         let mut mac_mode = self.config.mac_display;
+        let mut launch_at_login = self.launch_at_login;
+        let show_autostart = crate::autostart::is_supported();
         let mut pick_download = false;
         let mut copy_dav = false;
         let mut do_logout = false;
@@ -4609,6 +4651,19 @@ impl CloudCoveApp {
                             });
                         },
                     );
+                    if show_autostart {
+                        settings_row(
+                            ui,
+                            lang.t("Launch at login", "开机自动启动"),
+                            lang.t(
+                                "Start CloudCove automatically when you sign in",
+                                "登录系统后自动启动 CloudCove",
+                            ),
+                            |ui| {
+                                let _ = ui.switch(&mut launch_at_login, "");
+                            },
+                        );
+                    }
                     settings_row(
                         ui,
                         lang.t("Size & item counting", "统计方式"),
@@ -4638,21 +4693,23 @@ impl CloudCoveApp {
                             }
                         },
                     );
-                    settings_row(
-                        ui,
-                        lang.t("WebDAV URL", "WebDAV 挂载地址"),
-                        &webdav_url,
-                        |ui| {
-                            if ui
-                                .button(lang.t("Copy", "复制"))
-                                .outline()
-                                .small()
-                                .clicked()
-                            {
-                                copy_dav = true;
-                            }
-                        },
-                    );
+                    if acct.is_some() {
+                        settings_row(
+                            ui,
+                            lang.t("WebDAV URL", "WebDAV 挂载地址"),
+                            &webdav_url,
+                            |ui| {
+                                if ui
+                                    .button(lang.t("Copy", "复制"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    copy_dav = true;
+                                }
+                            },
+                        );
+                    }
                     if let Some(a) = &acct {
                         settings_row(
                             ui,
@@ -4681,6 +4738,9 @@ impl CloudCoveApp {
         self.set_theme_choice(theme_choice);
         self.set_language(lang_choice);
         self.set_mac_display(mac_mode);
+        if show_autostart {
+            self.set_launch_at_login(launch_at_login);
+        }
         if pick_download {
             ui.close_dialog(DLG_SETTINGS);
             self.open_download_dir_settings();
@@ -5455,6 +5515,9 @@ impl App for CloudCoveApp {
         } else {
             self.render_workspace(ui, t);
         }
+        // Global dialogs accessible both before and after sign-in.
+        self.render_download_dialog(ui, t);
+        self.render_settings_dialog(ui);
     }
 }
 

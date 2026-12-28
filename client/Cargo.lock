@@ -549,6 +549,7 @@ dependencies = [
  "dirs",
  "sys-locale",
  "tokio",
+ "windows-registry",
 ]
 
 [[package]]

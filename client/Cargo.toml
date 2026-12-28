@@ -18,6 +18,9 @@ dirs = "6"
 sys-locale = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "sync", "time", "macros"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6.1"
+
 [profile.dev]
 debug = "line-tables-only"
 
