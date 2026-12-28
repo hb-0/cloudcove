@@ -329,4 +329,67 @@ describe("Drive file API, Range downloads, chunked large files & Web UI", () => 
     });
     expect(oversizedResp.status).toBe(413);
   });
+
+  it("supports cross-library move for files and folders without deleting source on conflict", async () => {
+    const owner = await registerAndLogin("xlib_owner");
+    const other = await registerAndLogin("xlib_other");
+    const libA = await createLib(owner.token, "LibA");
+    const libB = await createLib(owner.token, "LibB");
+    const otherLib = await createLib(other.token, "OtherLib");
+
+    // Seed file & nested folder in LibA
+    expect((await call(owner.token, "PUT", `/v1/libraries/${libA.id}/fs/file?path=note.txt`, "hello cross")).status).toBe(201);
+    expect((await call(owner.token, "PUT", `/v1/libraries/${libA.id}/fs/file?path=dir1/sub/deep.txt&parents=1`, "deep")).status).toBe(201);
+    expect((await call(owner.token, "PUT", `/v1/libraries/${libB.id}/fs/file?path=existing.txt`, "keep")).status).toBe(201);
+    expect((await call(owner.token, "PUT", `/v1/libraries/${libA.id}/fs/file?path=existing.txt`, "src")).status).toBe(201);
+
+    // Move file across libraries
+    const mvFile = await call(owner.token, "POST", `/v1/libraries/${libA.id}/fs/move`, {
+      from: "note.txt",
+      to: "archive/note.txt",
+      to_library: libB.id,
+    });
+    // Target parent dir doesn't exist yet -> fails cleanly and keeps source
+    expect(mvFile.status).toBe(404);
+    expect((await call(owner.token, "GET", `/v1/libraries/${libA.id}/fs/file?path=note.txt`)).status).toBe(200);
+
+    // Create target dir and move file
+    expect((await call(owner.token, "POST", `/v1/libraries/${libB.id}/fs/mkdir`, { path: "archive" })).status).toBe(201);
+    const mvFileOk = await call(owner.token, "POST", `/v1/libraries/${libA.id}/fs/move`, {
+      from: "note.txt",
+      to: "archive/note.txt",
+      to_library: libB.id,
+    });
+    expect(mvFileOk.status).toBe(200);
+    expect((await call(owner.token, "GET", `/v1/libraries/${libA.id}/fs/file?path=note.txt`)).status).toBe(404);
+    expect(await (await call(owner.token, "GET", `/v1/libraries/${libB.id}/fs/file?path=archive/note.txt`)).text()).toBe("hello cross");
+
+    // Move whole folder across libraries
+    const mvDir = await call(owner.token, "POST", `/v1/libraries/${libA.id}/fs/move`, {
+      from: "dir1",
+      to: "dir1",
+      to_library: libB.id,
+    });
+    expect(mvDir.status).toBe(200);
+    expect((await call(owner.token, "GET", `/v1/libraries/${libA.id}/fs/list?path=dir1`)).status).toBe(404);
+    expect(await (await call(owner.token, "GET", `/v1/libraries/${libB.id}/fs/file?path=dir1/sub/deep.txt`)).text()).toBe("deep");
+
+    // Conflict with existing file does not delete source
+    const mvConflict = await call(owner.token, "POST", `/v1/libraries/${libA.id}/fs/move`, {
+      from: "existing.txt",
+      to: "existing.txt",
+      to_library: libB.id,
+    });
+    expect(mvConflict.status).toBe(409);
+    expect(await (await call(owner.token, "GET", `/v1/libraries/${libA.id}/fs/file?path=existing.txt`)).text()).toBe("src");
+    expect(await (await call(owner.token, "GET", `/v1/libraries/${libB.id}/fs/file?path=existing.txt`)).text()).toBe("keep");
+
+    // Cannot move into another user's library
+    const mvForbidden = await call(owner.token, "POST", `/v1/libraries/${libA.id}/fs/move`, {
+      from: "existing.txt",
+      to: "existing.txt",
+      to_library: otherLib.id,
+    });
+    expect(mvForbidden.status).toBe(404);
+  });
 });

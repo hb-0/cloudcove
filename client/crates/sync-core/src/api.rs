@@ -1058,16 +1058,33 @@ impl ApiClient {
         to: &str,
         overwrite: bool,
     ) -> Result<Head> {
+        self.move_entry(library_id, from, None, to, overwrite).await
+    }
+
+    pub async fn move_entry(
+        &self,
+        library_id: &str,
+        from: &str,
+        to_library_id: Option<&str>,
+        to: &str,
+        overwrite: bool,
+    ) -> Result<Head> {
         #[derive(Deserialize)]
         struct Resp {
             head: Head,
         }
+        let mut body = serde_json::json!({ "from": from, "to": to, "overwrite": overwrite });
+        if let Some(dst_lib) = to_library_id
+            && dst_lib != library_id
+        {
+            body["to_library"] = serde_json::json!(dst_lib);
+        }
         let resp = self
             .req(Method::POST, &format!("/v1/libraries/{library_id}/fs/move"))
-            .json(&serde_json::json!({ "from": from, "to": to, "overwrite": overwrite }))
+            .json(&body)
             .send()
             .await
-            .context(self.msg("Failed to rename remote entry", "重命名云端条目失败"))?;
+            .context(self.msg("Failed to move remote entry", "移动云端条目失败"))?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
         }

@@ -355,6 +355,21 @@ th{
 }
 tbody tr{transition:background .14s var(--ease)}
 tbody tr:hover td{background:var(--hover)}
+tbody tr.dragging{opacity:.45}
+tbody tr.drop-target td{background:var(--primary-c)!important;box-shadow:inset 0 2px 0 var(--primary),inset 0 -2px 0 var(--primary)}
+.crumbs a.drop-target{background:var(--primary-c)!important;color:var(--on-primary-c)!important;outline:2px solid var(--primary);outline-offset:-1px}
+.move-select{width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-low);color:var(--text);font:inherit;outline:none}
+.move-select:focus{border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-c)}
+.move-crumbs{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:var(--surface-container);font-size:13px;font-weight:600;margin:10px 0 8px}
+.move-crumbs a{cursor:pointer;padding:2px 6px;border-radius:6px;color:var(--text)}
+.move-crumbs a:hover{background:var(--surface);color:var(--primary)}
+.move-list{max-height:240px;overflow:auto;border:1px solid var(--border);border-radius:12px;background:var(--surface-low)}
+.move-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;border-bottom:1px solid var(--border);cursor:pointer;font-size:13.5px}
+.move-row:last-child{border-bottom:none}
+.move-row:hover{background:var(--hover)}
+.move-row.disabled{opacity:.45;cursor:not-allowed}
+.move-row.disabled:hover{background:transparent}
+.move-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px;flex-wrap:wrap}
 tbody tr:last-child td{border-bottom:none}
 .name-cell{display:flex;align-items:center;gap:12px;cursor:pointer;font-weight:500}
 .name-cell:hover .item-label{color:var(--primary)}
@@ -653,6 +668,16 @@ const I18N = {
     btnDownload: "Download",
     btnHistory: "History",
     btnRename: "Rename",
+    btnMove: "Move",
+    moveTitle: 'Move "{name}"',
+    moveTargetLib: "Target library",
+    moveEmptyDirs: "No subfolders here",
+    moveHere: "Move Here",
+    moveLoading: "Loading folders...",
+    moveSameDir: "Already in this folder",
+    moveInvalidSelf: "Cannot move a folder into itself",
+    toastMoved: 'Moved "{name}" to {dst}',
+    toastMovedCrossLib: 'Moved "{name}" to {lib} / {dst}',
     btnDelete: "Delete",
     promptNewName: "New name",
     confirmDeleteItem: 'Delete "{name}"?',
@@ -797,6 +822,16 @@ const I18N = {
     btnDownload: "下载",
     btnHistory: "历史",
     btnRename: "重命名",
+    btnMove: "移动",
+    moveTitle: "移动「{name}」",
+    moveTargetLib: "目标资料库",
+    moveEmptyDirs: "此目录下暂无子文件夹",
+    moveHere: "移动到此处",
+    moveLoading: "正在加载目录...",
+    moveSameDir: "已在当前目录中",
+    moveInvalidSelf: "不能移动到自身或子目录",
+    toastMoved: "已移动「{name}」至 {dst}",
+    toastMovedCrossLib: "已移动「{name}」至 {lib} / {dst}",
     btnDelete: "删除",
     promptNewName: "新名称",
     confirmDeleteItem: "确定删除「{name}」吗？",
@@ -1631,11 +1666,181 @@ function parentDirOf(fullPath) {
   return idx >= 0 ? fullPath.slice(0, idx) : "";
 }
 
+const CC_DRAG_MIME = "application/x-cloudcove-entry";
+let draggingEntry = null;
+
+function isInvalidMoveTarget(srcLibId, srcPath, srcKind, dstLibId, dstDir) {
+  if (srcLibId === dstLibId) {
+    if (dstDir === parentDirOf(srcPath)) return "same";
+    if (srcKind === "dir" && (dstDir === srcPath || dstDir.startsWith(srcPath + "/"))) return "self";
+  }
+  return null;
+}
+
+function clearDropHighlights() {
+  for (const node of document.querySelectorAll(".drop-target")) node.classList.remove("drop-target");
+}
+
+async function moveEntryTo(srcLibId, srcPath, srcName, dstLibId, dstDir) {
+  const to = dstDir ? dstDir + "/" + srcName : srcName;
+  const payload = { from: srcPath, to };
+  if (dstLibId !== srcLibId) payload.to_library = dstLibId;
+  await api("/v1/libraries/" + srcLibId + "/fs/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const dstLabel = dstDir ? "/" + dstDir : "/";
+  if (dstLibId !== srcLibId) {
+    const dstLib = state.libs.find((l) => l.id === dstLibId);
+    await refreshLibs();
+    toast(t("toastMovedCrossLib", { name: srcName, lib: dstLib ? dstLib.name : dstLibId, dst: dstLabel }));
+  } else {
+    await refreshFiles();
+    toast(t("toastMoved", { name: srcName, dst: dstLabel }));
+  }
+}
+
+function openMoveModal(it, fullPath) {
+  if (!state.lib) return;
+  const srcLibId = state.lib.id;
+  let dstLibId = srcLibId;
+  let dstDir = parentDirOf(fullPath);
+  let dirs = [];
+  let loading = true;
+
+  const loadDirs = async () => {
+    loading = true;
+    if (state.modalRenderer) state.modalRenderer();
+    try {
+      const data = await api("/v1/libraries/" + dstLibId + "/fs/list?path=" + encodeURIComponent(dstDir));
+      dirs = (data.items || []).filter((x) => x.kind === "dir").sort((a, b) => a.name.localeCompare(b.name));
+    } catch (err) {
+      dirs = [];
+      toast(err.message);
+    } finally {
+      loading = false;
+      if (state.modalRenderer) state.modalRenderer();
+    }
+  };
+
+  showModal(() => t("moveTitle", { name: it.name }), (el) => {
+    const lb = document.createElement("label"); lb.textContent = t("moveTargetLib");
+    lb.style.display = "block"; lb.style.fontSize = "12px"; lb.style.color = "var(--muted)"; lb.style.marginBottom = "5px";
+    const sel = document.createElement("select"); sel.className = "move-select";
+    for (const lib of state.libs) {
+      const opt = document.createElement("option");
+      opt.value = lib.id;
+      opt.textContent = lib.name + (lib.id === srcLibId ? " ★" : "");
+      opt.selected = lib.id === dstLibId;
+      sel.append(opt);
+    }
+    sel.onchange = () => {
+      dstLibId = sel.value;
+      dstDir = "";
+      void loadDirs();
+    };
+    el.append(lb, sel);
+
+    const crumbs = document.createElement("div"); crumbs.className = "move-crumbs";
+    const curLibObj = state.libs.find((l) => l.id === dstLibId);
+    const rootA = document.createElement("a"); rootA.textContent = curLibObj ? curLibObj.name : "/";
+    rootA.onclick = () => { dstDir = ""; void loadDirs(); };
+    crumbs.append(rootA);
+    const segs = dstDir ? dstDir.split("/") : [];
+    let acc = "";
+    for (const s of segs) {
+      acc = acc ? acc + "/" + s : s;
+      const target = acc;
+      const sep = document.createElement("span"); sep.textContent = "/"; sep.style.color = "var(--outline)";
+      const a = document.createElement("a"); a.textContent = s;
+      a.onclick = () => { dstDir = target; void loadDirs(); };
+      crumbs.append(sep, a);
+    }
+    el.append(crumbs);
+
+    const list = document.createElement("div"); list.className = "move-list";
+    if (loading) {
+      const p = document.createElement("div"); p.className = "muted"; p.style.padding = "16px"; p.style.textAlign = "center"; p.textContent = t("moveLoading");
+      list.append(p);
+    } else if (!dirs.length) {
+      const p = document.createElement("div"); p.className = "muted"; p.style.padding = "16px"; p.style.textAlign = "center"; p.textContent = t("moveEmptyDirs");
+      list.append(p);
+    } else {
+      for (const d of dirs) {
+        const dPath = dstDir ? dstDir + "/" + d.name : d.name;
+        const blocked = srcLibId === dstLibId && it.kind === "dir" && (dPath === fullPath || dPath.startsWith(fullPath + "/"));
+        const row = document.createElement("div"); row.className = "move-row" + (blocked ? " disabled" : "");
+        const left = document.createElement("div"); left.style.display = "flex"; left.style.alignItems = "center"; left.style.gap = "8px";
+        left.append(fileIconChip("dir", d.name), document.createTextNode(d.name));
+        row.append(left);
+        if (!blocked) {
+          row.onclick = () => { dstDir = dPath; void loadDirs(); };
+        }
+        list.append(row);
+      }
+    }
+    el.append(list);
+
+    const reason = isInvalidMoveTarget(srcLibId, fullPath, it.kind, dstLibId, dstDir);
+    const foot = document.createElement("div"); foot.className = "move-foot";
+    const hint = document.createElement("span"); hint.className = "muted"; hint.style.fontSize = "12px";
+    hint.textContent = reason === "same" ? t("moveSameDir") : reason === "self" ? t("moveInvalidSelf") : "";
+    const btnWrap = document.createElement("div"); btnWrap.style.display = "flex"; btnWrap.style.gap = "8px";
+    const btnCancel = document.createElement("button"); btnCancel.className = "sm"; btnCancel.textContent = t("modalClose");
+    btnCancel.onclick = () => { stopBkPoll(); state.modalRenderer = null; $("modal").close(); };
+    const btnOk = document.createElement("button"); btnOk.className = "sm primary"; btnOk.textContent = t("moveHere");
+    btnOk.disabled = Boolean(reason) || loading;
+    btnOk.onclick = async () => {
+      btnOk.disabled = true;
+      try {
+        await moveEntryTo(srcLibId, fullPath, it.name, dstLibId, dstDir);
+        stopBkPoll(); state.modalRenderer = null; $("modal").close();
+      } catch (err) {
+        toast(err.message);
+        btnOk.disabled = false;
+      }
+    };
+    btnWrap.append(btnCancel, btnOk);
+    foot.append(hint, btnWrap);
+    el.append(foot);
+  });
+
+  void loadDirs();
+}
+
+function attachDropTarget(el, targetDir) {
+  el.ondragover = (e) => {
+    if (!draggingEntry || !state.lib) return;
+    if (isInvalidMoveTarget(draggingEntry.libId, draggingEntry.path, draggingEntry.kind, state.lib.id, targetDir)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "move";
+    el.classList.add("drop-target");
+  };
+  el.ondragleave = (e) => {
+    if (!el.contains(e.relatedTarget)) el.classList.remove("drop-target");
+  };
+  el.ondrop = async (e) => {
+    if (!draggingEntry || !state.lib) return;
+    const src = draggingEntry;
+    draggingEntry = null;
+    clearDropHighlights();
+    if (isInvalidMoveTarget(src.libId, src.path, src.kind, state.lib.id, targetDir)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      await moveEntryTo(src.libId, src.path, src.name, state.lib.id, targetDir);
+    } catch (err) { toast(err.message); }
+  };
+}
+
 function renderCrumbs() {
   const el = $("crumbs"); el.innerHTML = "";
   if (!state.lib) { el.textContent = t("selectOrCreateLib"); return; }
   const root = document.createElement("a"); root.textContent = state.lib.name;
   root.onclick = () => { state.path = ""; clearSearchState(); refreshFiles(); };
+  attachDropTarget(root, "");
   el.append(root);
   const segs = state.path ? state.path.split("/") : [];
   let acc = "";
@@ -1645,6 +1850,7 @@ function renderCrumbs() {
     const link = document.createElement("a"); link.textContent = s;
     const target = acc;
     link.onclick = () => { state.path = target; clearSearchState(); refreshFiles(); };
+    attachDropTarget(link, target);
     el.append(sep, link);
   }
 }
@@ -1688,6 +1894,22 @@ function renderFiles() {
     const fullPath = it.path || (state.path ? state.path + "/" + it.name : it.name);
     const parentDir = parentDirOf(fullPath);
     const tr = document.createElement("tr");
+    tr.draggable = true;
+    tr.ondragstart = (e) => {
+      if (e.target && e.target.closest && e.target.closest("button")) { e.preventDefault(); return; }
+      draggingEntry = { libId: state.lib.id, path: fullPath, name: it.name, kind: it.kind };
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData(CC_DRAG_MIME, fullPath);
+      }
+      tr.classList.add("dragging");
+    };
+    tr.ondragend = () => {
+      draggingEntry = null;
+      tr.classList.remove("dragging");
+      clearDropHighlights();
+    };
+    if (it.kind === "dir") attachDropTarget(tr, fullPath);
     const tdName = document.createElement("td");
     const wrap = document.createElement("div"); wrap.className = "name-cell";
     const chip = fileIconChip(it.kind, it.name);
@@ -1719,6 +1941,8 @@ function renderFiles() {
       hi.onclick = () => showFileHistory(fullPath);
       ops.append(dl, hi);
     }
+    const mv = document.createElement("button"); mv.className = "xs ghost"; mv.textContent = t("btnMove");
+    mv.onclick = () => openMoveModal(it, fullPath);
     const ren = document.createElement("button"); ren.className = "xs ghost"; ren.textContent = t("btnRename");
     ren.onclick = async () => {
       const nextName = prompt(t("promptNewName"), it.name);
@@ -1739,7 +1963,7 @@ function renderFiles() {
         await refreshFiles(); await refreshMe(); toast(t("toastDeleted"));
       } catch (err) { toast(err.message); }
     };
-    ops.append(ren, del); tdOps.append(ops);
+    ops.append(mv, ren, del); tdOps.append(ops);
     tr.append(tdName, tdSize, tdTime, tdOps);
     tbody.append(tr);
   }
@@ -2027,9 +2251,19 @@ $("btnMkdir").onclick = async () => {
 };
 
 const dz = $("dropzone");
-dz.ondragover = (e) => { e.preventDefault(); if (state.lib) dz.classList.add("drag"); };
+const isInternalDrag = (e) => Boolean(draggingEntry) || Array.from(e.dataTransfer?.types || []).includes(CC_DRAG_MIME);
+dz.ondragover = (e) => {
+  if (isInternalDrag(e)) return;
+  e.preventDefault();
+  if (state.lib) dz.classList.add("drag");
+};
 dz.ondragleave = () => dz.classList.remove("drag");
-dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("drag"); uploadFiles(e.dataTransfer?.files); };
+dz.ondrop = (e) => {
+  if (isInternalDrag(e)) return;
+  e.preventDefault();
+  dz.classList.remove("drag");
+  uploadFiles(e.dataTransfer?.files);
+};
 
 $("btnLibHistory").onclick = async () => {
   if (!state.lib) return;

@@ -624,24 +624,64 @@ async function routeLibrary(
 
   if (m === "POST" && (r === "fs/move" || r === "fs/copy")) {
     const isMove = r === "fs/move";
-    const b = await readJson<{ from?: string; to?: string; overwrite?: boolean }>(req);
+    const b = await readJson<{ from?: string; to?: string; to_library?: string; overwrite?: boolean }>(req);
     const from = splitPath(b.from ?? "");
     const to = splitPath(b.to ?? "");
     if (!from || !to || from.length === 0 || to.length === 0) fail("bad_request", "源路径或目标路径不合法");
-    const { head, replaced } = await mutateLibrary(
+    const targetLibId = typeof b.to_library === "string" && b.to_library.trim() ? b.to_library.trim() : id;
+    const meta = {
+      device: who.device,
+      device_name: who.device_name,
+      message: `${isMove ? "移动" : "复制"} ${from!.join("/")} -> ${to!.join("/")}`,
+      source: who.via === "cookie" ? "web" : "api",
+    };
+    if (targetLibId === id) {
+      const { head, replaced } = await mutateLibrary(
+        env,
+        ctx,
+        who.user,
+        id,
+        { op: isMove ? "move" : "copy", from: from!, to: to!, overwrite: b.overwrite ?? false },
+        meta,
+      );
+      return json({ ok: true, from: from!.join("/"), to: to!.join("/"), to_library: id, head, replaced });
+    }
+    // Cross-library move/copy: zero byte copying because all libraries share the user's Account DO.
+    await getLibrary(env, who.user, targetLibId);
+    const srcHead = await lib.head();
+    const srcNode = await account.resolve(srcHead.commit, from!);
+    if (!srcNode) fail("not_found", "源路径不存在");
+    const node =
+      srcNode!.kind === "dir"
+        ? { kind: "dir" as const, sha: srcNode!.sha }
+        : {
+            kind: "file" as const,
+            sha: srcNode!.item.sha,
+            size: srcNode!.item.size,
+            ...(srcNode!.item.mtime !== undefined ? { mtime: srcNode!.item.mtime } : {}),
+            ...(srcNode!.item.chunks ? { chunks: srcNode!.item.chunks } : {}),
+          };
+    const dstRes = await mutateLibrary(
       env,
       ctx,
       who.user,
-      id,
-      { op: isMove ? "move" : "copy", from: from!, to: to!, overwrite: b.overwrite ?? false },
-      {
-        device: who.device,
-        device_name: who.device_name,
-        message: `${isMove ? "移动" : "复制"} ${from!.join("/")} -> ${to!.join("/")}`,
-        source: who.via === "cookie" ? "web" : "api",
-      },
+      targetLibId,
+      { op: "insert_node", path: to!, node, overwrite: b.overwrite ?? false },
+      meta,
     );
-    return json({ ok: true, from: from!.join("/"), to: to!.join("/"), head, replaced });
+    let srcAfter = srcHead;
+    if (isMove) {
+      srcAfter = (await mutateLibrary(env, ctx, who.user, id, { op: "delete", path: from! }, meta)).head;
+    }
+    return json({
+      ok: true,
+      from: from!.join("/"),
+      to: to!.join("/"),
+      to_library: targetLibId,
+      head: srcAfter,
+      target_head: dstRes.head,
+      replaced: dstRes.replaced,
+    });
   }
 
   if (m === "DELETE" && r === "fs/entry") {

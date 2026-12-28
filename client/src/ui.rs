@@ -15,7 +15,7 @@ use cloudcove_sync_core::manager::{
     BindingStatus, ManagerEvent, ManagerLogKind, SyncFileAction, SyncManager, SyncSpeedStats,
     TransferStats,
 };
-use cloudcove_sync_core::objects::{ItemKind, valid_name};
+use cloudcove_sync_core::objects::{Item, ItemKind, valid_name};
 use cloudcove_sync_core::sync::{VerifyReport, now_ms, redownload_files, verify_library};
 use cpui::{
     App, AppControl, Appearance, Bitmap, Color, CursorIcon, FileDialog, Locale, Options, Rect,
@@ -28,6 +28,7 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 
 const DLG_NAME: &str = "name-dialog";
+const DLG_MOVE: &str = "move-dialog";
 const DLG_DOWNLOAD: &str = "download-dialog";
 const DLG_STORAGE: &str = "storage-dialog";
 const DLG_SETTINGS: &str = "settings-dialog";
@@ -286,6 +287,28 @@ fn lang_to_locale(lang: Lang) -> Locale {
     }
 }
 
+#[derive(Clone)]
+struct DragCloudEntry {
+    lib_id: String,
+    path: String,
+    name: String,
+    is_dir: bool,
+}
+
+#[derive(Clone)]
+struct MoveDialogState {
+    src_lib_id: String,
+    src_lib_name: String,
+    src_path: String,
+    src_name: String,
+    src_is_dir: bool,
+    dst_lib_id: String,
+    dst_dir: String,
+    loading: bool,
+    error: Option<String>,
+    dirs: Vec<Item>,
+}
+
 enum UiEvent {
     Manager(ManagerEvent),
     PeriodicTick,
@@ -323,6 +346,22 @@ enum UiEvent {
         from_path: String,
         to_path: String,
         new_name: String,
+        result: anyhow::Result<()>,
+    },
+    MoveListLoaded {
+        dst_lib_id: String,
+        dst_dir: String,
+        result: anyhow::Result<Vec<Item>>,
+    },
+    MoveDone {
+        src_lib_id: String,
+        src_lib_name: String,
+        dst_lib_id: String,
+        dst_lib_name: String,
+        from_path: String,
+        to_path: String,
+        name: String,
+        dst_dir: String,
         result: anyhow::Result<()>,
     },
     DeleteDone {
@@ -445,6 +484,8 @@ pub struct CloudCoveApp {
     name_dialog_kind: NameDialogKind,
     name_dialog_text: String,
     download_dialog: DownloadDialogState,
+    move_dialog: Option<MoveDialogState>,
+    hovered_drop_target: Option<String>,
     gc_busy: bool,
     loading_storage: bool,
     storage_detail: Option<StorageDetail>,
@@ -458,6 +499,7 @@ pub struct CloudCoveApp {
     pending_appearance: Option<Appearance>,
     pending_locale: Option<Locale>,
     open_name_dialog_next: bool,
+    open_move_dialog_next: bool,
     open_download_dialog_next: bool,
     open_storage_dialog_next: bool,
     open_settings_dialog_next: bool,
@@ -772,6 +814,8 @@ impl CloudCoveApp {
                 chosen_dir: fallback_download_dir(),
                 remember_default: false,
             },
+            move_dialog: None,
+            hovered_drop_target: None,
             gc_busy: false,
             loading_storage: false,
             storage_detail: None,
@@ -783,6 +827,7 @@ impl CloudCoveApp {
             pending_appearance: None,
             pending_locale: None,
             open_name_dialog_next: false,
+            open_move_dialog_next: false,
             open_download_dialog_next: false,
             open_storage_dialog_next: false,
             open_settings_dialog_next: false,
@@ -1119,6 +1164,89 @@ impl CloudCoveApp {
                                 Lang::Zh => format!("重命名失败：{err:#}"),
                             };
                             self.append_log(&lib_name, msg.clone(), true);
+                            self.push_toast(msg, ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::MoveListLoaded {
+                    dst_lib_id,
+                    dst_dir,
+                    result,
+                } => {
+                    if let Some(m) = self.move_dialog.as_mut()
+                        && m.dst_lib_id == dst_lib_id
+                        && m.dst_dir == dst_dir
+                    {
+                        m.loading = false;
+                        match result {
+                            Ok(mut items) => {
+                                items.retain(|it| it.kind == ItemKind::Dir);
+                                items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                                m.dirs = items;
+                                m.error = None;
+                            }
+                            Err(err) => {
+                                m.dirs.clear();
+                                m.error = Some(format!("{err:#}"));
+                            }
+                        }
+                    }
+                }
+                UiEvent::MoveDone {
+                    src_lib_id,
+                    src_lib_name,
+                    dst_lib_id,
+                    dst_lib_name,
+                    from_path,
+                    to_path,
+                    name,
+                    dst_dir,
+                    result,
+                } => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.busy_text = None;
+                    }
+                    match result {
+                        Ok(()) => {
+                            let dst_label = if dst_dir.is_empty() {
+                                "/".to_string()
+                            } else {
+                                format!("/{dst_dir}")
+                            };
+                            let cross = src_lib_id != dst_lib_id;
+                            let (log_msg, toast_msg) = match (self.lang, cross) {
+                                (Lang::En, false) => (
+                                    format!("Moved: {from_path} → {to_path}"),
+                                    format!("Moved \"{name}\" to {dst_label}"),
+                                ),
+                                (Lang::En, true) => (
+                                    format!("Moved to {dst_lib_name}: {from_path} → {to_path}"),
+                                    format!("Moved \"{name}\" to {dst_lib_name} {dst_label}"),
+                                ),
+                                (Lang::Zh, false) => (
+                                    format!("移动：{from_path} → {to_path}"),
+                                    format!("已移动「{name}」至 {dst_label}"),
+                                ),
+                                (Lang::Zh, true) => (
+                                    format!("跨库移动至 {dst_lib_name}：{from_path} → {to_path}"),
+                                    format!("已移动「{name}」至 {dst_lib_name} {dst_label}"),
+                                ),
+                            };
+                            self.append_log(&src_lib_name, log_msg, false);
+                            self.push_toast(toast_msg, ToastKind::Success);
+                            self.refresh_browser_dir();
+                            self.manager.trigger_now(&src_lib_id);
+                            if cross {
+                                self.manager.trigger_now(&dst_lib_id);
+                                self.refresh_account_and_libs_inner(true);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = match self.lang {
+                                Lang::En => format!("Move failed: {err:#}"),
+                                Lang::Zh => format!("移动失败：{err:#}"),
+                            };
+                            self.append_log(&src_lib_name, msg.clone(), true);
                             self.push_toast(msg, ToastKind::Danger);
                         }
                     }
@@ -2028,6 +2156,153 @@ impl CloudCoveApp {
         });
     }
 
+    fn is_invalid_move_target(
+        src_lib_id: &str,
+        src_path: &str,
+        src_is_dir: bool,
+        dst_lib_id: &str,
+        dst_dir: &str,
+    ) -> Option<&'static str> {
+        if src_lib_id == dst_lib_id {
+            if dst_dir == parent_remote_path(src_path) {
+                return Some("same");
+            }
+            if src_is_dir
+                && (dst_dir == src_path
+                    || dst_dir
+                        .strip_prefix(src_path)
+                        .is_some_and(|rest| rest.starts_with('/')))
+            {
+                return Some("self");
+            }
+        }
+        None
+    }
+
+    fn open_move_dialog(&mut self, src_path: String, src_name: String, src_is_dir: bool) {
+        let Some(b) = self.browser.as_ref() else {
+            return;
+        };
+        let src_lib_id = b.library.id.clone();
+        let src_lib_name = b.library.name.clone();
+        let initial_dir = parent_remote_path(&src_path);
+        self.move_dialog = Some(MoveDialogState {
+            src_lib_id: src_lib_id.clone(),
+            src_lib_name,
+            src_path,
+            src_name,
+            src_is_dir,
+            dst_lib_id: src_lib_id.clone(),
+            dst_dir: initial_dir.clone(),
+            loading: true,
+            error: None,
+            dirs: Vec::new(),
+        });
+        self.open_move_dialog_next = true;
+        self.load_move_dialog_dirs(src_lib_id, initial_dir);
+    }
+
+    fn load_move_dialog_dirs(&mut self, dst_lib_id: String, dst_dir: String) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        if let Some(m) = self.move_dialog.as_mut() {
+            m.dst_lib_id = dst_lib_id.clone();
+            m.dst_dir = dst_dir.clone();
+            m.loading = true;
+            m.error = None;
+            m.dirs.clear();
+        }
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.list_dir(&dst_lib_id, &dst_dir).await.map(|r| r.items);
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::MoveListLoaded {
+                    dst_lib_id,
+                    dst_dir,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn execute_move_entry(
+        &mut self,
+        src_lib_id: String,
+        src_lib_name: String,
+        from_path: String,
+        name: String,
+        is_dir: bool,
+        dst_lib_id: String,
+        dst_dir: String,
+    ) {
+        if Self::is_invalid_move_target(&src_lib_id, &from_path, is_dir, &dst_lib_id, &dst_dir)
+            .is_some()
+        {
+            return;
+        }
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        let lang = self.lang;
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        if browser.busy_text.is_some() {
+            self.push_toast(
+                lang.t(
+                    "A transfer is in progress, please wait",
+                    "当前有传输任务进行中，请稍候",
+                ),
+                ToastKind::Normal,
+            );
+            return;
+        }
+        let to_path = join_remote_path(&dst_dir, &name);
+        let dst_lib_name = self
+            .libraries
+            .iter()
+            .find(|l| l.id == dst_lib_id)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| dst_lib_id.clone());
+        browser.busy_text = Some(match lang {
+            Lang::En => format!("Moving \"{name}\"..."),
+            Lang::Zh => format!("正在移动「{name}」..."),
+        });
+
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let opt_dst = if dst_lib_id == src_lib_id {
+                None
+            } else {
+                Some(dst_lib_id.as_str())
+            };
+            let result = api
+                .move_entry(&src_lib_id, &from_path, opt_dst, &to_path, false)
+                .await
+                .map(|_| ());
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::MoveDone {
+                    src_lib_id,
+                    src_lib_name,
+                    dst_lib_id,
+                    dst_lib_name,
+                    from_path,
+                    to_path,
+                    name,
+                    dst_dir,
+                    result,
+                },
+            );
+        });
+    }
+
     fn execute_delete_entry(&mut self, full_path: String, name: String) {
         let Some(api) = self.current_api() else {
             return;
@@ -2359,6 +2634,9 @@ impl CloudCoveApp {
         }
         if std::mem::take(&mut self.open_name_dialog_next) {
             ui.open_dialog(DLG_NAME);
+        }
+        if std::mem::take(&mut self.open_move_dialog_next) {
+            ui.open_dialog(DLG_MOVE);
         }
         if std::mem::take(&mut self.open_download_dialog_next) {
             ui.open_dialog(DLG_DOWNLOAD);
@@ -2712,6 +2990,7 @@ impl CloudCoveApp {
 
         // Modals
         self.render_name_dialog(ui);
+        self.render_move_dialog(ui, t);
         self.render_download_dialog(ui, t);
         self.render_storage_dialog(ui, storage, t);
         self.render_settings_dialog(ui);
@@ -3044,7 +3323,6 @@ impl CloudCoveApp {
         };
         let lib = browser_snap.library.clone();
         let cur_path = browser_snap.path.clone();
-        let parent_path = parent_remote_path(&cur_path);
         let binding = bindings_by_id.get(&lib.id).cloned();
         let is_searching = browser_snap.search_query.is_some();
 
@@ -3052,7 +3330,12 @@ impl CloudCoveApp {
             .w_fill()
             .h_fill()
             .children(|ui| {
-                // Browser header: back, up, breadcrumbs, sync folder shortcut
+                // Browser header: back, Web-style breadcrumbs (drop targets), sync folder shortcut
+                let prev_hover_target = std::mem::take(&mut self.hovered_drop_target);
+                let mut next_hover_target: Option<String> = None;
+                let mut drop_move_req: Option<(DragCloudEntry, String)> = None;
+                let drag_active_entry = ui.drag_payload::<DragCloudEntry>().cloned();
+
                 ui.row()
                     .w_fill()
                     .px(20)
@@ -3066,7 +3349,7 @@ impl CloudCoveApp {
                         ui.row()
                             .w_fill()
                             .items_center()
-                            .gap(8)
+                            .gap(10)
                             .overflow_hidden()
                             .children(|ui| {
                                 if ui
@@ -3078,37 +3361,118 @@ impl CloudCoveApp {
                                     self.close_cloud_browser(ui);
                                     return;
                                 }
-                                if !cur_path.is_empty()
-                                    && ui
-                                        .button(lang.t("Up", "上级目录"))
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                {
-                                    self.navigate_browser_path(parent_path.clone());
-                                }
 
+                                // Web-style breadcrumb bar with folder icon chip & drop targets
                                 let mut nav_target: Option<String> = None;
-                                ui.breadcrumb().children(|bc| {
-                                    if cur_path.is_empty() {
-                                        bc.current(&lib.name);
-                                    } else {
-                                        if bc.item(&lib.name).clicked() {
-                                            nav_target = Some(String::new());
-                                        }
-                                        let mut acc = String::new();
-                                        let segs: Vec<&str> = cur_path.split('/').collect();
-                                        let last_idx = segs.len().saturating_sub(1);
-                                        for (idx, seg) in segs.into_iter().enumerate() {
-                                            acc = join_remote_path(&acc, seg);
-                                            if idx == last_idx {
-                                                bc.current(seg);
-                                            } else if bc.item(seg).clicked() {
-                                                nav_target = Some(acc.clone());
+                                ui.row()
+                                    .px(10)
+                                    .py(4)
+                                    .rounded(10)
+                                    .bg(t.surface_low)
+                                    .border(1, t.border)
+                                    .items_center()
+                                    .gap(4)
+                                    .children(|ui| {
+                                        render_file_type_chip(ui, true, "", t);
+                                        let crumb_key = |p: &str| format!("crumb:{p}");
+                                        let render_crumb = |ui: &mut Ui<'_>,
+                                                            label: &str,
+                                                            target_path: String,
+                                                            is_current: bool,
+                                                            nav_target: &mut Option<String>,
+                                                            next_hover: &mut Option<String>,
+                                                            drop_req: &mut Option<(DragCloudEntry, String)>| {
+                                            let key = crumb_key(&target_path);
+                                            let is_drop_hover = prev_hover_target.as_deref() == Some(key.as_str());
+                                            let (_, resp) = ui
+                                                .row()
+                                                .px(6)
+                                                .py(2)
+                                                .rounded(8)
+                                                .bg(if is_drop_hover {
+                                                    t.primary_c
+                                                } else {
+                                                    t.surface_low
+                                                })
+                                                .border(
+                                                    1,
+                                                    if is_drop_hover {
+                                                        t.primary
+                                                    } else {
+                                                        t.surface_low
+                                                    },
+                                                )
+                                                .items_center()
+                                                .children_with_response(|ui| {
+                                                    if is_current {
+                                                        ui.text(label)
+                                                            .text_size(14.5)
+                                                            .font_semibold();
+                                                    } else {
+                                                        let btn = ui.button(label).ghost().small().response();
+                                                        if btn.clicked() {
+                                                            *nav_target = Some(target_path.clone());
+                                                        }
+                                                    }
+                                                });
+                                            if !is_current {
+                                                let mut dt = ui.drop_target::<DragCloudEntry>(&resp);
+                                                let hover_valid = drag_active_entry.as_ref().is_some_and(|e| {
+                                                    Self::is_invalid_move_target(
+                                                        &e.lib_id,
+                                                        &e.path,
+                                                        e.is_dir,
+                                                        &lib.id,
+                                                        &target_path,
+                                                    )
+                                                    .is_none()
+                                                });
+                                                if hover_valid && dt.hovered() {
+                                                    *next_hover = Some(key);
+                                                }
+                                                if let Some(payload) = dt.drop()
+                                                    && Self::is_invalid_move_target(
+                                                        &payload.lib_id,
+                                                        &payload.path,
+                                                        payload.is_dir,
+                                                        &lib.id,
+                                                        &target_path,
+                                                    )
+                                                    .is_none()
+                                                {
+                                                    *drop_req = Some((payload, target_path));
+                                                }
+                                            }
+                                        };
+
+                                        render_crumb(
+                                            ui,
+                                            &lib.name,
+                                            String::new(),
+                                            cur_path.is_empty(),
+                                            &mut nav_target,
+                                            &mut next_hover_target,
+                                            &mut drop_move_req,
+                                        );
+                                        if !cur_path.is_empty() {
+                                            let mut acc = String::new();
+                                            let segs: Vec<&str> = cur_path.split('/').collect();
+                                            let last_idx = segs.len().saturating_sub(1);
+                                            for (idx, seg) in segs.into_iter().enumerate() {
+                                                ui.text("/").text_size(14.0).text_color(t.outline);
+                                                acc = join_remote_path(&acc, seg);
+                                                render_crumb(
+                                                    ui,
+                                                    seg,
+                                                    acc.clone(),
+                                                    idx == last_idx,
+                                                    &mut nav_target,
+                                                    &mut next_hover_target,
+                                                    &mut drop_move_req,
+                                                );
                                             }
                                         }
-                                    }
-                                });
+                                    });
                                 if let Some(target) = nav_target {
                                     self.navigate_browser_path(target);
                                 }
@@ -3381,7 +3745,7 @@ impl CloudCoveApp {
                                                 .font_semibold()
                                                 .muted();
                                         });
-                                        ui.row().w(220).justify_end().children(|ui| {
+                                        ui.row().w(276).justify_end().children(|ui| {
                                             ui.text(lang.t("Actions", "操作"))
                                                 .text_sm()
                                                 .font_semibold()
@@ -3439,6 +3803,9 @@ impl CloudCoveApp {
                                                     is_searching,
                                                     browser_snap.renaming_path.as_deref(),
                                                     browser_snap.confirm_delete.as_ref(),
+                                                    prev_hover_target.as_deref(),
+                                                    &mut next_hover_target,
+                                                    &mut drop_move_req,
                                                     t,
                                                 );
                                             });
@@ -3447,6 +3814,29 @@ impl CloudCoveApp {
                                 });
                             });
                     });
+                // Drag preview overlay & commit drop / hover target
+                if let Some(payload) = ui.drag_payload::<DragCloudEntry>() {
+                    let preview_name = payload.name.clone();
+                    let preview_dir = payload.is_dir;
+                    ui.drag_preview(|ui| {
+                        ui.row().items_center().gap(6).px(8).py(4).children(|ui| {
+                            render_file_type_chip(ui, preview_dir, &preview_name, t);
+                            ui.text(preview_name).text_sm().font_medium();
+                        });
+                    });
+                }
+                self.hovered_drop_target = next_hover_target;
+                if let Some((payload, dst_dir)) = drop_move_req {
+                    self.execute_move_entry(
+                        payload.lib_id,
+                        lib.name.clone(),
+                        payload.path,
+                        payload.name,
+                        payload.is_dir,
+                        lib.id.clone(),
+                        dst_dir,
+                    );
+                }
             });
     }
 
@@ -3459,6 +3849,9 @@ impl CloudCoveApp {
         is_searching: bool,
         renaming_path: Option<&str>,
         confirm_delete: Option<&(String, String, bool)>,
+        prev_hover_target: Option<&str>,
+        next_hover_target: &mut Option<String>,
+        drop_move_req: &mut Option<(DragCloudEntry, String)>,
         t: ThemePalette,
     ) {
         let lang = self.lang;
@@ -3467,15 +3860,32 @@ impl CloudCoveApp {
         let item_parent = parent_remote_path(&full_path);
         let is_renaming = renaming_path == Some(full_path.as_str());
         let is_confirm_del = confirm_delete.is_some_and(|(p, _, _)| p == &full_path);
+        let drop_key = format!("dir:{full_path}");
+        let is_drop_hover = prev_hover_target == Some(drop_key.as_str());
+        let mut dir_btn_resp: Option<cpui::Response> = None;
 
-        ui.row()
+        let (_, row_resp) = ui
+            .row()
             .w_fill()
             .px(16)
-            .py(9)
+            .py(8)
             .items_center()
             .gap(12)
-            .hover(move |s| s.bg(t.hover))
-            .children(|ui| {
+            .bg(if is_drop_hover {
+                t.primary_c
+            } else {
+                t.surface
+            })
+            .border(
+                1,
+                if is_drop_hover {
+                    t.primary
+                } else {
+                    t.surface
+                },
+            )
+            .hover(move |s| s.bg(if is_drop_hover { t.primary_c } else { t.hover }))
+            .children_with_response(|ui| {
                 // Name cell
                 ui.row()
                     .w_fill()
@@ -3497,9 +3907,11 @@ impl CloudCoveApp {
                             }
                         } else {
                             if is_dir {
-                                if ui.button(&item.name).link().clicked() {
+                                let resp = ui.button(&item.name).link().response();
+                                if resp.clicked() {
                                     self.navigate_browser_path(full_path.clone());
                                 }
+                                dir_btn_resp = Some(resp);
                             } else {
                                 ui.text(&item.name).font_medium().truncate();
                             }
@@ -3539,7 +3951,7 @@ impl CloudCoveApp {
 
                 // Actions cell
                 ui.row()
-                    .w(220)
+                    .w(276)
                     .justify_end()
                     .items_center()
                     .gap(6)
@@ -3599,6 +4011,14 @@ impl CloudCoveApp {
                                 self.request_download(target);
                             }
                             if ui
+                                .button(lang.t("Move", "移动"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                self.open_move_dialog(full_path.clone(), item.name.clone(), is_dir);
+                            }
+                            if ui
                                 .button(lang.t("Rename", "重命名"))
                                 .outline()
                                 .small()
@@ -3620,6 +4040,41 @@ impl CloudCoveApp {
                         }
                     });
             });
+
+        if !is_renaming && !is_confirm_del {
+            let make_payload = || DragCloudEntry {
+                lib_id: lib.id.clone(),
+                path: full_path.clone(),
+                name: item.name.clone(),
+                is_dir,
+            };
+            ui.drag_source(&row_resp, make_payload);
+            if let Some(ref resp) = dir_btn_resp {
+                ui.drag_source(resp, make_payload);
+            }
+        }
+        if is_dir {
+            let hover_valid = ui.drag_payload::<DragCloudEntry>().is_some_and(|e| {
+                Self::is_invalid_move_target(&e.lib_id, &e.path, e.is_dir, &lib.id, &full_path)
+                    .is_none()
+            });
+            let mut dt = ui.drop_target::<DragCloudEntry>(&row_resp);
+            if hover_valid && dt.hovered() {
+                *next_hover_target = Some(drop_key);
+            }
+            if let Some(payload) = dt.drop()
+                && Self::is_invalid_move_target(
+                    &payload.lib_id,
+                    &payload.path,
+                    payload.is_dir,
+                    &lib.id,
+                    &full_path,
+                )
+                .is_none()
+            {
+                *drop_move_req = Some((payload, full_path));
+            }
+        }
         ui.separator();
     }
 
@@ -3783,6 +4238,215 @@ impl CloudCoveApp {
         });
         if submit {
             self.submit_name_dialog(ui);
+        }
+    }
+
+    fn render_move_dialog(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
+        let Some(snap) = self.move_dialog.clone() else {
+            return;
+        };
+        let lang = self.lang;
+        let libs = self.libraries.clone();
+        let title = match lang {
+            Lang::En => format!("Move \"{}\"", snap.src_name),
+            Lang::Zh => format!("移动「{}」", snap.src_name),
+        };
+        let mut pick_lib: Option<String> = None;
+        let mut pick_dir: Option<String> = None;
+        let mut do_move = false;
+        let mut do_close = false;
+
+        ui.dialog(DLG_MOVE).title(title).children(|ui| {
+            ui.column().w(500).gap(10).children(|ui| {
+                ui.text(lang.t("Target library", "目标资料库"))
+                    .text_sm()
+                    .muted();
+                ui.scroll().w_fill().children(|ui| {
+                    ui.row().gap(6).children(|ui| {
+                        for lib in &libs {
+                            let is_selected = lib.id == snap.dst_lib_id;
+                            let label = if lib.id == snap.src_lib_id {
+                                format!("{} ★", lib.name)
+                            } else {
+                                lib.name.clone()
+                            };
+                            let btn = if is_selected {
+                                ui.button(label).primary().small()
+                            } else {
+                                ui.button(label).outline().small()
+                            };
+                            if btn.clicked() && !is_selected {
+                                pick_lib = Some(lib.id.clone());
+                            }
+                        }
+                    });
+                });
+
+                // Breadcrumbs inside move dialog
+                let dst_lib_name = libs
+                    .iter()
+                    .find(|l| l.id == snap.dst_lib_id)
+                    .map(|l| l.name.as_str())
+                    .unwrap_or("/");
+                ui.row()
+                    .w_fill()
+                    .px(10)
+                    .py(6)
+                    .rounded(10)
+                    .bg(t.surface_container)
+                    .items_center()
+                    .gap(4)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        render_file_type_chip(ui, true, "", t);
+                        if snap.dst_dir.is_empty() {
+                            ui.text(dst_lib_name).text_sm().font_semibold();
+                        } else {
+                            if ui.button(dst_lib_name).ghost().small().clicked() {
+                                pick_dir = Some(String::new());
+                            }
+                            let mut acc = String::new();
+                            let segs: Vec<&str> = snap.dst_dir.split('/').collect();
+                            let last_idx = segs.len().saturating_sub(1);
+                            for (idx, seg) in segs.into_iter().enumerate() {
+                                ui.text("/").text_sm().text_color(t.outline);
+                                acc = join_remote_path(&acc, seg);
+                                if idx == last_idx {
+                                    ui.text(seg).text_sm().font_semibold();
+                                } else if ui.button(seg).ghost().small().clicked() {
+                                    pick_dir = Some(acc.clone());
+                                }
+                            }
+                        }
+                    });
+
+                if let Some(err) = &snap.error {
+                    ui.alert(err).danger();
+                }
+
+                // Folder list
+                ui.scroll()
+                    .w_fill()
+                    .h(220)
+                    .rounded(12)
+                    .bg(t.surface_low)
+                    .border(1, t.border)
+                    .children(|ui| {
+                        if snap.loading {
+                            ui.column()
+                                .w_fill()
+                                .p(24)
+                                .items_center()
+                                .gap(6)
+                                .children(|ui| {
+                                    ui.spinner().size(16);
+                                    ui.text(lang.t("Loading folders...", "正在加载目录..."))
+                                        .text_sm()
+                                        .muted();
+                                });
+                        } else if snap.dirs.is_empty() {
+                            ui.column()
+                                .w_fill()
+                                .p(24)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(lang.t(
+                                        "No subfolders here",
+                                        "此目录下暂无子文件夹",
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+                        } else {
+                            for d in &snap.dirs {
+                                let d_path = join_remote_path(&snap.dst_dir, &d.name);
+                                let blocked = snap.src_lib_id == snap.dst_lib_id
+                                    && snap.src_is_dir
+                                    && (d_path == snap.src_path
+                                        || d_path
+                                            .strip_prefix(&snap.src_path)
+                                            .is_some_and(|r| r.starts_with('/')));
+                                ui.row()
+                                    .w_fill()
+                                    .px(12)
+                                    .py(7)
+                                    .items_center()
+                                    .justify_between()
+                                    .hover(move |s| {
+                                        s.bg(if blocked { t.surface_low } else { t.hover })
+                                    })
+                                    .children(|ui| {
+                                        ui.row().items_center().gap(8).children(|ui| {
+                                            render_file_type_chip(ui, true, &d.name, t);
+                                            if blocked {
+                                                ui.text(&d.name).text_sm().muted();
+                                            } else if ui.button(&d.name).link().clicked() {
+                                                pick_dir = Some(d_path.clone());
+                                            }
+                                        });
+                                    });
+                                ui.separator();
+                            }
+                        }
+                    });
+
+                let reason = Self::is_invalid_move_target(
+                    &snap.src_lib_id,
+                    &snap.src_path,
+                    snap.src_is_dir,
+                    &snap.dst_lib_id,
+                    &snap.dst_dir,
+                );
+                let hint = match reason {
+                    Some("same") => lang.t("Already in this folder", "已在当前目录中"),
+                    Some("self") => {
+                        lang.t("Cannot move a folder into itself", "不能移动到自身或子目录")
+                    }
+                    _ => "",
+                };
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .pt(4)
+                    .children(|ui| {
+                        ui.text(hint).text_sm().muted();
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button(lang.t("Cancel", "取消")).outline().clicked() {
+                                do_close = true;
+                            }
+                            if ui
+                                .button(lang.t("Move Here", "移动到此处"))
+                                .primary()
+                                .disabled(reason.is_some() || snap.loading)
+                                .clicked()
+                            {
+                                do_move = true;
+                            }
+                        });
+                    });
+            });
+        });
+
+        if let Some(lib_id) = pick_lib {
+            self.load_move_dialog_dirs(lib_id, String::new());
+        } else if let Some(dir) = pick_dir {
+            self.load_move_dialog_dirs(snap.dst_lib_id.clone(), dir);
+        } else if do_move {
+            self.execute_move_entry(
+                snap.src_lib_id,
+                snap.src_lib_name,
+                snap.src_path,
+                snap.src_name,
+                snap.src_is_dir,
+                snap.dst_lib_id,
+                snap.dst_dir,
+            );
+            self.move_dialog = None;
+            ui.close_dialog(DLG_MOVE);
+        } else if do_close {
+            self.move_dialog = None;
+            ui.close_dialog(DLG_MOVE);
         }
     }
 
