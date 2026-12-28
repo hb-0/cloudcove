@@ -13,6 +13,20 @@
 - **原生桌面同步客户端**：基于 Rust + CPUI 0.4 开发，支持 **macOS** 与 **Windows**（非 Electron、纯 CPU 渲染），可直接从 [GitHub Releases](https://github.com/hb-0/cloudcove/releases) 下载预编译安装包。
 - **去重与防丢同步**：内容寻址去重秒传、>32 MiB 自动按 8 MiB 流式分块、三方合并冲突副本保护（不静默覆盖任何文件），并支持资料库快照与单文件版本历史恢复。
 
+## 界面预览
+
+### Web 网盘
+
+![CloudCove Web 网盘](.github/assets/web-drive.jpg)
+
+### 桌面同步客户端
+
+![CloudCove 桌面同步客户端](.github/assets/client-main.jpg)
+
+### 存储后端与迁移管理
+
+![CloudCove 存储后端与迁移管理](.github/assets/web-storage.png)
+
 ## 目录结构
 
 - [server/](server/README.zh-CN.md)：Cloudflare Workers 服务端（完全自包含，含 `server/shared/` 协议参数与测试向量）

@@ -1511,7 +1511,13 @@ function openBackendModal() {
     const mkInput = (labelKey, field, type, cls) => {
       const wrap = document.createElement("div"); if (cls) wrap.className = cls;
       const lb = document.createElement("label"); lb.textContent = t(labelKey);
-      const inp = document.createElement("input"); inp.type = type || "text"; inp.value = draft[field] || "";
+      const inp = document.createElement("input");
+      inp.type = type || "text";
+      inp.name = "cc-s3-" + field;
+      inp.autocomplete = type === "password" ? "new-password" : "off";
+      inp.setAttribute("data-1p-ignore", "");
+      inp.setAttribute("data-lpignore", "true");
+      inp.value = draft[field] || "";
       inp.oninput = () => { draft[field] = inp.value; };
       wrap.append(lb, inp);
       return wrap;

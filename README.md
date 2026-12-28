@@ -13,6 +13,20 @@ A lightweight, self-hosted serverless cloud drive and file sync platform powered
 - **Native Desktop Sync Client**: Built with Rust + CPUI 0.4 for **macOS** and **Windows** (no Electron, pure CPU rendering) — download prebuilt binaries from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
 - **Safe & Deduplicated Sync**: Content-addressed deduplication, automatic 8 MiB chunking for files >32 MiB, three-way merge with conflict-copy protection (never silently overwrites local edits), and full snapshot/file version history.
 
+## Screenshots
+
+### Web Drive
+
+![CloudCove Web Drive](.github/assets/web-drive.jpg)
+
+### Desktop Sync Client
+
+![CloudCove Desktop Client](.github/assets/client-main.jpg)
+
+### Storage Backends & Migration
+
+![CloudCove Storage Backends & Migration](.github/assets/web-storage.png)
+
 ## Repository Structure
 
 - [server/](server/README.md): Self-contained Cloudflare Workers server (including `server/shared/` protocol constants and cross-language test vectors).
