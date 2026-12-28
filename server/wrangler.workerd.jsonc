@@ -1,0 +1,27 @@
+{
+  "name": "cloudcove",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Account", "Library", "Limiter"] }
+  ],
+  "vars": {
+    "SIGNUP": "closed",
+    "DEFAULT_QUOTA_BYTES": "9663676416"
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "cloudcove-db" }
+  ],
+  "r2_buckets": [
+    { "binding": "OBJECTS", "bucket_name": "cloudcove-objects" }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "Account" },
+      { "name": "LIBRARY", "class_name": "Library" },
+      { "name": "LIMITER", "class_name": "Limiter" }
+    ]
+  }
+}

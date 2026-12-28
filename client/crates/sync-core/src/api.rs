@@ -18,6 +18,58 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub const HEADER_OBJECT: &str = "CloudCove-Object";
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_ACTIVE_FILES: usize = 3;
+// ponytail: cap queued per-batch file logs so fast huge syncs cannot grow memory unboundedly.
+const MAX_PENDING_FILE_LOGS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveTransfer {
+    pub direction: TransferDirection,
+    pub files: Vec<String>,
+    pub total_files: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncFileAction {
+    Uploading,
+    Uploaded,
+    Downloading,
+    Downloaded,
+    DeletedLocal,
+    ConflictCopy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncFileLog {
+    pub time_ms: u64,
+    pub action: SyncFileAction,
+    pub files: Vec<String>,
+    pub total_files: usize,
+}
+
+fn summarize_paths<S: AsRef<str>>(paths: &[S]) -> (Vec<String>, usize) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut preview = Vec::new();
+    let mut total = 0usize;
+    for p in paths {
+        let s = p.as_ref();
+        if s.is_empty() || !seen.insert(s) {
+            continue;
+        }
+        if preview.len() < MAX_ACTIVE_FILES {
+            preview.push(s.to_string());
+        }
+        total += 1;
+    }
+    (preview, total)
+}
 
 #[derive(Debug, Default)]
 struct TransferPlanState {
@@ -27,6 +79,8 @@ struct TransferPlanState {
     pass_upload_bytes: u64,
     /// Planned download bytes for the current pass.
     pass_download_bytes: u64,
+    /// Already-matching bytes absent from `base` (e.g. files written before an interrupted initial sync).
+    pass_baseline_bytes: u64,
     /// Extra bytes carried over from the previous pass until the new pass publishes its plan.
     carryover_bytes: u64,
     /// Relative paths being written by our own remote downloads in this pass (ignored as local additions).
@@ -35,6 +89,10 @@ struct TransferPlanState {
     known_local_sizes: HashMap<String, u64>,
     /// Relative path -> file size for files newly added or modified locally while syncing.
     extra_local_files: HashMap<String, u64>,
+    /// Currently active upload/download file preview for live UI display.
+    active: Option<ActiveTransfer>,
+    /// Completed file/batch activity logs waiting to be flushed to the UI log panel.
+    pending_logs: VecDeque<SyncFileLog>,
 }
 
 /// Lock-free cumulative byte counter + progress denominator tracker attached to [`ApiClient`].
@@ -80,6 +138,15 @@ impl TransferCounter {
         p.known_local_sizes = known_local_sizes;
     }
 
+    /// Record already-matching bytes outside the baseline so interrupted initial syncs resume smoothly.
+    pub fn set_pass_baseline(&self, baseline_bytes: u64) {
+        self.plan.lock().unwrap().pass_baseline_bytes = baseline_bytes;
+    }
+
+    pub fn baseline_bytes(&self) -> u64 {
+        self.plan.lock().unwrap().pass_baseline_bytes
+    }
+
     /// Refine the current pass's upload denominator once `/v1/objects/missing` returns exact missing sizes.
     pub fn set_pass_upload_exact(&self, exact_upload_bytes: u64) {
         let mut p = self.plan.lock().unwrap();
@@ -117,6 +184,7 @@ impl TransferCounter {
         p.session_base_bytes = up.saturating_add(down);
         p.pass_upload_bytes = 0;
         p.pass_download_bytes = 0;
+        p.pass_baseline_bytes = 0;
         p.carryover_bytes = pending_extra;
         p.download_targets.clear();
         p.extra_local_files.clear();
@@ -131,6 +199,62 @@ impl TransferCounter {
             .saturating_add(p.pass_download_bytes)
             .saturating_add(p.carryover_bytes)
             .saturating_add(extra)
+    }
+
+    pub fn set_active_transfer<S: AsRef<str>>(&self, direction: TransferDirection, paths: &[S]) {
+        let (files, total_files) = summarize_paths(paths);
+        let mut p = self.plan.lock().unwrap();
+        if total_files == 0 {
+            p.active = None;
+            return;
+        }
+        p.active = Some(ActiveTransfer {
+            direction,
+            files: files.clone(),
+            total_files,
+        });
+        let action = match direction {
+            TransferDirection::Upload => SyncFileAction::Uploading,
+            TransferDirection::Download => SyncFileAction::Downloading,
+        };
+        if p.pending_logs.len() >= MAX_PENDING_FILE_LOGS {
+            p.pending_logs.pop_front();
+        }
+        p.pending_logs.push_back(SyncFileLog {
+            time_ms: crate::sync::now_ms(),
+            action,
+            files,
+            total_files,
+        });
+    }
+
+    pub fn clear_active_transfer(&self) {
+        self.plan.lock().unwrap().active = None;
+    }
+
+    pub fn active_transfer(&self) -> Option<ActiveTransfer> {
+        self.plan.lock().unwrap().active.clone()
+    }
+
+    pub fn push_file_log<S: AsRef<str>>(&self, action: SyncFileAction, paths: &[S]) {
+        let (files, total_files) = summarize_paths(paths);
+        if total_files == 0 {
+            return;
+        }
+        let mut p = self.plan.lock().unwrap();
+        if p.pending_logs.len() >= MAX_PENDING_FILE_LOGS {
+            p.pending_logs.pop_front();
+        }
+        p.pending_logs.push_back(SyncFileLog {
+            time_ms: crate::sync::now_ms(),
+            action,
+            files,
+            total_files,
+        });
+    }
+
+    pub fn drain_file_logs(&self) -> Vec<SyncFileLog> {
+        self.plan.lock().unwrap().pending_logs.drain(..).collect()
     }
 }
 
@@ -403,13 +527,37 @@ impl ApiClient {
         self.transfer_counter.as_ref()
     }
 
+    async fn send_download_with_timeout(
+        &self,
+        req: reqwest::RequestBuilder,
+        timeout: Duration,
+    ) -> Result<reqwest::Response> {
+        let resp = tokio::time::timeout(timeout, req.send())
+            .await
+            .map_err(|_| {
+                anyhow!(self.msg(
+                    "Download stalled (no response headers for 60s)",
+                    "下载超时（等待服务器响应超过 60 秒）",
+                ))
+            })??;
+        Ok(resp)
+    }
+
+    async fn send_download(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        self.send_download_with_timeout(req, DOWNLOAD_IDLE_TIMEOUT)
+            .await
+    }
+
     async fn read_metered_bytes(&self, resp: reqwest::Response) -> Result<Vec<u8>> {
         let mut out = match resp.content_length() {
             Some(len) if len <= 64 * 1024 * 1024 => Vec::with_capacity(len as usize),
             _ => Vec::new(),
         };
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| anyhow!(self.msg("Download stalled (no data received for 60s)", "下载超时（连续 60 秒未收到数据）")))?
+        {
             let bytes = chunk?;
             if let Some(counter) = &self.transfer_counter {
                 counter.add_downloaded(bytes.len() as u64);
@@ -668,7 +816,7 @@ impl ApiClient {
     pub async fn put_object(&self, sha: &str, kind: Kind, bytes: Vec<u8>) -> Result<()> {
         let (len, body) = metered_body(bytes, self.transfer_counter.as_ref());
         let resp = self
-            .req(Method::PUT, &format!("/v1/objects/{sha}"))
+            .transfer_req(Method::PUT, &format!("/v1/objects/{sha}"))
             .header(HEADER_OBJECT, kind.as_str())
             .header("Content-Type", "application/octet-stream")
             .header(reqwest::header::CONTENT_LENGTH, len)
@@ -683,8 +831,7 @@ impl ApiClient {
 
     pub async fn get_object(&self, sha: &str) -> Result<(Kind, Vec<u8>)> {
         let resp = self
-            .req(Method::GET, &format!("/v1/objects/{sha}"))
-            .send()
+            .send_download(self.transfer_req(Method::GET, &format!("/v1/objects/{sha}")))
             .await?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
@@ -705,7 +852,7 @@ impl ApiClient {
         }
         let (len, body) = metered_body(encode_batch(objects), self.transfer_counter.as_ref());
         let resp = self
-            .req(Method::POST, "/v1/objects/upload")
+            .transfer_req(Method::POST, "/v1/objects/upload")
             .header("Content-Type", "application/octet-stream")
             .header(reqwest::header::CONTENT_LENGTH, len)
             .body(body)
@@ -722,9 +869,10 @@ impl ApiClient {
             return Ok(Vec::new());
         }
         let resp = self
-            .req(Method::POST, "/v1/objects/batch")
-            .json(&serde_json::json!({ "shas": shas }))
-            .send()
+            .send_download(
+                self.transfer_req(Method::POST, "/v1/objects/batch")
+                    .json(&serde_json::json!({ "shas": shas })),
+            )
             .await?;
         if !resp.status().is_success() {
             return Err(Self::parse_error(resp).await);
@@ -764,7 +912,7 @@ impl ApiClient {
             self.transfer_counter.as_ref(),
         );
         let resp = self
-            .req(Method::POST, &format!("/v1/libraries/{library_id}/commit"))
+            .transfer_req(Method::POST, &format!("/v1/libraries/{library_id}/commit"))
             .header("Content-Type", "application/octet-stream")
             .header(reqwest::header::CONTENT_LENGTH, len)
             .body(body)
@@ -799,7 +947,7 @@ impl ApiClient {
         to: Option<&str>,
     ) -> Result<(ChangesHead, Vec<(String, Kind, Vec<u8>)>)> {
         let resp = self
-            .req(Method::POST, &format!("/v1/libraries/{library_id}/changes"))
+            .transfer_req(Method::POST, &format!("/v1/libraries/{library_id}/changes"))
             .json(&serde_json::json!({ "from": from, "to": to }))
             .send()
             .await?;
@@ -915,9 +1063,10 @@ impl ApiClient {
                 .with_context(|| format!("{}: {}", self.msg("Failed to create local directory", "创建本地目录失败"), parent.display()))?;
         }
         let resp = self
-            .transfer_req(Method::GET, &format!("/v1/libraries/{library_id}/fs/file"))
-            .query(&[("path", remote_path), ("download", "1")])
-            .send()
+            .send_download(
+                self.transfer_req(Method::GET, &format!("/v1/libraries/{library_id}/fs/file"))
+                    .query(&[("path", remote_path), ("download", "1")]),
+            )
             .await
             .context(self.msg("Failed to start file download", "发起文件下载失败"))?;
         if !resp.status().is_success() {
@@ -934,7 +1083,15 @@ impl ApiClient {
                 .with_context(|| format!("{}: {}", self.msg("Failed to create temp file", "创建临时文件失败"), tmp.display()))?;
             let mut stream = resp.bytes_stream();
             let mut written = 0u64;
-            while let Some(chunk) = stream.next().await {
+            while let Some(chunk) = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| {
+                    anyhow!(self.msg(
+                        "Download stalled (no data received for 60s)",
+                        "下载超时（连续 60 秒未收到数据）",
+                    ))
+                })?
+            {
                 let bytes = chunk.context(self.msg("Failed to read download stream", "读取下载数据流失败"))?;
                 file.write_all(&bytes)
                     .await
@@ -1524,5 +1681,29 @@ mod tests {
         assert!(!res.truncated);
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_download_times_out_when_server_never_sends_headers() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _server = tokio::spawn(async move {
+            // Accept TCP connection and intentionally hold it open without responding.
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let api = ApiClient::new(&format!("http://{addr}"), Some("tok".into()))
+            .unwrap()
+            .with_language("zh-CN");
+        let req = api.transfer_req(Method::GET, "/v1/objects/test");
+        let err = api
+            .send_download_with_timeout(req, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("下载超时"), "unexpected error: {err}");
     }
 }

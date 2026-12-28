@@ -12,7 +12,8 @@ use cloudcove_sync_core::config::{
     AccountConfig, AppConfig, SyncBinding, SyncMode, SyncState, default_device_name, new_device_id,
 };
 use cloudcove_sync_core::manager::{
-    BindingStatus, ManagerEvent, ManagerLogKind, SyncManager, TransferStats,
+    BindingStatus, ManagerEvent, ManagerLogKind, SyncFileAction, SyncManager, SyncSpeedStats,
+    TransferStats,
 };
 use cloudcove_sync_core::objects::{ItemKind, valid_name};
 use cloudcove_sync_core::sync::now_ms;
@@ -30,6 +31,7 @@ const DLG_NAME: &str = "name-dialog";
 const DLG_DOWNLOAD: &str = "download-dialog";
 const DLG_STORAGE: &str = "storage-dialog";
 const DLG_SETTINGS: &str = "settings-dialog";
+const DLG_SPEED_STATS: &str = "speed-stats-dialog";
 const FD_BIND_FOLDER: &str = "bind-sync-folder";
 const FD_UPLOAD_FILES: &str = "upload-files";
 const FD_UPLOAD_FOLDER: &str = "upload-folder";
@@ -421,6 +423,7 @@ pub struct CloudCoveApp {
     loading_libs: bool,
     refresh_queued: Option<bool>,
     logs: Vec<LogItem>,
+    last_speed_stats: HashMap<String, (String, SyncSpeedStats)>,
     pending_toasts: Vec<(String, ToastKind)>,
 
     // Pending native folder picker context
@@ -436,6 +439,7 @@ pub struct CloudCoveApp {
     gc_busy: bool,
     loading_storage: bool,
     storage_detail: Option<StorageDetail>,
+    speed_stats_dialog: Option<(String, String, SyncSpeedStats)>,
     confirm_clear_all_history: bool,
     confirm_clear_lib_history: Option<String>,
 
@@ -446,6 +450,7 @@ pub struct CloudCoveApp {
     open_download_dialog_next: bool,
     open_storage_dialog_next: bool,
     open_settings_dialog_next: bool,
+    open_speed_stats_dialog_next: bool,
 }
 
 fn send_event(tx: &mpsc::Sender<UiEvent>, waker: &Arc<Mutex<Option<Waker>>>, ev: UiEvent) {
@@ -530,11 +535,15 @@ fn format_global_speed(statuses: &HashMap<String, BindingStatus>) -> Option<Stri
     let mut done = 0u64;
     let mut total = 0u64;
     for st in statuses.values() {
-        if let BindingStatus::Syncing(s) = st {
+        if let BindingStatus::Syncing { stats: s, .. } = st {
             up = up.saturating_add(s.upload_bps);
             down = down.saturating_add(s.download_bps);
-            done = done.saturating_add(s.transferred_bytes());
-            total = total.saturating_add(s.total_bytes);
+            done = done
+                .saturating_add(s.baseline_bytes)
+                .saturating_add(s.transferred_bytes());
+            total = total
+                .saturating_add(s.baseline_bytes)
+                .saturating_add(s.total_bytes);
         }
     }
     let mut parts = Vec::new();
@@ -739,6 +748,7 @@ impl CloudCoveApp {
             loading_libs: false,
             refresh_queued: None,
             logs: Vec::new(),
+            last_speed_stats: HashMap::new(),
             pending_toasts: Vec::new(),
             pending_bind_lib: None,
             browser: None,
@@ -754,6 +764,7 @@ impl CloudCoveApp {
             gc_busy: false,
             loading_storage: false,
             storage_detail: None,
+            speed_stats_dialog: None,
             confirm_clear_all_history: false,
             confirm_clear_lib_history: None,
             pending_appearance: None,
@@ -762,6 +773,7 @@ impl CloudCoveApp {
             open_download_dialog_next: false,
             open_storage_dialog_next: false,
             open_settings_dialog_next: false,
+            open_speed_stats_dialog_next: false,
         }
     }
 
@@ -838,18 +850,61 @@ impl CloudCoveApp {
                         kind,
                         is_error,
                     } => {
-                        let should_refresh = matches!(kind, ManagerLogKind::SyncCompleted { .. });
-                        self.logs.insert(
-                            0,
-                            LogItem {
-                                time_text: fmt_clock(time_ms),
-                                library_name,
-                                content: LogContent::Manager(kind),
-                                is_error,
-                            },
-                        );
-                        if self.logs.len() > 100 {
-                            self.logs.truncate(100);
+                        let time_text = fmt_clock(time_ms);
+                        let should_refresh =
+                            if let ManagerLogKind::SyncCompleted { ref stats, .. } = kind {
+                                self.last_speed_stats.insert(
+                                    library_name.clone(),
+                                    (time_text.clone(), stats.clone()),
+                                );
+                                true
+                            } else {
+                                false
+                            };
+                        let updated_in_place =
+                            if let ManagerLogKind::FileActivity(ref entry) = kind {
+                                let matching_active = match entry.action {
+                                    SyncFileAction::Downloaded => Some(SyncFileAction::Downloading),
+                                    SyncFileAction::Uploaded => Some(SyncFileAction::Uploading),
+                                    _ => None,
+                                };
+                                if let Some(prev_action) = matching_active {
+                                    self.logs.iter_mut().find(|item| {
+                                        item.library_name == library_name
+                                            && matches!(
+                                                &item.content,
+                                                LogContent::Manager(ManagerLogKind::FileActivity(
+                                                    prev
+                                                )) if prev.action == prev_action
+                                                    && prev.files == entry.files
+                                                    && prev.total_files == entry.total_files
+                                            )
+                                    })
+                                    .map(|item| {
+                                        item.time_text = time_text.clone();
+                                        item.content = LogContent::Manager(kind.clone());
+                                        item.is_error = is_error;
+                                    })
+                                    .is_some()
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                        if !updated_in_place {
+                            self.logs.insert(
+                                0,
+                                LogItem {
+                                    time_text,
+                                    library_name,
+                                    content: LogContent::Manager(kind),
+                                    is_error,
+                                },
+                            );
+                            if self.logs.len() > 100 {
+                                self.logs.truncate(100);
+                            }
                         }
                         if should_refresh {
                             self.refresh_account_and_libs_inner(true);
@@ -2239,6 +2294,9 @@ impl CloudCoveApp {
         if std::mem::take(&mut self.open_settings_dialog_next) {
             ui.open_dialog(DLG_SETTINGS);
         }
+        if std::mem::take(&mut self.open_speed_stats_dialog_next) {
+            ui.open_dialog(DLG_SPEED_STATS);
+        }
         for (msg, kind) in self.pending_toasts.drain(..) {
             let toast = ui.toast(msg).duration(Duration::from_secs(3));
             match kind {
@@ -2421,6 +2479,13 @@ impl CloudCoveApp {
                     "使用 Cloudflare R2 对象存储保存大文件，元数据存于 D1 / Durable Objects",
                 ),
             ),
+            Some(m) if m.storage == "s3" => (
+                "S3",
+                lang.t(
+                    "Stores large files in an external S3-compatible object store (e.g. Backblaze B2 / Oracle / MinIO); metadata lives in D1 / Durable Objects",
+                    "使用外部 S3 兼容对象存储（如 Backblaze B2 / Oracle / MinIO）保存大文件，元数据存于 D1 / Durable Objects",
+                ),
+            ),
             Some(_) => (
                 "DO Blobs",
                 lang.t(
@@ -2572,6 +2637,7 @@ impl CloudCoveApp {
         self.render_download_dialog(ui, t);
         self.render_storage_dialog(ui, storage, t);
         self.render_settings_dialog(ui);
+        self.render_speed_stats_dialog(ui, t);
     }
 
     fn render_libraries_view(
@@ -2681,7 +2747,7 @@ impl CloudCoveApp {
                 lang.t("Not linked locally", "未绑定本地目录").to_string(),
                 Tone::Neutral,
             ),
-            (Some(_), Some(BindingStatus::Syncing(stats))) => {
+            (Some(_), Some(BindingStatus::Syncing { stats, .. })) => {
                 (format_syncing_badge(lang, *stats), Tone::Accent)
             }
             (Some(_), Some(BindingStatus::Synced { last_sync_ms })) => (
@@ -2702,6 +2768,17 @@ impl CloudCoveApp {
                 Tone::Danger,
             ),
             (Some(_), _) => (lang.t("Watching", "监听中").to_string(), Tone::Success),
+        };
+
+        let active_transfer_text = match (&binding, &status) {
+            (
+                Some(_),
+                Some(BindingStatus::Syncing {
+                    active: Some(active),
+                    ..
+                }),
+            ) => Some(lang.format_active_transfer(active)),
+            _ => None,
         };
 
         let mode_label = binding.as_ref().map(|b| match b.mode {
@@ -2773,6 +2850,13 @@ impl CloudCoveApp {
                                                 .truncate();
                                         }
                                     });
+
+                                if let Some(active_text) = active_transfer_text {
+                                    ui.text(active_text)
+                                        .text_sm()
+                                        .text_color(t.primary)
+                                        .truncate();
+                                }
                             });
                     });
 
@@ -2810,6 +2894,18 @@ impl CloudCoveApp {
                                     lang.t("Sync retry triggered", "已触发重试同步"),
                                     ToastKind::Normal,
                                 );
+                            }
+                            if let Some((time_text, last_stats)) =
+                                self.last_speed_stats.get(&lib.name).cloned()
+                                && ui
+                                    .button(lang.t("Speed Stats", "速度统计"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                self.speed_stats_dialog =
+                                    Some((lib.name.clone(), time_text, last_stats));
+                                self.open_speed_stats_dialog_next = true;
                             }
                             if ui
                                 .button(lang.t("Open Folder", "打开目录"))
@@ -3498,10 +3594,18 @@ impl CloudCoveApp {
                                     .text_sm()
                                     .text_color(t.outline);
                                 } else {
+                                    let mut open_stats: Option<(String, String, SyncSpeedStats)> =
+                                        None;
                                     for log in &self.logs {
                                         let text = match &log.content {
                                             LogContent::Manager(k) => lang.format_manager_log(k),
                                             LogContent::Text(s) => s.clone(),
+                                        };
+                                        let row_stats = match &log.content {
+                                            LogContent::Manager(
+                                                ManagerLogKind::SyncCompleted { stats, .. },
+                                            ) => Some(stats),
+                                            _ => None,
                                         };
                                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                                             ui.text(format!("[{}]", log.time_text))
@@ -3516,7 +3620,24 @@ impl CloudCoveApp {
                                                     t.muted
                                                 })
                                                 .truncate();
+                                            if let Some(stats) = row_stats
+                                                && ui
+                                                    .button(lang.t("Stats", "统计"))
+                                                    .outline()
+                                                    .small()
+                                                    .clicked()
+                                            {
+                                                open_stats = Some((
+                                                    log.library_name.clone(),
+                                                    log.time_text.clone(),
+                                                    stats.clone(),
+                                                ));
+                                            }
                                         });
+                                    }
+                                    if let Some(item) = open_stats {
+                                        self.speed_stats_dialog = Some(item);
+                                        self.open_speed_stats_dialog_next = true;
                                     }
                                 }
                             });
@@ -4199,6 +4320,109 @@ impl CloudCoveApp {
             self.clear_single_library_history(id, name);
         }
     }
+
+    fn render_speed_stats_dialog(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
+        let lang = self.lang;
+        let mac_mode = self.config.mac_display;
+        let Some((lib_name, time_text, stats)) = self.speed_stats_dialog.clone() else {
+            return;
+        };
+
+        ui.dialog(DLG_SPEED_STATS)
+            .title(lang.t("Sync Speed Statistics", "同步速度统计"))
+            .children(|ui| {
+                ui.column().w(440).gap(10).children(|ui| {
+                    ui.text(match lang {
+                        Lang::En => format!("{lib_name} · Completed at {time_text}"),
+                        Lang::Zh => format!("{lib_name} · 完成于 {time_text}"),
+                    })
+                    .text_sm()
+                    .muted();
+
+                    ui.separator();
+
+                    let stat_row = |ui: &mut Ui<'_>, label: &str, value: String| {
+                        ui.row().w_fill().justify_between().items_center().children(|ui| {
+                            ui.text(label).text_sm().muted();
+                            ui.text(value).text_sm().font_medium();
+                        });
+                    };
+
+                    stat_row(
+                        ui,
+                        lang.t("Duration", "持续时间"),
+                        lang.format_duration_ms(stats.duration_ms),
+                    );
+                    stat_row(
+                        ui,
+                        lang.t("Transferred", "传输总量"),
+                        match lang {
+                            Lang::En => format!(
+                                "{} (↑ {} / ↓ {})",
+                                fmt_bytes_mode(stats.total_bytes, mac_mode),
+                                fmt_bytes_mode(stats.uploaded_bytes, mac_mode),
+                                fmt_bytes_mode(stats.downloaded_bytes, mac_mode)
+                            ),
+                            Lang::Zh => format!(
+                                "{}（↑ {} / ↓ {}）",
+                                fmt_bytes_mode(stats.total_bytes, mac_mode),
+                                fmt_bytes_mode(stats.uploaded_bytes, mac_mode),
+                                fmt_bytes_mode(stats.downloaded_bytes, mac_mode)
+                            ),
+                        },
+                    );
+                    stat_row(
+                        ui,
+                        lang.t("Average Speed", "平均速度"),
+                        fmt_speed(stats.avg_bps),
+                    );
+                    stat_row(
+                        ui,
+                        lang.t("Peak Speed", "最高速度"),
+                        fmt_speed(stats.max_bps),
+                    );
+                    stat_row(
+                        ui,
+                        lang.t("Active Samples", "有效采样点"),
+                        format!("{}", stats.sample_count),
+                    );
+
+                    ui.separator();
+                    ui.text(lang.t("Speed Percentiles", "速度百分位"))
+                        .text_sm()
+                        .font_semibold();
+
+                    if stats.percentiles.is_empty() {
+                        ui.text(lang.t(
+                            "No network bytes transferred during this sync.",
+                            "本次同步无网络字节传输。",
+                        ))
+                        .text_sm()
+                        .text_color(t.outline);
+                    } else {
+                        let peak = stats.max_bps.max(1) as f32;
+                        for (pct, bps) in &stats.percentiles {
+                            let frac = (*bps as f32 / peak).clamp(0.0, 1.0);
+                            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                                ui.text(format!("P{pct}"))
+                                    .w(36)
+                                    .text_sm()
+                                    .font_medium()
+                                    .muted();
+                                render_storage_bar(ui, Sizing::FILL, 8.0, frac, 0.0, t);
+                                ui.text(fmt_speed(*bps)).w(88).text_sm().font_medium();
+                            });
+                        }
+                    }
+
+                    ui.row().w_fill().justify_end().pt(6).children(|ui| {
+                        if ui.button(lang.t("Close", "关闭")).outline().clicked() {
+                            ui.close_dialog(DLG_SPEED_STATS);
+                        }
+                    });
+                });
+            });
+    }
 }
 
 impl App for CloudCoveApp {
@@ -4612,6 +4836,7 @@ mod tests {
             uploaded_bytes: 250,
             downloaded_bytes: 250,
             total_bytes: 2000,
+            ..Default::default()
         };
         assert_eq!(
             format_syncing_badge(Lang::Zh, both),
@@ -4619,8 +4844,20 @@ mod tests {
         );
 
         let mut statuses = HashMap::new();
-        statuses.insert("a".into(), BindingStatus::Syncing(up_only));
-        statuses.insert("b".into(), BindingStatus::Syncing(both));
+        statuses.insert(
+            "a".into(),
+            BindingStatus::Syncing {
+                stats: up_only,
+                active: None,
+            },
+        );
+        statuses.insert(
+            "b".into(),
+            BindingStatus::Syncing {
+                stats: both,
+                active: None,
+            },
+        );
         // Total transferred = 500 + 500 = 1000, total needed = 1000 + 2000 = 3000 -> 33%
         assert_eq!(
             format_global_speed(&statuses).as_deref(),

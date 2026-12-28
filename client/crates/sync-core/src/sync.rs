@@ -7,7 +7,7 @@
 //! - Content-addressed deduplication via `/v1/objects/missing` before uploading.
 //! - Automatic merge & retry when another device advances the remote head (`409 head_moved`).
 
-use crate::api::{ApiClient, Head, MoveOutcome};
+use crate::api::{ApiClient, Head, MoveOutcome, SyncFileAction, TransferDirection};
 use crate::config::{FileEntry, SyncBinding, SyncMode, SyncState, write_atomic};
 use crate::objects::{
     CHUNK_SIZE, Commit, Item, ItemKind, Kind, MAX_REQUEST_BYTES, MAX_UPLOAD_OBJECTS,
@@ -601,8 +601,10 @@ async fn download_file_to_disk(
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
+    } else if let Some((_, bytes)) = cache.get(&file.sha) {
+        write_atomic(&dst, bytes)?;
     } else {
-        let bytes = fetch_obj(api, &file.sha, cache).await?;
+        let (_, bytes) = api.get_object(&file.sha).await?;
         write_atomic(&dst, &bytes)?;
     }
     Ok(())
@@ -682,6 +684,9 @@ pub async fn sync_once(
             }
             std::fs::copy(&orig_abs, &copy_abs)
                 .with_context(|| format!("save conflict copy {}", copy_abs.display()))?;
+            if let Some(counter) = api.transfer_counter() {
+                counter.push_file_log(SyncFileAction::ConflictCopy, &[c.copy_path.as_str()]);
+            }
             disk_source.insert(c.copy_path.clone(), copy_abs);
             summary.conflicts.push(c.copy_path.clone());
         }
@@ -728,36 +733,142 @@ pub async fn sync_once(
                     known_local_sizes.insert(c.copy_path.clone(), f.size);
                 }
             }
+            let baseline_bytes: u64 = plan
+                .final_files
+                .iter()
+                .filter(|(rel, f)| {
+                    !base_snap.files.contains_key(*rel)
+                        && local_snap
+                            .files
+                            .get(*rel)
+                            .is_some_and(|lf| lf.sha == f.sha && lf.chunks == f.chunks)
+                        && remote_snap
+                            .files
+                            .get(*rel)
+                            .is_some_and(|rf| rf.sha == f.sha && rf.chunks == f.chunks)
+                })
+                .map(|(_, f)| f.size)
+                .sum();
             counter.set_pass_plan(upload_need, download_need, download_targets, known_local_sizes);
+            counter.set_pass_baseline(baseline_bytes);
         }
 
-        // Batch-prefetch small unchunked blobs not already in cache.
-        let prefetch: Vec<String> = to_download
-            .iter()
-            .filter(|(_, f)| f.chunks.is_none() && f.size <= 4 * 1024 * 1024 && !obj_cache.contains_key(&f.sha))
-            .map(|(_, f)| f.sha.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        for chunk in prefetch.chunks(64) {
-            if let Ok(objs) = api.batch_download(chunk).await {
-                for (s, k, b) in objs {
-                    obj_cache.insert(s, (k, b));
+        // Download files in bounded batches (<= 16 unique small blobs & <= 4 MiB) and
+        // flush each batch to disk immediately so progress persists across interruptions.
+        // Larger files (>= 512 KiB) stream directly via GET /v1/objects/{sha}.
+        const PREFETCH_MAX_ITEMS: usize = 16;
+        const PREFETCH_MAX_BYTES: u64 = 4 * 1024 * 1024;
+        const PREFETCH_MAX_FILE_BYTES: u64 = 512 * 1024;
+
+        let mut i = 0;
+        while i < to_download.len() {
+            let (first_rel, first) = &to_download[i];
+            if first.chunks.is_some()
+                || first.size > PREFETCH_MAX_FILE_BYTES
+                || obj_cache.contains_key(&first.sha)
+            {
+                if let Some(counter) = api.transfer_counter() {
+                    counter.set_active_transfer(TransferDirection::Download, &[first_rel.as_str()]);
+                }
+                download_file_to_disk(api, &binding.local_dir, first_rel, first, &mut obj_cache)
+                    .await?;
+                if let Some(counter) = api.transfer_counter() {
+                    counter.push_file_log(SyncFileAction::Downloaded, &[first_rel.as_str()]);
+                }
+                summary.downloaded += 1;
+                i += 1;
+                continue;
+            }
+
+            let start = i;
+            let mut batch_shas: Vec<String> = Vec::new();
+            let mut seen_shas: HashSet<String> = HashSet::new();
+            let mut batch_bytes = 0u64;
+            while i < to_download.len() {
+                let (_, f) = &to_download[i];
+                if f.chunks.is_some()
+                    || f.size > PREFETCH_MAX_FILE_BYTES
+                    || obj_cache.contains_key(&f.sha)
+                {
+                    break;
+                }
+                let is_new_sha = !seen_shas.contains(&f.sha);
+                let next_bytes = if is_new_sha {
+                    batch_bytes.saturating_add(f.size)
+                } else {
+                    batch_bytes
+                };
+                if i > start
+                    && ((is_new_sha && batch_shas.len() >= PREFETCH_MAX_ITEMS)
+                        || next_bytes > PREFETCH_MAX_BYTES)
+                {
+                    break;
+                }
+                if is_new_sha {
+                    seen_shas.insert(f.sha.clone());
+                    batch_shas.push(f.sha.clone());
+                    batch_bytes = next_bytes;
+                }
+                i += 1;
+            }
+
+            let batch_rels: Vec<&str> = to_download[start..i]
+                .iter()
+                .map(|(rel, _)| rel.as_str())
+                .collect();
+            if let Some(counter) = api.transfer_counter() {
+                counter.set_active_transfer(TransferDirection::Download, &batch_rels);
+            }
+
+            let mut batch_cache: HashMap<String, (Kind, Vec<u8>)> = HashMap::new();
+            match api.batch_download(&batch_shas).await {
+                Ok(objs) => {
+                    for (s, k, b) in objs {
+                        batch_cache.insert(s, (k, b));
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("Download stalled") || msg.contains("下载超时") {
+                        return Err(err);
+                    }
                 }
             }
+            for (rel, file) in &to_download[start..i] {
+                if let Some((_, bytes)) = batch_cache.get(&file.sha) {
+                    let dst = rel_to_abs(&binding.local_dir, rel);
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    write_atomic(&dst, bytes)?;
+                } else {
+                    download_file_to_disk(api, &binding.local_dir, rel, file, &mut obj_cache)
+                        .await?;
+                }
+                summary.downloaded += 1;
+            }
+            if let Some(counter) = api.transfer_counter() {
+                counter.push_file_log(SyncFileAction::Downloaded, &batch_rels);
+            }
+            // `batch_cache` is dropped here, releasing batch blob memory immediately.
+        }
+        if let Some(counter) = api.transfer_counter() {
+            counter.clear_active_transfer();
         }
 
-        for (rel, file) in &to_download {
-            download_file_to_disk(api, &binding.local_dir, rel, file, &mut obj_cache).await?;
-            summary.downloaded += 1;
-        }
-
+        let mut deleted_local_paths: Vec<&str> = Vec::new();
         for rel in &plan.local_deletes {
             let abs = rel_to_abs(&binding.local_dir, rel);
             if abs.exists() {
                 let _ = std::fs::remove_file(&abs);
                 summary.deleted_local += 1;
+                deleted_local_paths.push(rel.as_str());
             }
+        }
+        if !deleted_local_paths.is_empty()
+            && let Some(counter) = api.transfer_counter()
+        {
+            counter.push_file_log(SyncFileAction::DeletedLocal, &deleted_local_paths);
         }
 
         for d in &plan.local_rmdirs {
@@ -789,6 +900,8 @@ pub async fn sync_once(
             let mut small_payloads: HashMap<String, (Kind, Vec<u8>)> = HashMap::new();
             // Maps blob sha -> (abs_path, size_bytes, optional (offset, len) for chunked blobs)
             let mut file_blob_sources: HashMap<String, (PathBuf, u64, Option<(u64, usize)>)> = HashMap::new();
+            // Maps blob/chunk sha -> relative file paths for live transfer reporting.
+            let mut sha_to_paths: HashMap<String, Vec<String>> = HashMap::new();
 
             for (sha, bytes) in tree_objs {
                 candidate_shas.push(sha.clone());
@@ -838,10 +951,18 @@ pub async fn sync_once(
                         let len = ((manifest.size - offset).min(csize as u64)) as usize;
                         file_blob_sources
                             .insert(csha.clone(), (abs.clone(), len as u64, Some((offset, len))));
+                        sha_to_paths
+                            .entry(csha.clone())
+                            .or_default()
+                            .push(rel.clone());
                     }
                 } else {
                     candidate_shas.push(f.sha.clone());
                     file_blob_sources.insert(f.sha.clone(), (abs, f.size, None));
+                    sha_to_paths
+                        .entry(f.sha.clone())
+                        .or_default()
+                        .push(rel.clone());
                 }
             }
 
@@ -883,13 +1004,26 @@ pub async fn sync_once(
             }
 
             let outcome = if can_single {
-                api.push_commit_framed(
-                    &binding.library_id,
-                    remote_head.commit.as_deref(),
-                    &commit_sha,
-                    &single_frame,
-                )
-                .await?
+                let paths = collect_paths_for_shas(
+                    single_frame.iter().map(|(s, _, _)| s.as_str()),
+                    &sha_to_paths,
+                );
+                if let Some(counter) = api.transfer_counter() {
+                    counter.set_active_transfer(TransferDirection::Upload, &paths);
+                }
+                let out = api
+                    .push_commit_framed(
+                        &binding.library_id,
+                        remote_head.commit.as_deref(),
+                        &commit_sha,
+                        &single_frame,
+                    )
+                    .await?;
+                if let Some(counter) = api.transfer_counter() {
+                    counter.push_file_log(SyncFileAction::Uploaded, &paths);
+                    counter.clear_active_transfer();
+                }
+                out
             } else {
                 // Upload missing objects in bounded batches, then advance head.
                 let mut batch: Vec<(String, Kind, Vec<u8>)> = Vec::new();
@@ -898,17 +1032,45 @@ pub async fn sync_once(
                     let (kind, bytes) = load_upload_object(sha, &small_payloads, &file_blob_sources)?;
                     if bytes.len() > 8 * 1024 * 1024 {
                         if !batch.is_empty() {
+                            let paths = collect_paths_for_shas(
+                                batch.iter().map(|(s, _, _)| s.as_str()),
+                                &sha_to_paths,
+                            );
+                            if let Some(counter) = api.transfer_counter() {
+                                counter.set_active_transfer(TransferDirection::Upload, &paths);
+                            }
                             api.upload_batch(&batch).await?;
+                            if let Some(counter) = api.transfer_counter() {
+                                counter.push_file_log(SyncFileAction::Uploaded, &paths);
+                            }
                             batch.clear();
                             batch_bytes = 0;
                         }
+                        let single_paths =
+                            collect_paths_for_shas(std::iter::once(sha.as_str()), &sha_to_paths);
+                        if let Some(counter) = api.transfer_counter() {
+                            counter.set_active_transfer(TransferDirection::Upload, &single_paths);
+                        }
                         api.put_object(sha, kind, bytes).await?;
+                        if let Some(counter) = api.transfer_counter() {
+                            counter.push_file_log(SyncFileAction::Uploaded, &single_paths);
+                        }
                         continue;
                     }
                     if !batch.is_empty()
                         && (batch.len() >= MAX_UPLOAD_OBJECTS || batch_bytes + bytes.len() > 16 * 1024 * 1024)
                     {
+                        let paths = collect_paths_for_shas(
+                            batch.iter().map(|(s, _, _)| s.as_str()),
+                            &sha_to_paths,
+                        );
+                        if let Some(counter) = api.transfer_counter() {
+                            counter.set_active_transfer(TransferDirection::Upload, &paths);
+                        }
                         api.upload_batch(&batch).await?;
+                        if let Some(counter) = api.transfer_counter() {
+                            counter.push_file_log(SyncFileAction::Uploaded, &paths);
+                        }
                         batch.clear();
                         batch_bytes = 0;
                     }
@@ -916,7 +1078,20 @@ pub async fn sync_once(
                     batch.push((sha.clone(), kind, bytes));
                 }
                 if !batch.is_empty() {
+                    let paths = collect_paths_for_shas(
+                        batch.iter().map(|(s, _, _)| s.as_str()),
+                        &sha_to_paths,
+                    );
+                    if let Some(counter) = api.transfer_counter() {
+                        counter.set_active_transfer(TransferDirection::Upload, &paths);
+                    }
                     api.upload_batch(&batch).await?;
+                    if let Some(counter) = api.transfer_counter() {
+                        counter.push_file_log(SyncFileAction::Uploaded, &paths);
+                    }
+                }
+                if let Some(counter) = api.transfer_counter() {
+                    counter.clear_active_transfer();
                 }
                 api.move_head(&binding.library_id, remote_head.commit.as_deref(), &commit_sha)
                     .await?
@@ -965,6 +1140,24 @@ pub async fn sync_once(
     }
 
     bail!("同步重试失败")
+}
+
+fn collect_paths_for_shas<'a, 'b>(
+    shas: impl IntoIterator<Item = &'a str>,
+    sha_to_paths: &'b HashMap<String, Vec<String>>,
+) -> Vec<&'b str> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for sha in shas {
+        if let Some(paths) = sha_to_paths.get(sha) {
+            for p in paths {
+                if seen.insert(p.as_str()) {
+                    out.push(p.as_str());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn load_upload_object(
@@ -1094,5 +1287,16 @@ mod tests {
         assert!(plan.final_dirs.contains("remote_empty"));
         assert!(plan.local_mkdirs.contains(&"remote_empty".to_string()));
         assert!(plan.need_push);
+    }
+
+    #[test]
+    fn collect_paths_for_shas_dedups_and_preserves_order() {
+        let mut map = HashMap::new();
+        map.insert("s1".to_string(), vec!["a.bin".to_string(), "dup.bin".to_string()]);
+        map.insert("s2".to_string(), vec!["a.bin".to_string(), "b.bin".to_string()]);
+        assert_eq!(
+            collect_paths_for_shas(["s1", "missing", "s2"], &map),
+            vec!["a.bin", "dup.bin", "b.bin"]
+        );
     }
 }

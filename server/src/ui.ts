@@ -1174,7 +1174,7 @@ async function refreshMe() {
   const display = state.me.user.display_name || state.me.user.username;
   $("userLabel").textContent = display;
   $("userAvatar").textContent = (display || "U").slice(0, 1).toUpperCase();
-  $("storageBadge").textContent = state.me.storage === "r2" ? "R2" : "DO Blobs";
+  $("storageBadge").textContent = state.me.storage === "r2" ? "R2" : state.me.storage === "s3" ? "S3" : "DO Blobs";
   renderQuotaPill();
 }
 

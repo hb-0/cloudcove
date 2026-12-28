@@ -5,6 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
+import { hasS3Config, isS3Bucket, s3Bucket } from "./s3";
 
 export const PIECE = 1024 * 1024;
 const CALL = 8 * 1024 * 1024;
@@ -219,7 +220,7 @@ function hinted(ns: any, hint: DurableObjectLocationHint): any {
   return proxy;
 }
 
-/** Attach `Blobs` DO onto `env.OBJECTS` when R2 isn't bound, and apply optional `LOCATION_HINT`. */
+/** Attach S3 adapter or `Blobs` DO onto `env.OBJECTS` when R2 isn't bound, and apply optional `LOCATION_HINT`. */
 export function withObjects(env: Env): Env {
   const hint = (env.LOCATION_HINT || undefined) as DurableObjectLocationHint | undefined;
   if (hint) {
@@ -228,10 +229,13 @@ export function withObjects(env: Env): Env {
       if (e[k]) e[k] = hinted(e[k], hint);
     }
   }
-  if (!env.OBJECTS && env.BLOBS) {
+  if (!env.OBJECTS && hasS3Config(env)) {
+    (env as { OBJECTS: R2Bucket }).OBJECTS = s3Bucket(env);
+  } else if (!env.OBJECTS && env.BLOBS) {
     (env as { OBJECTS: R2Bucket }).OBJECTS = doBucket(env.BLOBS, hint);
   }
   return env;
 }
 
-export const storageBackend = (env: Env): "r2" | "do" => (!env.OBJECTS || isDoBucket(env.OBJECTS) ? "do" : "r2");
+export const storageBackend = (env: Env): "r2" | "s3" | "do" =>
+  isS3Bucket(env.OBJECTS) ? "s3" : !env.OBJECTS || isDoBucket(env.OBJECTS) ? "do" : "r2";

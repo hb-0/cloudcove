@@ -1,6 +1,7 @@
 //! Multi-folder file-system watcher + WebSocket live push coordinator.
 //! Shared by both the GPUI desktop UI and headless CLI mode.
 
+pub use crate::api::{ActiveTransfer, SyncFileAction, SyncFileLog, TransferDirection};
 use crate::api::{ApiClient, TransferCounter};
 use crate::config::{SyncBinding, SyncState};
 use crate::ignore::IgnoreRules;
@@ -20,6 +21,124 @@ const FALLBACK_POLL_CONNECTED_SECS: u64 = 60;
 const FALLBACK_POLL_DISCONNECTED_SECS: u64 = 10;
 const SPEED_SAMPLE_MS: u64 = 500;
 const MAX_FOLLOWUP_PASSES: usize = 16;
+pub const SPEED_PERCENTILES: [u8; 7] = [50, 60, 70, 80, 90, 95, 99];
+// ponytail: cap retained active speed samples at 4,096 (~34 min at 500ms); halve-fold pairs when full.
+const MAX_SPEED_SAMPLES: usize = 4096;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncSpeedStats {
+    pub duration_ms: u64,
+    pub uploaded_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub sample_count: usize,
+    pub avg_bps: u64,
+    pub max_bps: u64,
+    pub percentiles: Vec<(u8, u64)>,
+}
+
+impl SyncSpeedStats {
+    pub fn percentile(&self, pct: u8) -> Option<u64> {
+        self.percentiles
+            .iter()
+            .find(|(p, _)| *p == pct)
+            .map(|(_, v)| *v)
+    }
+}
+
+fn percentile_bps(sorted: &[u64], pct: u8) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let rank = (pct as f64 / 100.0) * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = rank - lo as f64;
+        let v = sorted[lo] as f64 + (sorted[hi] as f64 - sorted[lo] as f64) * frac;
+        v.round() as u64
+    }
+}
+
+#[derive(Debug)]
+struct SpeedStatsCollector {
+    started_at: Instant,
+    samples: Vec<u64>,
+    max_bps: u64,
+}
+
+impl SpeedStatsCollector {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            samples: Vec::new(),
+            max_bps: 0,
+        }
+    }
+
+    fn record(&mut self, bps: u64) {
+        if bps == 0 {
+            return;
+        }
+        if bps > self.max_bps {
+            self.max_bps = bps;
+        }
+        if self.samples.len() >= MAX_SPEED_SAMPLES {
+            let mut folded = Vec::with_capacity(self.samples.len() / 2 + 1);
+            let mut iter = self.samples.drain(..);
+            while let Some(a) = iter.next() {
+                if let Some(b) = iter.next() {
+                    folded.push((a.saturating_add(b)) / 2);
+                } else {
+                    folded.push(a);
+                }
+            }
+            drop(iter);
+            self.samples = folded;
+        }
+        self.samples.push(bps);
+    }
+
+    fn finish(&self, uploaded_bytes: u64, downloaded_bytes: u64) -> SyncSpeedStats {
+        let duration_ms = self.started_at.elapsed().as_millis() as u64;
+        let total_bytes = uploaded_bytes.saturating_add(downloaded_bytes);
+        let avg_bps = if total_bytes == 0 {
+            0
+        } else {
+            let secs = (duration_ms.max(1) as f64) / 1000.0;
+            ((total_bytes as f64) / secs).round() as u64
+        };
+        let mut sorted = self.samples.clone();
+        if sorted.is_empty() && total_bytes > 0 {
+            sorted.push(avg_bps);
+        }
+        sorted.sort_unstable();
+        let max_bps = self.max_bps.max(sorted.last().copied().unwrap_or(0));
+        let percentiles = if sorted.is_empty() {
+            Vec::new()
+        } else {
+            SPEED_PERCENTILES
+                .into_iter()
+                .map(|p| (p, percentile_bps(&sorted, p)))
+                .collect()
+        };
+        SyncSpeedStats {
+            duration_ms,
+            uploaded_bytes,
+            downloaded_bytes,
+            total_bytes,
+            sample_count: sorted.len(),
+            avg_bps,
+            max_bps,
+            percentiles,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferStats {
@@ -27,6 +146,7 @@ pub struct TransferStats {
     pub download_bps: u64,
     pub uploaded_bytes: u64,
     pub downloaded_bytes: u64,
+    pub baseline_bytes: u64,
     pub total_bytes: u64,
 }
 
@@ -36,11 +156,12 @@ impl TransferStats {
     }
 
     pub fn progress_percent(&self) -> Option<u8> {
-        if self.total_bytes == 0 {
+        let total = self.baseline_bytes.saturating_add(self.total_bytes);
+        if total == 0 {
             return None;
         }
-        let done = self.transferred_bytes();
-        let pct = ((done as f64 / self.total_bytes as f64) * 100.0).round() as u64;
+        let done = self.baseline_bytes.saturating_add(self.transferred_bytes());
+        let pct = ((done as f64 / total as f64) * 100.0).round() as u64;
         Some(pct.min(100) as u8)
     }
 
@@ -56,7 +177,10 @@ impl TransferStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindingStatus {
     Idle,
-    Syncing(TransferStats),
+    Syncing {
+        stats: TransferStats,
+        active: Option<ActiveTransfer>,
+    },
     Synced { last_sync_ms: u64 },
     Paused,
     Error(String),
@@ -74,6 +198,7 @@ pub enum SyncTriggerKind {
 pub enum ManagerLogKind {
     WatcherStartFailed(String),
     WatcherCreateFailed(String),
+    FileActivity(SyncFileLog),
     SyncCompleted {
         trigger: SyncTriggerKind,
         uploaded: usize,
@@ -81,6 +206,7 @@ pub enum ManagerLogKind {
         deleted_local: usize,
         deleted_remote: usize,
         conflicts: usize,
+        stats: SyncSpeedStats,
     },
     SyncFailed(String),
 }
@@ -221,6 +347,7 @@ struct SpeedMeter {
     prev_down: u64,
     up_bps: u64,
     down_bps: u64,
+    inst_total_bps: u64,
 }
 
 impl SpeedMeter {
@@ -228,6 +355,7 @@ impl SpeedMeter {
         &mut self,
         total_up: u64,
         total_down: u64,
+        baseline_bytes: u64,
         total_bytes: u64,
         elapsed_secs: f64,
     ) -> TransferStats {
@@ -239,6 +367,7 @@ impl SpeedMeter {
 
         let inst_up = (d_up as f64 / dt).round() as u64;
         let inst_down = (d_down as f64 / dt).round() as u64;
+        self.inst_total_bps = inst_up.saturating_add(inst_down);
         self.up_bps = smooth_bps(self.up_bps, inst_up);
         self.down_bps = smooth_bps(self.down_bps, inst_down);
 
@@ -247,16 +376,24 @@ impl SpeedMeter {
             download_bps: self.down_bps,
             uploaded_bytes: total_up,
             downloaded_bytes: total_down,
+            baseline_bytes,
             total_bytes,
         }
     }
 
-    fn current(&self, total_up: u64, total_down: u64, total_bytes: u64) -> TransferStats {
+    fn current(
+        &self,
+        total_up: u64,
+        total_down: u64,
+        baseline_bytes: u64,
+        total_bytes: u64,
+    ) -> TransferStats {
         TransferStats {
             upload_bps: self.up_bps,
             download_bps: self.down_bps,
             uploaded_bytes: total_up,
             downloaded_bytes: total_down,
+            baseline_bytes,
             total_bytes,
         }
     }
@@ -363,6 +500,21 @@ fn record_fs_paths(
     changed
 }
 
+fn flush_file_logs(
+    counter: &TransferCounter,
+    events_tx: &broadcast::Sender<ManagerEvent>,
+    lib_name: &str,
+) {
+    for entry in counter.drain_file_logs() {
+        let _ = events_tx.send(ManagerEvent::Log {
+            time_ms: entry.time_ms,
+            library_name: lib_name.to_string(),
+            kind: ManagerLogKind::FileActivity(entry),
+            is_error: false,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_sync_session(
     api: &ApiClient,
@@ -384,11 +536,16 @@ async fn run_sync_session(
     let counter = Arc::new(TransferCounter::default());
     let metered_api = api.clone().with_transfer_counter(counter.clone());
     let mut meter = SpeedMeter::default();
+    let mut stats_collector = SpeedStatsCollector::new();
     let mut last_tick = Instant::now();
     let mut last_stats = TransferStats::default();
+    let mut last_active: Option<ActiveTransfer> = None;
     let _ = events_tx.send(ManagerEvent::StatusChanged {
         library_id: lib_id.clone(),
-        status: BindingStatus::Syncing(last_stats),
+        status: BindingStatus::Syncing {
+            stats: last_stats,
+            active: None,
+        },
     });
 
     let mut total_summary = SyncSummary::default();
@@ -415,13 +572,23 @@ async fn run_sync_session(
                     let now = Instant::now();
                     let elapsed = now.duration_since(last_tick).as_secs_f64();
                     last_tick = now;
+                    flush_file_logs(&counter, events_tx, &lib_name);
                     let (up, down) = counter.snapshot();
-                    let stats = meter.sample(up, down, counter.total_bytes(), elapsed);
-                    if stats != last_stats {
+                    let stats = meter.sample(
+                        up,
+                        down,
+                        counter.baseline_bytes(),
+                        counter.total_bytes(),
+                        elapsed,
+                    );
+                    stats_collector.record(meter.inst_total_bps);
+                    let active = counter.active_transfer();
+                    if stats != last_stats || active != last_active {
                         last_stats = stats;
+                        last_active = active.clone();
                         let _ = events_tx.send(ManagerEvent::StatusChanged {
                             library_id: lib_id.clone(),
-                            status: BindingStatus::Syncing(stats),
+                            status: BindingStatus::Syncing { stats, active },
                         });
                     }
                 }
@@ -430,12 +597,19 @@ async fn run_sync_session(
                         Trigger::LocalChange(paths) => {
                             if record_fs_paths(&binding.local_dir, &canon_root, &ignore, &counter, &paths) {
                                 let (up, down) = counter.snapshot();
-                                let stats = meter.current(up, down, counter.total_bytes());
-                                if stats != last_stats {
+                                let stats = meter.current(
+                                    up,
+                                    down,
+                                    counter.baseline_bytes(),
+                                    counter.total_bytes(),
+                                );
+                                let active = counter.active_transfer();
+                                if stats != last_stats || active != last_active {
                                     last_stats = stats;
+                                    last_active = active.clone();
                                     let _ = events_tx.send(ManagerEvent::StatusChanged {
                                         library_id: lib_id.clone(),
-                                        status: BindingStatus::Syncing(stats),
+                                        status: BindingStatus::Syncing { stats, active },
                                     });
                                 }
                             }
@@ -451,6 +625,7 @@ async fn run_sync_session(
             }
         };
 
+        flush_file_logs(&counter, events_tx, &lib_name);
         match pass_res {
             Ok(summary) => {
                 total_summary.uploaded += summary.uploaded;
@@ -485,18 +660,29 @@ async fn run_sync_session(
                 if counter.has_pending_extra() || pending_remote {
                     pending_remote = false;
                     counter.advance_pass();
+                    counter.clear_active_transfer();
                     let (up, down) = counter.snapshot();
-                    let stats = meter.current(up, down, counter.total_bytes());
-                    if stats != last_stats {
+                    let stats = meter.current(
+                        up,
+                        down,
+                        counter.baseline_bytes(),
+                        counter.total_bytes(),
+                    );
+                    if stats != last_stats || last_active.is_some() {
                         last_stats = stats;
+                        last_active = None;
                         let _ = events_tx.send(ManagerEvent::StatusChanged {
                             library_id: lib_id.clone(),
-                            status: BindingStatus::Syncing(stats),
+                            status: BindingStatus::Syncing {
+                                stats,
+                                active: None,
+                            },
                         });
                     }
                     continue;
                 }
 
+                counter.clear_active_transfer();
                 let last_sync_ms = SyncState::load(config_dir, &lib_id)
                     .map(|s| s.last_sync_ms)
                     .unwrap_or_else(|_| now_ms());
@@ -505,6 +691,18 @@ async fn run_sync_session(
                     status: BindingStatus::Synced { last_sync_ms },
                 });
                 if total_summary.has_changes() || trigger == SyncTriggerKind::Manual {
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(last_tick).as_secs_f64();
+                    let (up, down) = counter.snapshot();
+                    let _ = meter.sample(
+                        up,
+                        down,
+                        counter.baseline_bytes(),
+                        counter.total_bytes(),
+                        elapsed,
+                    );
+                    stats_collector.record(meter.inst_total_bps);
+                    let speed_stats = stats_collector.finish(up, down);
                     let _ = events_tx.send(ManagerEvent::Log {
                         time_ms: now_ms(),
                         library_name: lib_name,
@@ -515,6 +713,7 @@ async fn run_sync_session(
                             deleted_local: total_summary.deleted_local,
                             deleted_remote: total_summary.deleted_remote,
                             conflicts: total_summary.conflicts.len(),
+                            stats: speed_stats,
                         },
                         is_error: false,
                     });
@@ -522,6 +721,7 @@ async fn run_sync_session(
                 return;
             }
             Err(err) => {
+                counter.clear_active_transfer();
                 let msg = format!("{err:#}");
                 let _ = events_tx.send(ManagerEvent::StatusChanged {
                     library_id: lib_id.clone(),
@@ -735,7 +935,7 @@ mod tests {
         let total = 4 * 1024 * 1024;
 
         // First 0.5s: 512 KiB uploaded, 1 MiB downloaded -> 1 MiB/s up, 2 MiB/s down, 38% (1.5 / 4)
-        let s1 = meter.sample(512 * 1024, 1024 * 1024, total, 0.5);
+        let s1 = meter.sample(512 * 1024, 1024 * 1024, 0, total, 0.5);
         assert_eq!(s1.upload_bps, 1024 * 1024);
         assert_eq!(s1.download_bps, 2 * 1024 * 1024);
         assert_eq!(s1.uploaded_bytes, 512 * 1024);
@@ -744,7 +944,7 @@ mod tests {
         assert!(s1.has_activity());
 
         // Next 0.5s: 1 MiB uploaded + 1 MiB downloaded = 2 MiB / 4 MiB = 50%
-        let s2 = meter.sample(1024 * 1024, 1024 * 1024, total, 0.5);
+        let s2 = meter.sample(1024 * 1024, 1024 * 1024, 0, total, 0.5);
         assert_eq!(s2.upload_bps, 1024 * 1024);
         assert_eq!(s2.download_bps, 1024 * 1024);
         assert_eq!(s2.progress_percent(), Some(50));
@@ -752,7 +952,7 @@ mod tests {
         // Idle ticks decay speed to zero cleanly while keeping progress intact
         let mut last = s2;
         for _ in 0..16 {
-            last = meter.sample(1024 * 1024, 1024 * 1024, total, 0.5);
+            last = meter.sample(1024 * 1024, 1024 * 1024, 0, total, 0.5);
         }
         assert_eq!(last.upload_bps, 0);
         assert_eq!(last.download_bps, 0);
@@ -772,7 +972,7 @@ mod tests {
         counter.add_uploaded(50);
 
         let mut meter = SpeedMeter::default();
-        let s1 = meter.sample(50, 0, counter.total_bytes(), 1.0);
+        let s1 = meter.sample(50, 0, counter.baseline_bytes(), counter.total_bytes(), 1.0);
         assert_eq!(s1.total_bytes, 100);
         assert_eq!(s1.progress_percent(), Some(50));
 
@@ -783,7 +983,7 @@ mod tests {
         // User drops a new 100 B file `b.bin` mid-sync -> total becomes 200 B, progress drops to 25%
         assert!(counter.record_local_file("b.bin".to_string(), Some(100)));
         assert!(counter.has_pending_extra());
-        let s2 = meter.current(50, 0, counter.total_bytes());
+        let s2 = meter.current(50, 0, counter.baseline_bytes(), counter.total_bytes());
         assert_eq!(s2.total_bytes, 200);
         assert_eq!(s2.progress_percent(), Some(25));
 
@@ -791,7 +991,7 @@ mod tests {
         counter.add_uploaded(50);
         counter.advance_pass();
         assert_eq!(counter.total_bytes(), 200);
-        let s3 = meter.current(100, 0, counter.total_bytes());
+        let s3 = meter.current(100, 0, counter.baseline_bytes(), counter.total_bytes());
         assert_eq!(s3.progress_percent(), Some(50));
 
         // Pass 2 scans both `a.bin` and `b.bin`, plans 100 B upload for `b.bin`
@@ -803,8 +1003,99 @@ mod tests {
 
         // Pass 2 uploads 50 B -> 150/200 = 75%, then remaining 50 B -> 200/200 = 100%
         counter.add_uploaded(50);
-        assert_eq!(meter.current(150, 0, counter.total_bytes()).progress_percent(), Some(75));
+        assert_eq!(
+            meter
+                .current(150, 0, counter.baseline_bytes(), counter.total_bytes())
+                .progress_percent(),
+            Some(75)
+        );
         counter.add_uploaded(50);
-        assert_eq!(meter.current(200, 0, counter.total_bytes()).progress_percent(), Some(100));
+        assert_eq!(
+            meter
+                .current(200, 0, counter.baseline_bytes(), counter.total_bytes())
+                .progress_percent(),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn resumed_initial_download_counts_baseline_without_spiking_speed() {
+        let counter = TransferCounter::default();
+        // 2,370 MB already on disk, 340 MB still to download (total 2,710 MB).
+        let baseline = 2_370_000_000u64;
+        let remaining = 340_000_000u64;
+        counter.set_pass_plan(0, remaining, HashSet::new(), HashMap::new());
+        counter.set_pass_baseline(baseline);
+
+        // Only 10 MB downloaded so far in this resumed session over 1 second.
+        let ten_mb = 10_000_000u64;
+        counter.add_downloaded(ten_mb);
+
+        let mut meter = SpeedMeter::default();
+        let s = meter.sample(0, ten_mb, counter.baseline_bytes(), counter.total_bytes(), 1.0);
+        // Progress reflects overall completion (~88%), not 10 / 340 (~3%).
+        assert_eq!(s.progress_percent(), Some(88));
+        // Speed reflects only actual network bytes (10 MB/s), not the 2.37 GB baseline.
+        assert_eq!(s.download_bps, ten_mb);
+    }
+
+    #[test]
+    fn active_transfer_and_file_logs_dedup_and_truncate() {
+        let counter = TransferCounter::default();
+        counter.set_active_transfer(
+            TransferDirection::Download,
+            &["a.txt", "b.txt", "a.txt", "c.txt", "d.txt"],
+        );
+        let active = counter.active_transfer().unwrap();
+        assert_eq!(active.direction, TransferDirection::Download);
+        assert_eq!(active.files, vec!["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(active.total_files, 4);
+
+        counter.clear_active_transfer();
+        assert!(counter.active_transfer().is_none());
+
+        counter.push_file_log(SyncFileAction::Uploaded, &["x.bin", "y.bin", "x.bin"]);
+        let logs = counter.drain_file_logs();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].action, SyncFileAction::Downloading);
+        assert_eq!(logs[0].files, vec!["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(logs[0].total_files, 4);
+        assert_eq!(logs[1].action, SyncFileAction::Uploaded);
+        assert_eq!(logs[1].files, vec!["x.bin", "y.bin"]);
+        assert_eq!(logs[1].total_files, 2);
+        assert!(counter.drain_file_logs().is_empty());
+    }
+
+    #[test]
+    fn speed_stats_collector_computes_percentiles_and_handles_empty_or_short_runs() {
+        let empty = SpeedStatsCollector::new().finish(0, 0);
+        assert_eq!(empty.total_bytes, 0);
+        assert_eq!(empty.avg_bps, 0);
+        assert_eq!(empty.max_bps, 0);
+        assert!(empty.percentiles.is_empty());
+
+        let short = SpeedStatsCollector::new().finish(1024, 1024);
+        assert_eq!(short.total_bytes, 2048);
+        assert_eq!(short.sample_count, 1);
+        assert_eq!(short.percentile(50), Some(short.avg_bps));
+        assert_eq!(short.percentile(99), Some(short.avg_bps));
+
+        let mut c = SpeedStatsCollector::new();
+        // Zero-traffic idle ticks are ignored so they do not pull P50 down to 0.
+        c.record(0);
+        for v in 1u64..=100 {
+            c.record(v * 100);
+        }
+        c.record(0);
+        let stats = c.finish(5000, 5000);
+        assert_eq!(stats.sample_count, 100);
+        assert_eq!(stats.max_bps, 10_000);
+        assert_eq!(stats.percentile(50), Some(5050));
+        assert_eq!(stats.percentile(60), Some(6040));
+        assert_eq!(stats.percentile(70), Some(7030));
+        assert_eq!(stats.percentile(80), Some(8020));
+        assert_eq!(stats.percentile(90), Some(9010));
+        assert_eq!(stats.percentile(95), Some(9505));
+        assert_eq!(stats.percentile(99), Some(9901));
     }
 }

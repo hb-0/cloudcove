@@ -39,6 +39,7 @@ import {
 } from "./ops";
 import { pullChanges } from "./pull";
 import { renderFavicon } from "./icon";
+import { ensureSchema } from "./schema";
 import { renderUi } from "./ui";
 import { handleWebDav } from "./webdav";
 
@@ -52,6 +53,7 @@ const FRAMING_OVERHEAD = 64 * 1024;
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     withObjects(env);
+    await ensureSchema(env.DB);
     const url = new URL(req.url);
 
     // WebDAV routes manage their own OPTIONS/401/DAV headers.
@@ -85,6 +87,7 @@ export default {
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     withObjects(env);
+    await ensureSchema(env.DB);
     ctx.waitUntil(runCronDue(env));
   },
 } satisfies ExportedHandler<Env>;

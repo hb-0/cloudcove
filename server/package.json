@@ -6,11 +6,14 @@
   "scripts": {
     "dev": "wrangler dev --persist-to .wrangler/state",
     "dev:do": "wrangler dev -c wrangler.do.jsonc --persist-to .wrangler/state-do",
+    "dev:s3": "wrangler dev -c wrangler.s3.jsonc --persist-to .wrangler/state-s3",
     "migrate:local": "wrangler d1 migrations apply DB --local --persist-to .wrangler/state",
     "migrate:local:do": "wrangler d1 migrations apply DB -c wrangler.do.jsonc --local --persist-to .wrangler/state-do",
+    "migrate:local:s3": "wrangler d1 migrations apply DB -c wrangler.s3.jsonc --local --persist-to .wrangler/state-s3",
     "migrate:remote": "wrangler d1 migrations apply DB --remote",
     "deploy": "wrangler deploy && wrangler d1 migrations apply DB --remote",
     "deploy:do": "wrangler deploy -c wrangler.do.jsonc && wrangler d1 migrations apply DB -c wrangler.do.jsonc --remote",
+    "deploy:s3": "wrangler deploy -c wrangler.s3.jsonc && wrangler d1 migrations apply DB -c wrangler.s3.jsonc --remote",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
