@@ -16,7 +16,7 @@ use cloudcove_sync_core::manager::{
     TransferStats,
 };
 use cloudcove_sync_core::objects::{ItemKind, valid_name};
-use cloudcove_sync_core::sync::now_ms;
+use cloudcove_sync_core::sync::{VerifyReport, now_ms, redownload_files, verify_library};
 use cpui::{
     App, AppControl, Appearance, Bitmap, Color, CursorIcon, FileDialog, Locale, Options, Rect,
     Sizing, Theme, Tone, Ui, Waker, Window,
@@ -32,6 +32,7 @@ const DLG_DOWNLOAD: &str = "download-dialog";
 const DLG_STORAGE: &str = "storage-dialog";
 const DLG_SETTINGS: &str = "settings-dialog";
 const DLG_SPEED_STATS: &str = "speed-stats-dialog";
+const DLG_VERIFY: &str = "verify-dialog";
 const FD_BIND_FOLDER: &str = "bind-sync-folder";
 const FD_UPLOAD_FILES: &str = "upload-files";
 const FD_UPLOAD_FOLDER: &str = "upload-folder";
@@ -349,6 +350,15 @@ enum UiEvent {
         result: anyhow::Result<GcResponse>,
     },
     StorageDetailLoaded(anyhow::Result<StorageDetail>),
+    VerifyDone {
+        lib_id: String,
+        lib_name: String,
+        result: anyhow::Result<VerifyReport>,
+    },
+    RedownloadDone {
+        lib_name: String,
+        result: anyhow::Result<usize>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,7 +433,6 @@ pub struct CloudCoveApp {
     loading_libs: bool,
     refresh_queued: Option<bool>,
     logs: Vec<LogItem>,
-    last_speed_stats: HashMap<String, (String, SyncSpeedStats)>,
     pending_toasts: Vec<(String, ToastKind)>,
 
     // Pending native folder picker context
@@ -440,6 +449,8 @@ pub struct CloudCoveApp {
     loading_storage: bool,
     storage_detail: Option<StorageDetail>,
     speed_stats_dialog: Option<(String, String, SyncSpeedStats)>,
+    verifying_lib: Option<String>,
+    verify_dialog: Option<(String, String, VerifyReport)>,
     confirm_clear_all_history: bool,
     confirm_clear_lib_history: Option<String>,
 
@@ -451,6 +462,7 @@ pub struct CloudCoveApp {
     open_storage_dialog_next: bool,
     open_settings_dialog_next: bool,
     open_speed_stats_dialog_next: bool,
+    open_verify_dialog_next: bool,
 }
 
 fn send_event(tx: &mpsc::Sender<UiEvent>, waker: &Arc<Mutex<Option<Waker>>>, ev: UiEvent) {
@@ -748,7 +760,6 @@ impl CloudCoveApp {
             loading_libs: false,
             refresh_queued: None,
             logs: Vec::new(),
-            last_speed_stats: HashMap::new(),
             pending_toasts: Vec::new(),
             pending_bind_lib: None,
             browser: None,
@@ -765,6 +776,8 @@ impl CloudCoveApp {
             loading_storage: false,
             storage_detail: None,
             speed_stats_dialog: None,
+            verifying_lib: None,
+            verify_dialog: None,
             confirm_clear_all_history: false,
             confirm_clear_lib_history: None,
             pending_appearance: None,
@@ -774,6 +787,7 @@ impl CloudCoveApp {
             open_storage_dialog_next: false,
             open_settings_dialog_next: false,
             open_speed_stats_dialog_next: false,
+            open_verify_dialog_next: false,
         }
     }
 
@@ -852,15 +866,7 @@ impl CloudCoveApp {
                     } => {
                         let time_text = fmt_clock(time_ms);
                         let should_refresh =
-                            if let ManagerLogKind::SyncCompleted { ref stats, .. } = kind {
-                                self.last_speed_stats.insert(
-                                    library_name.clone(),
-                                    (time_text.clone(), stats.clone()),
-                                );
-                                true
-                            } else {
-                                false
-                            };
+                            matches!(kind, ManagerLogKind::SyncCompleted { .. });
                         let updated_in_place =
                             if let ManagerLogKind::FileActivity(ref entry) = kind {
                                 let matching_active = match entry.action {
@@ -1286,6 +1292,75 @@ impl CloudCoveApp {
                     self.loading_storage = false;
                     if let Ok(detail) = result {
                         self.storage_detail = Some(detail);
+                    }
+                }
+                UiEvent::VerifyDone {
+                    lib_id,
+                    lib_name,
+                    result,
+                } => {
+                    self.verifying_lib = None;
+                    match result {
+                        Ok(report) => {
+                            let msg = match self.lang {
+                                Lang::En => format!(
+                                    "Verify complete: {} matched, {} mismatched, {} missing locally, {} missing on cloud",
+                                    report.matched,
+                                    report.mismatched.len(),
+                                    report.missing_local.len(),
+                                    report.missing_remote.len()
+                                ),
+                                Lang::Zh => format!(
+                                    "核对完成：一致 {} 个，内容不一致 {} 个，本地缺失 {} 个，云端缺失 {} 个",
+                                    report.matched,
+                                    report.mismatched.len(),
+                                    report.missing_local.len(),
+                                    report.missing_remote.len()
+                                ),
+                            };
+                            let is_clean = report.is_clean();
+                            self.append_log(&lib_name, msg.clone(), !is_clean);
+                            self.push_toast(
+                                msg,
+                                if is_clean {
+                                    ToastKind::Success
+                                } else {
+                                    ToastKind::Normal
+                                },
+                            );
+                            self.verify_dialog = Some((lib_id, lib_name, report));
+                            self.open_verify_dialog_next = true;
+                        }
+                        Err(err) => {
+                            let msg = match self.lang {
+                                Lang::En => format!("Verify failed: {err:#}"),
+                                Lang::Zh => format!("核对失败：{err:#}"),
+                            };
+                            self.append_log(&lib_name, msg.clone(), true);
+                            self.push_toast(msg, ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::RedownloadDone { lib_name, result } => {
+                    self.verifying_lib = None;
+                    match result {
+                        Ok(count) => {
+                            let msg = match self.lang {
+                                Lang::En => format!("Re-downloaded and verified {count} file(s)"),
+                                Lang::Zh => format!("已重新下载并校验 {count} 个文件"),
+                            };
+                            self.append_log(&lib_name, msg.clone(), false);
+                            self.push_toast(msg, ToastKind::Success);
+                            self.verify_dialog = None;
+                        }
+                        Err(err) => {
+                            let msg = match self.lang {
+                                Lang::En => format!("Re-download failed: {err:#}"),
+                                Lang::Zh => format!("重下失败：{err:#}"),
+                            };
+                            self.append_log(&lib_name, msg.clone(), true);
+                            self.push_toast(msg, ToastKind::Danger);
+                        }
                     }
                 }
             }
@@ -2297,6 +2372,9 @@ impl CloudCoveApp {
         if std::mem::take(&mut self.open_speed_stats_dialog_next) {
             ui.open_dialog(DLG_SPEED_STATS);
         }
+        if std::mem::take(&mut self.open_verify_dialog_next) {
+            ui.open_dialog(DLG_VERIFY);
+        }
         for (msg, kind) in self.pending_toasts.drain(..) {
             let toast = ui.toast(msg).duration(Duration::from_secs(3));
             match kind {
@@ -2638,6 +2716,7 @@ impl CloudCoveApp {
         self.render_storage_dialog(ui, storage, t);
         self.render_settings_dialog(ui);
         self.render_speed_stats_dialog(ui, t);
+        self.render_verify_dialog(ui, t);
     }
 
     fn render_libraries_view(
@@ -2895,17 +2974,23 @@ impl CloudCoveApp {
                                     ToastKind::Normal,
                                 );
                             }
-                            if let Some((time_text, last_stats)) =
-                                self.last_speed_stats.get(&lib.name).cloned()
-                                && ui
-                                    .button(lang.t("Speed Stats", "速度统计"))
-                                    .outline()
-                                    .small()
-                                    .clicked()
+                            let is_syncing =
+                                matches!(status, Some(BindingStatus::Syncing { .. }));
+                            let is_verifying_this =
+                                self.verifying_lib.as_deref() == Some(lib.id.as_str());
+                            let verify_label = if is_verifying_this {
+                                lang.t("Verifying...", "核对中...")
+                            } else {
+                                lang.t("Verify Files", "核对文件")
+                            };
+                            if ui
+                                .button(verify_label)
+                                .outline()
+                                .small()
+                                .disabled(is_syncing || self.verifying_lib.is_some())
+                                .clicked()
                             {
-                                self.speed_stats_dialog =
-                                    Some((lib.name.clone(), time_text, last_stats));
-                                self.open_speed_stats_dialog_next = true;
+                                self.start_verify_library(b.clone());
                             }
                             if ui
                                 .button(lang.t("Open Folder", "打开目录"))
@@ -4331,7 +4416,7 @@ impl CloudCoveApp {
         ui.dialog(DLG_SPEED_STATS)
             .title(lang.t("Sync Speed Statistics", "同步速度统计"))
             .children(|ui| {
-                ui.column().w(440).gap(10).children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
                     ui.text(match lang {
                         Lang::En => format!("{lib_name} · Completed at {time_text}"),
                         Lang::Zh => format!("{lib_name} · 完成于 {time_text}"),
@@ -4422,6 +4507,250 @@ impl CloudCoveApp {
                     });
                 });
             });
+    }
+
+    fn start_verify_library(&mut self, binding: SyncBinding) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        let lib_id = binding.library_id.clone();
+        let lib_name = binding.library_name.clone();
+        self.verifying_lib = Some(lib_id.clone());
+        self.push_toast(
+            match self.lang {
+                Lang::En => format!("Verifying \"{lib_name}\"..."),
+                Lang::Zh => format!("正在全库核对「{lib_name}」..."),
+            },
+            ToastKind::Normal,
+        );
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = verify_library(&api, &binding).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::VerifyDone {
+                    lib_id,
+                    lib_name,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn start_redownload_files(&mut self, lib_id: String, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        let Some(binding) = self
+            .config
+            .bindings
+            .iter()
+            .find(|b| b.library_id == lib_id)
+            .cloned()
+        else {
+            return;
+        };
+        let lib_name = binding.library_name.clone();
+        let config_dir = self.config_dir.clone();
+        let count = paths.len();
+        self.verifying_lib = Some(lib_id);
+        self.push_toast(
+            match self.lang {
+                Lang::En => format!("Re-downloading {count} file(s)..."),
+                Lang::Zh => format!("正在重新下载并校验 {count} 个文件..."),
+            },
+            ToastKind::Normal,
+        );
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = redownload_files(&api, &config_dir, &binding, &paths).await;
+            send_event(&tx, &waker, UiEvent::RedownloadDone { lib_name, result });
+        });
+    }
+
+    fn render_verify_dialog(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
+        let lang = self.lang;
+        let Some((lib_id, lib_name, report)) = self.verify_dialog.clone() else {
+            return;
+        };
+        let mut redownload_target: Option<Vec<String>> = None;
+        let mut close_dialog = false;
+
+        ui.dialog(DLG_VERIFY)
+            .title(lang.t("Full Library Verification", "全库核对结果"))
+            .children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.text(match lang {
+                        Lang::En => format!("Library: {lib_name}"),
+                        Lang::Zh => format!("资料库：{lib_name}"),
+                    })
+                    .text_sm()
+                    .muted();
+
+                    ui.separator();
+
+                    let summary_row =
+                        |ui: &mut Ui<'_>, label: &str, count: usize, color: Color| {
+                            ui.row()
+                                .w_fill()
+                                .justify_between()
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(label).text_sm().muted();
+                                    ui.text(format!("{count}"))
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(color);
+                                });
+                        };
+
+                    summary_row(
+                        ui,
+                        lang.t("Matched (SHA-256 verified)", "完全一致（SHA-256 核对通过）"),
+                        report.matched,
+                        t.primary,
+                    );
+                    summary_row(
+                        ui,
+                        lang.t("Content mismatched", "内容不一致"),
+                        report.mismatched.len(),
+                        if report.mismatched.is_empty() {
+                            t.muted
+                        } else {
+                            t.danger
+                        },
+                    );
+                    summary_row(
+                        ui,
+                        lang.t("Missing locally", "本地缺失"),
+                        report.missing_local.len(),
+                        if report.missing_local.is_empty() {
+                            t.muted
+                        } else {
+                            HISTORY_COLOR
+                        },
+                    );
+                    summary_row(
+                        ui,
+                        lang.t("Missing on cloud", "云端缺失（仅本地有）"),
+                        report.missing_remote.len(),
+                        if report.missing_remote.is_empty() {
+                            t.muted
+                        } else {
+                            t.primary
+                        },
+                    );
+
+                    if !report.is_clean() {
+                        ui.separator();
+                        let render_section = |ui: &mut Ui<'_>,
+                                              title: &str,
+                                              paths: &[String],
+                                              color: Color| {
+                            if paths.is_empty() {
+                                return;
+                            }
+                            ui.text(title).text_sm().font_semibold().text_color(color);
+                            for p in paths.iter().take(50) {
+                                ui.text(p).text_sm().muted().truncate();
+                            }
+                            if paths.len() > 50 {
+                                ui.text(match lang {
+                                    Lang::En => format!("... and {} more", paths.len() - 50),
+                                    Lang::Zh => format!("…… 其余 {} 个未展开", paths.len() - 50),
+                                })
+                                .text_sm()
+                                .text_color(t.outline);
+                            }
+                        };
+
+                        ui.scroll().w_fill().h(220).gap(4).children(|ui| {
+                            render_section(
+                                ui,
+                                lang.t("Mismatched files", "内容不一致文件"),
+                                &report.mismatched,
+                                t.danger,
+                            );
+                            render_section(
+                                ui,
+                                lang.t("Missing locally", "本地缺失文件"),
+                                &report.missing_local,
+                                HISTORY_COLOR,
+                            );
+                            render_section(
+                                ui,
+                                lang.t("Only on local", "仅本地存在文件"),
+                                &report.missing_remote,
+                                t.primary,
+                            );
+                        });
+                    }
+
+                    let busy = self.verifying_lib.is_some();
+                    ui.row()
+                        .w_fill()
+                        .justify_end()
+                        .gap(8)
+                        .pt(6)
+                        .children(|ui| {
+                            if !report.mismatched.is_empty()
+                                && ui
+                                    .button(match lang {
+                                        Lang::En => format!(
+                                            "Re-download Mismatched ({})",
+                                            report.mismatched.len()
+                                        ),
+                                        Lang::Zh => format!(
+                                            "重下云端不一致文件 ({})",
+                                            report.mismatched.len()
+                                        ),
+                                    })
+                                    .primary()
+                                    .disabled(busy)
+                                    .clicked()
+                            {
+                                redownload_target = Some(report.mismatched.clone());
+                                close_dialog = true;
+                            }
+                            if !report.missing_local.is_empty()
+                                && ui
+                                    .button(match lang {
+                                        Lang::En => format!(
+                                            "Download Missing ({})",
+                                            report.missing_local.len()
+                                        ),
+                                        Lang::Zh => format!(
+                                            "补下本地缺失文件 ({})",
+                                            report.missing_local.len()
+                                        ),
+                                    })
+                                    .outline()
+                                    .disabled(busy)
+                                    .clicked()
+                            {
+                                redownload_target = Some(report.missing_local.clone());
+                                close_dialog = true;
+                            }
+                            if ui.button(lang.t("Close", "关闭")).outline().clicked() {
+                                close_dialog = true;
+                            }
+                        });
+
+                    if close_dialog {
+                        ui.close_dialog(DLG_VERIFY);
+                    }
+                });
+            });
+
+        if let Some(paths) = redownload_target {
+            self.start_redownload_files(lib_id, paths);
+        }
     }
 }
 

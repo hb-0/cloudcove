@@ -201,6 +201,20 @@ impl TransferCounter {
             .saturating_add(extra)
     }
 
+    pub fn set_active_preview<S: AsRef<str>>(&self, direction: TransferDirection, paths: &[S]) {
+        let (files, total_files) = summarize_paths(paths);
+        let mut p = self.plan.lock().unwrap();
+        p.active = if total_files == 0 {
+            None
+        } else {
+            Some(ActiveTransfer {
+                direction,
+                files,
+                total_files,
+            })
+        };
+    }
+
     pub fn set_active_transfer<S: AsRef<str>>(&self, direction: TransferDirection, paths: &[S]) {
         let (files, total_files) = summarize_paths(paths);
         let mut p = self.plan.lock().unwrap();
@@ -549,7 +563,8 @@ impl ApiClient {
     }
 
     async fn read_metered_bytes(&self, resp: reqwest::Response) -> Result<Vec<u8>> {
-        let mut out = match resp.content_length() {
+        let expected_len = resp.content_length();
+        let mut out = match expected_len {
             Some(len) if len <= 64 * 1024 * 1024 => Vec::with_capacity(len as usize),
             _ => Vec::new(),
         };
@@ -564,7 +579,28 @@ impl ApiClient {
             }
             out.extend_from_slice(&bytes);
         }
+        if let Some(len) = expected_len
+            && out.len() as u64 != len
+        {
+            bail!(
+                "{} ({} != {})",
+                self.msg("Download length mismatch", "下载内容长度不一致"),
+                out.len(),
+                len
+            );
+        }
         Ok(out)
+    }
+
+    fn verify_object(&self, sha: &str, kind: Kind, bytes: &[u8]) -> Result<()> {
+        let actual = object_sha(kind, bytes);
+        if actual != sha {
+            bail!(
+                "{} (expected {sha}, got {actual})",
+                self.msg("Downloaded object checksum mismatch", "下载对象校验失败（SHA-256 不一致）")
+            );
+        }
+        Ok(())
     }
 
     fn is_zh(&self) -> bool {
@@ -843,6 +879,7 @@ impl ApiClient {
             .and_then(Kind::parse)
             .unwrap_or(Kind::Blob);
         let bytes = self.read_metered_bytes(resp).await?;
+        self.verify_object(sha, kind, &bytes)?;
         Ok((kind, bytes))
     }
 
@@ -878,7 +915,11 @@ impl ApiClient {
             return Err(Self::parse_error(resp).await);
         }
         let bytes = self.read_metered_bytes(resp).await?;
-        decode_batch(&bytes)
+        let objs = decode_batch(&bytes)?;
+        for (sha, kind, data) in &objs {
+            self.verify_object(sha, *kind, data)?;
+        }
+        Ok(objs)
     }
 
     pub async fn move_head(
@@ -1614,10 +1655,11 @@ mod tests {
             .unwrap()
             .with_transfer_counter(counter.clone());
 
-        api.put_object(&"a".repeat(64), Kind::Blob, payload.clone())
+        let sha = object_sha(Kind::Blob, &payload);
+        api.put_object(&sha, Kind::Blob, payload.clone())
             .await
             .unwrap();
-        let (kind, downloaded) = api.get_object(&"a".repeat(64)).await.unwrap();
+        let (kind, downloaded) = api.get_object(&sha).await.unwrap();
         assert_eq!(kind, Kind::Blob);
         assert_eq!(downloaded.len(), payload.len());
 
@@ -1705,5 +1747,44 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("下载超时"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn get_object_rejects_corrupted_sha() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_sha = object_sha(Kind::Blob, b"good data");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = b"bad! data";
+            let mut stream = reader.into_inner();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nCloudCove-Object: blob\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+
+        let api = ApiClient::new(&format!("http://{addr}"), Some("tok".into()))
+            .unwrap()
+            .with_language("zh-CN");
+        let err = api.get_object(&expected_sha).await.unwrap_err();
+        assert!(err.to_string().contains("SHA-256"), "unexpected error: {err}");
+        server.await.unwrap();
     }
 }

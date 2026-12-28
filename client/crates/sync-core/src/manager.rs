@@ -21,7 +21,7 @@ const FALLBACK_POLL_CONNECTED_SECS: u64 = 60;
 const FALLBACK_POLL_DISCONNECTED_SECS: u64 = 10;
 const SPEED_SAMPLE_MS: u64 = 500;
 const MAX_FOLLOWUP_PASSES: usize = 16;
-pub const SPEED_PERCENTILES: [u8; 7] = [50, 60, 70, 80, 90, 95, 99];
+pub const SPEED_PERCENTILES: [u8; 9] = [10, 20, 30, 40, 50, 60, 70, 80, 90];
 // ponytail: cap retained active speed samples at 4,096 (~34 min at 500ms); halve-fold pairs when full.
 const MAX_SPEED_SAMPLES: usize = 4096;
 
@@ -1077,8 +1077,9 @@ mod tests {
         let short = SpeedStatsCollector::new().finish(1024, 1024);
         assert_eq!(short.total_bytes, 2048);
         assert_eq!(short.sample_count, 1);
+        assert_eq!(short.percentile(10), Some(short.avg_bps));
         assert_eq!(short.percentile(50), Some(short.avg_bps));
-        assert_eq!(short.percentile(99), Some(short.avg_bps));
+        assert_eq!(short.percentile(90), Some(short.avg_bps));
 
         let mut c = SpeedStatsCollector::new();
         // Zero-traffic idle ticks are ignored so they do not pull P50 down to 0.
@@ -1090,12 +1091,15 @@ mod tests {
         let stats = c.finish(5000, 5000);
         assert_eq!(stats.sample_count, 100);
         assert_eq!(stats.max_bps, 10_000);
+        assert_eq!(stats.percentile(10), Some(1090));
+        assert_eq!(stats.percentile(20), Some(2080));
+        assert_eq!(stats.percentile(30), Some(3070));
+        assert_eq!(stats.percentile(40), Some(4060));
         assert_eq!(stats.percentile(50), Some(5050));
         assert_eq!(stats.percentile(60), Some(6040));
         assert_eq!(stats.percentile(70), Some(7030));
         assert_eq!(stats.percentile(80), Some(8020));
         assert_eq!(stats.percentile(90), Some(9010));
-        assert_eq!(stats.percentile(95), Some(9505));
-        assert_eq!(stats.percentile(99), Some(9901));
+        assert_eq!(stats.percentile(95), None);
     }
 }
