@@ -43,6 +43,7 @@ export default defineConfig({
                 TEST_MIGRATIONS: await readD1Migrations("./migrations"),
                 S3_ENDPOINT: "https://s3.example.test",
                 S3_BUCKET: "cloudcove-test",
+                S3_PREFIX: "cloudcove/",
                 S3_REGION: "us-west-004",
                 S3_ACCESS_KEY_ID: "test-ak",
                 S3_SECRET_ACCESS_KEY: "test-sk",

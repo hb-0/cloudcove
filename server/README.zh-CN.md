@@ -75,6 +75,7 @@ Wrangler 4 首次部署时会自动创建所需的 D1 数据库与 R2 存储桶�
 
   # 可选（通常 B2 / Oracle / MinIO 需按实际区域设置 S3_REGION）
   npx wrangler secret put S3_REGION -c wrangler.s3.jsonc            # 默认 auto；B2 如 us-west-004，Oracle 如 ap-tokyo-1
+  # S3_PREFIX 为必填项，在 wrangler.s3.jsonc 的 vars 中默认设为 cloudcove/（对象将保存在 <prefix>u/<user_id>/o/<sha>）
   # S3_FORCE_PATH_STYLE 默认 true（path-style）；若服务商仅支持 virtual-hosted-style，请设为 false
 
   npm run deploy:s3
@@ -117,7 +118,7 @@ docker run -d --name cloudcove --restart unless-stopped \
 
 ### S3 混合模式（小硬盘 VPS 推荐）
 
-`workerd` 支持通过 `wrangler.jsonc` 的 `"vars"` 或 `--env-file` 注入变量。如需将大文件存入 Backblaze B2 / Oracle / R2 / MinIO 等外部 S3 存储，只需准备一份 `wrangler.jsonc`（从 [wrangler.workerd.jsonc](wrangler.workerd.jsonc) 复制，删掉 `r2_buckets` 并在 `vars` 中填入 `S3_ENDPOINT`、`S3_BUCKET`、`S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY` 及可选的 `S3_REGION` / `S3_FORCE_PATH_STYLE`）并覆盖挂载即可：
+`workerd` 支持通过 `wrangler.jsonc` 的 `"vars"` 或 `--env-file` 注入变量。如需将大文件存入 Backblaze B2 / Oracle / R2 / MinIO 等外部 S3 存储，只需准备一份 `wrangler.jsonc`（从 [wrangler.workerd.jsonc](wrangler.workerd.jsonc) 复制，删掉 `r2_buckets` 并在 `vars` 中填入 `S3_ENDPOINT`、`S3_BUCKET`、`S3_PREFIX`（必填，默认 `cloudcove/`）、`S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY` 及可选的 `S3_REGION` / `S3_FORCE_PATH_STYLE`）并覆盖挂载即可：
 
 ```bash
 docker run -d --name cloudcove --restart unless-stopped \

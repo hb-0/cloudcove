@@ -749,6 +749,8 @@ const I18N = {
     bkName: "Display Name",
     bkEndpoint: "Endpoint URL",
     bkBucket: "Bucket",
+    bkPrefix: "Prefix (required)",
+    bkPrefixRequired: "S3 prefix is required (e.g. cloudcove/)",
     bkRegion: "Region",
     bkAk: "Access Key ID",
     bkSk: "Secret Access Key (leave blank when updating to keep existing)",
@@ -903,6 +905,8 @@ const I18N = {
     bkName: "显示名称",
     bkEndpoint: "Endpoint 地址",
     bkBucket: "Bucket 名称",
+    bkPrefix: "存储前缀（必填）",
+    bkPrefixRequired: "存储前缀（Prefix）为必填项，例如 cloudcove/",
     bkRegion: "Region",
     bkAk: "Access Key ID",
     bkSk: "Secret Access Key（更新时留空则保留原密钥）",
@@ -1357,7 +1361,7 @@ function stopBkPoll() {
 
 function openBackendModal() {
   let latest = null;
-  let draft = { name: "", endpoint: "", bucket: "", region: "auto", access_key_id: "", secret_access_key: "", force_path_style: true };
+  let draft = { name: "", endpoint: "", bucket: "", prefix: "cloudcove/", region: "auto", access_key_id: "", secret_access_key: "", force_path_style: true };
   let includeUnmigrated = {};
   let loading = true;
 
@@ -1404,8 +1408,9 @@ function openBackendModal() {
       const left = document.createElement("div");
       const title = document.createElement("div"); title.style.fontWeight = "600";
       title.textContent = bk.label + " ";
+      const prof = profilesById.get(bk.id);
       const idSpan = document.createElement("span"); idSpan.className = "mono muted"; idSpan.style.fontSize = "11.5px";
-      idSpan.textContent = "(" + bk.id + ")";
+      idSpan.textContent = "(" + bk.id + (prof && prof.prefix ? " · " + prof.prefix : "") + ")";
       title.append(idSpan);
       if (bk.active) {
         const tag = document.createElement("span"); tag.className = "badge"; tag.style.marginLeft = "6px"; tag.textContent = t("bkActive");
@@ -1485,7 +1490,6 @@ function openBackendModal() {
         card.append(left, right);
       }
 
-      const prof = profilesById.get(bk.id);
       if (prof && !prof.from_env && !bk.active) {
         const btnDelProf = document.createElement("button"); btnDelProf.className = "xs ghost"; btnDelProf.textContent = t("bkDeleteProfile");
         btnDelProf.onclick = async () => {
@@ -1543,7 +1547,7 @@ function openBackendModal() {
     const formSec = document.createElement("div"); formSec.className = "bk-section";
     const fh = document.createElement("h4"); fh.textContent = t("bkAddS3Title");
     const form = document.createElement("div"); form.className = "bk-form";
-    const mkInput = (labelKey, field, type, cls) => {
+    const mkInput = (labelKey, field, type, cls, opts) => {
       const wrap = document.createElement("div"); if (cls) wrap.className = cls;
       const lb = document.createElement("label"); lb.textContent = t(labelKey);
       const inp = document.createElement("input");
@@ -1552,6 +1556,8 @@ function openBackendModal() {
       inp.autocomplete = type === "password" ? "new-password" : "off";
       inp.setAttribute("data-1p-ignore", "");
       inp.setAttribute("data-lpignore", "true");
+      if (opts && opts.placeholder) inp.placeholder = opts.placeholder;
+      if (opts && opts.required) inp.required = true;
       inp.value = draft[field] || "";
       inp.oninput = () => { draft[field] = inp.value; };
       wrap.append(lb, inp);
@@ -1562,8 +1568,9 @@ function openBackendModal() {
       mkInput("bkRegion", "region", "text"),
       mkInput("bkEndpoint", "endpoint", "text", "full"),
       mkInput("bkBucket", "bucket", "text"),
+      mkInput("bkPrefix", "prefix", "text", "", { placeholder: "cloudcove/", required: true }),
       mkInput("bkAk", "access_key_id", "text"),
-      mkInput("bkSk", "secret_access_key", "password", "full"),
+      mkInput("bkSk", "secret_access_key", "password"),
     );
     const psWrap = document.createElement("label"); psWrap.className = "bk-check full";
     const psChk = document.createElement("input"); psChk.type = "checkbox"; psChk.checked = draft.force_path_style !== false;
@@ -1574,6 +1581,7 @@ function openBackendModal() {
     const formBtns = document.createElement("div"); formBtns.className = "bk-actions full"; formBtns.style.marginTop = "4px";
     const btnTest = document.createElement("button"); btnTest.className = "sm"; btnTest.textContent = t("bkTest");
     btnTest.onclick = async () => {
+      if (!String(draft.prefix || "").trim()) { toast(t("bkPrefixRequired")); return; }
       btnTest.disabled = true;
       try {
         const res = await api("/v1/admin/storage/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(draft) });
@@ -1582,10 +1590,11 @@ function openBackendModal() {
     };
     const btnSave = document.createElement("button"); btnSave.className = "sm primary"; btnSave.textContent = t("bkSave");
     btnSave.onclick = async () => {
+      if (!String(draft.prefix || "").trim()) { toast(t("bkPrefixRequired")); return; }
       btnSave.disabled = true;
       try {
         await api("/v1/admin/storage/profiles", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(draft) });
-        draft = { name: "", endpoint: "", bucket: "", region: "auto", access_key_id: "", secret_access_key: "", force_path_style: true };
+        draft = { name: "", endpoint: "", bucket: "", prefix: "cloudcove/", region: "auto", access_key_id: "", secret_access_key: "", force_path_style: true };
         toast(t("bkSaved"));
         await loadData();
       } catch (err) { toast(err.message); } finally { btnSave.disabled = false; }

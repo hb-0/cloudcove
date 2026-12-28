@@ -2,6 +2,7 @@
 // 适用于未开通 Cloudflare R2、希望将大文件存入任意 S3 兼容存储的部署场景。
 // 请通过 Cloudflare Dashboard 或 `wrangler secret put` 配置：
 //   S3_ENDPOINT、S3_BUCKET、S3_ACCESS_KEY_ID、S3_SECRET_ACCESS_KEY
+// 必填（有默认值）：S3_PREFIX（默认 cloudcove/，在下方 vars 中配置）
 // 可选：S3_REGION（默认 auto）、S3_FORCE_PATH_STYLE（默认 true）
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
@@ -16,7 +17,8 @@
   "triggers": { "crons": ["23 * * * *"] },
   "vars": {
     "SIGNUP": "closed",
-    "DEFAULT_QUOTA_BYTES": "9663676416"
+    "DEFAULT_QUOTA_BYTES": "9663676416",
+    "S3_PREFIX": "cloudcove/"
   },
   "d1_databases": [
     {

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { s3Bucket } from "../src/s3";
+import { normalizeS3Prefix, s3Bucket, signS3HeadersForTest } from "../src/s3";
 import type { Env } from "../src/env";
 import { basicAuth, call, createLib, registerAndLogin } from "./helpers";
 
@@ -151,6 +151,7 @@ describe("S3-compatible object storage mode (no R2 bucket bound)", () => {
     expect((await call(u.token, "PUT", `/v1/libraries/${lib.id}/fs/file?path=one.bin`, payload1)).status).toBe(201);
     expect((await call(u.token, "PUT", `/v1/libraries/${lib.id}/fs/file?path=two.bin`, payload2)).status).toBe(201);
     expect(store.size).toBe(2);
+    expect([...store.keys()].every((k) => k.startsWith("cloudcove/u/"))).toBe(true);
 
     // Verify full download via WebDAV
     const auth = basicAuth("s3_user", "s3pass123");
@@ -179,10 +180,18 @@ describe("S3-compatible object storage mode (no R2 bucket bound)", () => {
     expect(log.some((r) => r.method === "POST" && r.url.includes("?delete=") && Boolean(r.md5))).toBe(true);
   });
 
-  it("handles 404, head, single delete, empty range, and virtual-hosted-style URLs", async () => {
+  it("handles 404, head, single delete, empty range, prefix normalization, and virtual-hosted-style URLs", async () => {
+    expect(() => normalizeS3Prefix("")).toThrow();
+    expect(() => normalizeS3Prefix("   ")).toThrow();
+    expect(() => normalizeS3Prefix("///")).toThrow();
+    expect(() => normalizeS3Prefix("../bad")).toThrow();
+    expect(normalizeS3Prefix("cloudcove")).toBe("cloudcove/");
+    expect(normalizeS3Prefix("/app/data///")).toBe("app/data/");
+
     const env = {
       S3_ENDPOINT: S3_ORIGIN,
       S3_BUCKET: BUCKET,
+      S3_PREFIX: "/custom/prefix",
       S3_REGION: "us-west-004",
       S3_ACCESS_KEY_ID: "test-ak",
       S3_SECRET_ACCESS_KEY: "test-sk",
@@ -194,7 +203,9 @@ describe("S3-compatible object storage mode (no R2 bucket bound)", () => {
     expect(await bucket.head("missing/key")).toBeNull();
 
     await bucket.put("u/1/o/a b&c", new TextEncoder().encode("hello s3"));
-    expect(log.some((r) => r.url.startsWith(`https://${BUCKET}.s3.example.test/u/1/o/a%20b%26c`))).toBe(true);
+    expect(log.some((r) => r.url.startsWith(`https://${BUCKET}.s3.example.test/custom/prefix/u/1/o/a%20b%26c`))).toBe(
+      true,
+    );
 
     const head = await bucket.head("u/1/o/a b&c");
     expect(head?.size).toBe(8);
@@ -215,31 +226,23 @@ describe("S3-compatible object storage mode (no R2 bucket bound)", () => {
   it("matches the official AWS SigV4 GET Object with Range test vector byte-for-byte", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2013-05-24T00:00:00.000Z"));
-    let capturedAuth = "";
-    let capturedUrl = "";
-    spy.mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
-      capturedUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      capturedAuth = new Headers(init?.headers).get("Authorization") ?? "";
-      return new Response("0123456789", {
-        status: 206,
-        headers: { "Content-Length": "10", "Content-Range": "bytes 0-9/10" },
-      });
-    });
 
     try {
-      const bucket = s3Bucket({
-        S3_ENDPOINT: "https://s3.amazonaws.com",
-        S3_BUCKET: "examplebucket",
-        S3_REGION: "us-east-1",
-        S3_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
-        S3_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        S3_FORCE_PATH_STYLE: "false",
-      } as unknown as Env);
-
-      const res = await bucket.get("test.txt", { range: { offset: 0, length: 10 } });
-      expect(await res!.text()).toBe("0123456789");
-      expect(capturedUrl).toBe("https://examplebucket.s3.amazonaws.com/test.txt");
-      expect(capturedAuth).toBe(
+      const { url, headers } = signS3HeadersForTest(
+        {
+          endpoint: "https://s3.amazonaws.com",
+          bucket: "examplebucket",
+          region: "us-east-1",
+          access_key_id: "AKIAIOSFODNN7EXAMPLE",
+          secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          force_path_style: false,
+        },
+        "GET",
+        "test.txt",
+        { Range: "bytes=0-9" },
+      );
+      expect(url).toBe("https://examplebucket.s3.amazonaws.com/test.txt");
+      expect(headers.get("Authorization")).toBe(
         "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
       );
     } finally {

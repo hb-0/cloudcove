@@ -1,7 +1,7 @@
 // Idempotent D1 schema bootstrap executed once per isolate on first request.
 // Keeps self-hosted `cloudflare/workerd` containers and Wrangler deploys that skip
 // `wrangler d1 migrations apply` working out of the box.
-// Keep statements in sync with `server/migrations/0001_init.sql`.
+// Keep statements in sync with `server/migrations/*.sql`.
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -56,6 +56,7 @@ const SCHEMA_STATEMENTS = [
     name TEXT NOT NULL DEFAULT '',
     endpoint TEXT NOT NULL,
     bucket TEXT NOT NULL,
+    prefix TEXT NOT NULL DEFAULT 'cloudcove/',
     region TEXT NOT NULL DEFAULT 'auto',
     access_key_id TEXT NOT NULL,
     secret_access_key TEXT NOT NULL,
@@ -103,6 +104,16 @@ export function ensureSchema(db: D1Database): Promise<void> {
   if (!schemaReady) {
     schemaReady = db
       .batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)))
+      .then(async () => {
+        const cols = (
+          await db.prepare("PRAGMA table_info(storage_profiles)").all<{ name: string }>()
+        ).results;
+        if (!cols.some((c) => c.name === "prefix")) {
+          await db
+            .prepare("ALTER TABLE storage_profiles ADD COLUMN prefix TEXT NOT NULL DEFAULT 'cloudcove/'")
+            .run();
+        }
+      })
       .then(() => undefined)
       .catch((err) => {
         schemaReady = null;

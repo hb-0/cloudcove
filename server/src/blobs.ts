@@ -5,7 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
-import { envS3Profile, isS3Bucket, s3BucketFromConfig, type S3Profile } from "./s3";
+import { DEFAULT_S3_PREFIX, envS3Profile, isS3Bucket, normalizeS3Prefix, s3BucketFromConfig, type S3Profile } from "./s3";
 
 export const PIECE = 1024 * 1024;
 const CALL = 8 * 1024 * 1024;
@@ -285,12 +285,13 @@ export async function loadStorageState(env: Env, opts?: { force?: boolean }): Pr
   }>();
   const rows = (
     await env.DB.prepare(
-      "SELECT id, name, endpoint, bucket, region, access_key_id, secret_access_key, force_path_style FROM storage_profiles ORDER BY created_at, id",
+      "SELECT id, name, endpoint, bucket, prefix, region, access_key_id, secret_access_key, force_path_style FROM storage_profiles ORDER BY created_at, id",
     ).all<{
       id: string;
       name: string;
       endpoint: string;
       bucket: string;
+      prefix: string;
       region: string;
       access_key_id: string;
       secret_access_key: string;
@@ -305,6 +306,7 @@ export async function loadStorageState(env: Env, opts?: { force?: boolean }): Pr
       name: r.name,
       endpoint: r.endpoint,
       bucket: r.bucket,
+      prefix: normalizeS3Prefix(r.prefix || DEFAULT_S3_PREFIX),
       region: r.region,
       access_key_id: r.access_key_id,
       secret_access_key: r.secret_access_key,

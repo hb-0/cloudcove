@@ -76,6 +76,7 @@ Wrangler 4 automatically provisions the required D1 database and R2 bucket on fi
 
   # Optional (set S3_REGION for providers like B2 / Oracle / MinIO)
   npx wrangler secret put S3_REGION -c wrangler.s3.jsonc            # defaults to auto; e.g. us-west-004 or ap-tokyo-1
+  # S3_PREFIX is required and defaults to cloudcove/ in wrangler.s3.jsonc vars (all objects live under <prefix>u/<user_id>/o/<sha>)
   # S3_FORCE_PATH_STYLE defaults to true (path-style); set to false for virtual-hosted-style endpoints
 
   npm run deploy:s3
@@ -118,7 +119,7 @@ docker run -d --name cloudcove --restart unless-stopped \
 
 ### S3 Hybrid Mode (Recommended for Small-Disk VPS)
 
-`workerd` reads env vars from `"vars"` in `wrangler.jsonc` (or via `--env-file`). To store large blobs in Backblaze B2, Oracle OCI, R2, or MinIO, copy [wrangler.workerd.jsonc](wrangler.workerd.jsonc), remove `r2_buckets`, add `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (plus optional `S3_REGION` / `S3_FORCE_PATH_STYLE`) under `vars`, and mount it:
+`workerd` reads env vars from `"vars"` in `wrangler.jsonc` (or via `--env-file`). To store large blobs in Backblaze B2, Oracle OCI, R2, or MinIO, copy [wrangler.workerd.jsonc](wrangler.workerd.jsonc), remove `r2_buckets`, add `S3_ENDPOINT`, `S3_BUCKET`, `S3_PREFIX` (required, defaults to `cloudcove/`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (plus optional `S3_REGION` / `S3_FORCE_PATH_STYLE`) under `vars`, and mount it:
 
 ```bash
 docker run -d --name cloudcove --restart unless-stopped \

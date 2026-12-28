@@ -7,12 +7,14 @@ import type { Env } from "./env";
 
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const DELETE_BATCH_LIMIT = 500;
+export const DEFAULT_S3_PREFIX = "cloudcove/";
 
 export interface S3Profile {
   id: string;
   name: string;
   endpoint: string;
   bucket: string;
+  prefix: string;
   region: string;
   access_key_id: string;
   secret_access_key: string;
@@ -21,13 +23,14 @@ export interface S3Profile {
 
 export type S3ConfigInput = Pick<
   S3Profile,
-  "endpoint" | "bucket" | "region" | "access_key_id" | "secret_access_key" | "force_path_style"
+  "endpoint" | "bucket" | "prefix" | "region" | "access_key_id" | "secret_access_key" | "force_path_style"
 >;
 
 interface S3Config {
   endpoint: URL;
   basePath: string;
   bucket: string;
+  prefix: string;
   region: string;
   accessKeyId: string;
   secretAccessKey: string;
@@ -46,8 +49,20 @@ export function normalizeS3Endpoint(raw: string): string {
   return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
 }
 
-export function s3ProfileId(endpoint: string, bucket: string): string {
-  const norm = `${normalizeS3Endpoint(endpoint)}|${bucket.trim()}`;
+export function normalizeS3Prefix(raw: string): string {
+  const trimmed = raw.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed) {
+    throw new Error("S3 prefix is required");
+  }
+  const parts = trimmed.split("/").filter(Boolean);
+  if (!parts.length || parts.some((p) => p === "." || p === "..")) {
+    throw new Error("S3 prefix must be a valid relative path");
+  }
+  return `${parts.join("/")}/`;
+}
+
+export function s3ProfileId(endpoint: string, bucket: string, prefix: string): string {
+  const norm = `${normalizeS3Endpoint(endpoint)}|${bucket.trim()}|${normalizeS3Prefix(prefix)}`;
   return `s3:${createHash("sha256").update(norm).digest("hex").slice(0, 12)}`;
 }
 
@@ -64,11 +79,13 @@ export function envS3Profile(env: Env): S3Profile | null {
   if (!hasS3Config(env)) return null;
   const endpoint = normalizeS3Endpoint(env.S3_ENDPOINT!);
   const bucket = env.S3_BUCKET!.trim();
+  const prefix = normalizeS3Prefix(env.S3_PREFIX ?? DEFAULT_S3_PREFIX);
   return {
-    id: s3ProfileId(endpoint, bucket),
+    id: s3ProfileId(endpoint, bucket, prefix),
     name: `${bucket} (env)`,
     endpoint,
     bucket,
+    prefix,
     region: env.S3_REGION?.trim() || "auto",
     access_key_id: env.S3_ACCESS_KEY_ID!.trim(),
     secret_access_key: env.S3_SECRET_ACCESS_KEY!.trim(),
@@ -87,6 +104,7 @@ function parseS3Config(input: S3ConfigInput): S3Config {
     endpoint,
     basePath,
     bucket: input.bucket.trim(),
+    prefix: normalizeS3Prefix(input.prefix),
     region: input.region?.trim() || "auto",
     accessKeyId: input.access_key_id.trim(),
     secretAccessKey: input.secret_access_key.trim(),
@@ -209,8 +227,35 @@ export function s3Bucket(env: Env): R2Bucket {
   return s3BucketFromConfig(p);
 }
 
+export function signS3HeadersForTest(
+  input: Omit<S3ConfigInput, "prefix">,
+  method: string,
+  key: string,
+  extraHeaders: Record<string, string> = {},
+): { url: string; headers: Headers } {
+  const raw = normalizeS3Endpoint(input.endpoint);
+  const endpoint = new URL(raw);
+  const basePath = endpoint.pathname.replace(/\/+$/, "");
+  endpoint.pathname = "/";
+  endpoint.search = "";
+  endpoint.hash = "";
+  const cfg: S3Config = {
+    endpoint,
+    basePath,
+    bucket: input.bucket.trim(),
+    prefix: "",
+    region: input.region?.trim() || "auto",
+    accessKeyId: input.access_key_id.trim(),
+    secretAccessKey: input.secret_access_key.trim(),
+    forcePathStyle: input.force_path_style !== false,
+  };
+  const url = buildUrl(cfg, key);
+  return { url: url.toString(), headers: signHeaders(cfg, method, url, EMPTY_SHA256, extraHeaders) };
+}
+
 export function s3BucketFromConfig(input: S3ConfigInput): R2Bucket {
   const cfg = parseS3Config(input);
+  const fullKey = (key: string) => `${cfg.prefix}${key.replace(/^\/+/, "")}`;
 
   const send = (method: string, url: URL, body?: Uint8Array, extraHeaders?: Record<string, string>) => {
     const payloadHash = body ? sha256Hex(body) : EMPTY_SHA256;
@@ -225,10 +270,10 @@ export function s3BucketFromConfig(input: S3ConfigInput): R2Bucket {
   const bucket = {
     async put(key: string, value: unknown) {
       const b = await bytesOf(value);
-      const res = await send("PUT", buildUrl(cfg, key), b, {
+      const res = await send("PUT", buildUrl(cfg, fullKey(key)), b, {
         "Content-Type": "application/octet-stream",
       });
-      if (!res.ok) throw await responseError("PUT", key, res);
+      if (!res.ok) throw await responseError("PUT", fullKey(key), res);
       const httpEtag = res.headers.get("ETag") ?? "";
       return { key, size: b.length, etag: httpEtag.replaceAll('"', ""), httpEtag } as any;
     },
@@ -254,9 +299,9 @@ export function s3BucketFromConfig(input: S3ConfigInput): R2Bucket {
         }
         extra.Range = range.length !== undefined ? `bytes=${offset}-${offset + range.length - 1}` : `bytes=${offset}-`;
       }
-      const res = await send("GET", buildUrl(cfg, key), undefined, extra);
+      const res = await send("GET", buildUrl(cfg, fullKey(key)), undefined, extra);
       if (res.status === 404) return null;
-      if (!res.ok) throw await responseError("GET", key, res);
+      if (!res.ok) throw await responseError("GET", fullKey(key), res);
       const httpEtag = res.headers.get("ETag") ?? "";
       const lastMod = res.headers.get("Last-Modified");
       return {
@@ -272,9 +317,9 @@ export function s3BucketFromConfig(input: S3ConfigInput): R2Bucket {
     },
 
     async head(key: string) {
-      const res = await send("HEAD", buildUrl(cfg, key));
+      const res = await send("HEAD", buildUrl(cfg, fullKey(key)));
       if (res.status === 404) return null;
-      if (!res.ok) throw await responseError("HEAD", key, res);
+      if (!res.ok) throw await responseError("HEAD", fullKey(key), res);
       const httpEtag = res.headers.get("ETag") ?? "";
       const lastMod = res.headers.get("Last-Modified");
       return {
@@ -290,8 +335,8 @@ export function s3BucketFromConfig(input: S3ConfigInput): R2Bucket {
       const list = (Array.isArray(keys) ? keys : [keys]).filter(Boolean);
       if (!list.length) return;
       if (list.length === 1) {
-        const res = await send("DELETE", buildUrl(cfg, list[0]));
-        if (!res.ok && res.status !== 404) throw await responseError("DELETE", list[0], res);
+        const res = await send("DELETE", buildUrl(cfg, fullKey(list[0])));
+        if (!res.ok && res.status !== 404) throw await responseError("DELETE", fullKey(list[0]), res);
         return;
       }
       // ponytail: use S3 multi-object delete (POST ?delete) to stay within Cloudflare Free's 50 subrequest limit.
@@ -299,7 +344,7 @@ export function s3BucketFromConfig(input: S3ConfigInput): R2Bucket {
       for (let i = 0; i < list.length; i += DELETE_BATCH_LIMIT) {
         const part = list.slice(i, i + DELETE_BATCH_LIMIT);
         const xml = `<?xml version="1.0" encoding="UTF-8"?><Delete><Quiet>true</Quiet>${part
-          .map((k) => `<Object><Key>${escapeXml(k)}</Key></Object>`)
+          .map((k) => `<Object><Key>${escapeXml(fullKey(k))}</Key></Object>`)
           .join("")}</Delete>`;
         const body = new TextEncoder().encode(xml);
         const md5 = createHash("md5").update(body).digest("base64");

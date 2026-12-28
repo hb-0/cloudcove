@@ -16,13 +16,14 @@ import {
 import type { Env } from "./env";
 import { fail, json, newId, now, readJson } from "./http";
 import { accountStub } from "./ops";
-import { normalizeS3Endpoint, s3BucketFromConfig, s3ProfileId } from "./s3";
+import { normalizeS3Endpoint, normalizeS3Prefix, s3BucketFromConfig, s3ProfileId } from "./s3";
 
 interface MaskedProfile {
   id: string;
   name: string;
   endpoint: string;
   bucket: string;
+  prefix: string;
   region: string;
   access_key_id: string;
   has_secret: boolean;
@@ -107,6 +108,7 @@ export async function handleAdminStorageGet(env: Env): Promise<Response> {
     name: p.name,
     endpoint: p.endpoint,
     bucket: p.bucket,
+    prefix: p.prefix,
     region: p.region,
     access_key_id: p.access_key_id,
     has_secret: Boolean(p.secret_access_key),
@@ -132,6 +134,7 @@ interface ProfileBody {
   name?: string;
   endpoint?: string;
   bucket?: string;
+  prefix?: string;
   region?: string;
   access_key_id?: string;
   secret_access_key?: string;
@@ -144,6 +147,7 @@ function parseProfileInput(body: ProfileBody): {
   name: string;
   endpoint: string;
   bucket: string;
+  prefix: string;
   region: string;
   access_key_id: string;
   secret_access_key: string;
@@ -156,18 +160,25 @@ function parseProfileInput(body: ProfileBody): {
     fail("bad_request", "S3 Endpoint 必须是合法的 http/https 地址");
   }
   const bucket = (body.bucket ?? "").trim();
+  let prefix: string;
+  try {
+    prefix = normalizeS3Prefix(body.prefix ?? "");
+  } catch {
+    fail("bad_request", "对象前缀（Prefix）为必填项，且必须是合法的相对路径，例如 cloudcove/");
+  }
   const access_key_id = (body.access_key_id ?? "").trim();
   const region = (body.region ?? "").trim() || "auto";
   const force_path_style = body.force_path_style !== false;
   if (!bucket) fail("bad_request", "Bucket 名称不能为空");
   if (!access_key_id) fail("bad_request", "Access Key ID 不能为空");
   const name = (body.name ?? "").trim() || bucket;
-  const id = s3ProfileId(endpoint, bucket);
+  const id = s3ProfileId(endpoint, bucket, prefix);
   return {
     id,
     name,
     endpoint,
     bucket,
+    prefix,
     region,
     access_key_id,
     secret_access_key: (body.secret_access_key ?? "").trim(),
@@ -189,6 +200,7 @@ export async function handleAdminStorageSaveProfile(env: Env, req: Request): Pro
         s3BucketFromConfig({
           endpoint: p.endpoint,
           bucket: p.bucket,
+          prefix: p.prefix,
           region: p.region,
           access_key_id: p.access_key_id,
           secret_access_key: secret,
@@ -202,19 +214,20 @@ export async function handleAdminStorageSaveProfile(env: Env, req: Request): Pro
 
   const t = now();
   await env.DB.prepare(
-    `INSERT INTO storage_profiles (id, name, endpoint, bucket, region, access_key_id, secret_access_key, force_path_style, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO storage_profiles (id, name, endpoint, bucket, prefix, region, access_key_id, secret_access_key, force_path_style, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        name = excluded.name,
        endpoint = excluded.endpoint,
        bucket = excluded.bucket,
+       prefix = excluded.prefix,
        region = excluded.region,
        access_key_id = excluded.access_key_id,
        secret_access_key = excluded.secret_access_key,
        force_path_style = excluded.force_path_style,
        updated_at = excluded.updated_at`,
   )
-    .bind(p.id, p.name, p.endpoint, p.bucket, p.region, p.access_key_id, secret, p.force_path_style ? 1 : 0, t, t)
+    .bind(p.id, p.name, p.endpoint, p.bucket, p.prefix, p.region, p.access_key_id, secret, p.force_path_style ? 1 : 0, t, t)
     .run();
 
   invalidateStorageCache();
@@ -225,6 +238,7 @@ export async function handleAdminStorageSaveProfile(env: Env, req: Request): Pro
       name: p.name,
       endpoint: p.endpoint,
       bucket: p.bucket,
+      prefix: p.prefix,
       region: p.region,
       access_key_id: p.access_key_id,
       has_secret: true,
@@ -268,6 +282,7 @@ export async function handleAdminStorageTest(env: Env, req: Request): Promise<Re
     bucket = s3BucketFromConfig({
       endpoint: p.endpoint,
       bucket: p.bucket,
+      prefix: p.prefix,
       region: p.region,
       access_key_id: p.access_key_id,
       secret_access_key: secret,

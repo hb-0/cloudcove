@@ -91,11 +91,25 @@ describe("Dynamic storage backend switching, manual migration, and purge", () =>
     const rawR2 = e.OBJECTS;
     expect(await rawR2.head(blobKey(admin.user.id, r2Sha))).not.toBeNull();
 
+    // Missing/blank prefix must be rejected (required field)
+    const badPrefixRes = await call(admin.token, "POST", "/v1/admin/storage/profiles", {
+      name: "My S3",
+      endpoint: S3_ORIGIN,
+      bucket: BUCKET,
+      prefix: "   ",
+      region: "auto",
+      access_key_id: "ak",
+      secret_access_key: "sk",
+      force_path_style: true,
+    });
+    expect(badPrefixRes.status).toBe(400);
+
     // Save S3 profile (with connectivity probe)
     const saveRes = await call(admin.token, "POST", "/v1/admin/storage/profiles", {
       name: "My S3",
       endpoint: S3_ORIGIN,
       bucket: BUCKET,
+      prefix: "cloudcove",
       region: "auto",
       access_key_id: "ak",
       secret_access_key: "sk",
@@ -103,12 +117,15 @@ describe("Dynamic storage backend switching, manual migration, and purge", () =>
       test: true,
     });
     expect(saveRes.status).toBe(200);
-    const s3Id = ((await saveRes.json()) as { profile: { id: string } }).profile.id;
+    const savedProfile = ((await saveRes.json()) as { profile: { id: string; prefix: string } }).profile;
+    const s3Id = savedProfile.id;
     expect(s3Id.startsWith("s3:")).toBe(true);
+    expect(savedProfile.prefix).toBe("cloudcove/");
     // Secret must never be echoed back
     const info1 = (await (await call(admin.token, "GET", "/v1/admin/storage")).json()) as any;
     expect(info1.profiles[0].secret_access_key).toBeUndefined();
     expect(info1.profiles[0].has_secret).toBe(true);
+    expect(info1.profiles[0].prefix).toBe("cloudcove/");
     expect(info1.backends.find((b: any) => b.id === "r2").primary_count).toBe(1);
 
     // Switch immediately R2 -> S3 (no migration triggered)
@@ -126,7 +143,7 @@ describe("Dynamic storage backend switching, manual migration, and purge", () =>
     const upS3 = await call(admin.token, "PUT", `/v1/libraries/${lib.id}/fs/file?path=s3.bin`, bigS3);
     expect(upS3.status).toBe(201);
     const s3Sha = ((await upS3.json()) as { sha: string }).sha;
-    expect(s3Store.has(blobKey(admin.user.id, s3Sha))).toBe(true);
+    expect(s3Store.has(`cloudcove/${blobKey(admin.user.id, s3Sha)}`)).toBe(true);
 
     // Switch back S3 -> R2: old R2 file is immediately readable again
     const sw2 = await call(admin.token, "POST", "/v1/admin/storage/switch", { backend_id: "r2" });
@@ -148,7 +165,7 @@ describe("Dynamic storage backend switching, manual migration, and purge", () =>
     const readMigrated = await call(admin.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=r2.bin`);
     expect(readMigrated.status).toBe(200);
     expect(new Uint8Array(await readMigrated.arrayBuffer())).toEqual(bigR2);
-    expect(s3Store.has(blobKey(admin.user.id, r2Sha))).toBe(true);
+    expect(s3Store.has(`cloudcove/${blobKey(admin.user.id, r2Sha)}`)).toBe(true);
     expect(await rawR2.head(blobKey(admin.user.id, r2Sha))).not.toBeNull();
 
     const info2 = (await (await call(admin.token, "GET", "/v1/admin/storage")).json()) as any;

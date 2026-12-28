@@ -12,6 +12,8 @@ export interface Env {
   /** Optional S3-compatible object storage (Backblaze B2, Oracle OCI, MinIO, AWS S3, etc.) used when R2 is not bound. */
   S3_ENDPOINT?: string;
   S3_BUCKET?: string;
+  /** Required S3 object key prefix (defaults to `cloudcove/`). */
+  S3_PREFIX?: string;
   S3_ACCESS_KEY_ID?: string;
   S3_SECRET_ACCESS_KEY?: string;
   /** S3 signing region (defaults to `auto`). */
