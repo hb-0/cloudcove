@@ -8,7 +8,7 @@ A lightweight, self-hosted serverless cloud drive and file sync platform powered
 
 ## Highlights
 
-- **Serverless Backend**: Runs on Cloudflare Workers + R2 (or Durable Objects fallback) + Durable Objects (SQLite) + D1 — zero servers to maintain.
+- **Serverless or Self-Hosted**: Deploy to Cloudflare Workers (R2 / external S3-compatible storage / DO Blobs fallback) + Durable Objects (SQLite) + D1, or self-host in one command with our pre-bundled `cloudflare/workerd` Docker image (auto-initializes schema on first boot).
 - **Unified Access**: Built-in zero-build Web Drive UI (`/`), RFC 4918 WebDAV (`/dav` for macOS Finder / Windows / rclone), and content-addressed incremental sync API with WebSocket live push (`/v1/*`).
 - **Native Desktop Sync Client**: Built with Rust + CPUI 0.4 for **macOS** and **Windows** (no Electron, pure CPU rendering) — download prebuilt binaries from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
 - **Safe & Deduplicated Sync**: Content-addressed deduplication, automatic 8 MiB chunking for files >32 MiB, three-way merge with conflict-copy protection (never silently overwrites local edits), and full snapshot/file version history.
@@ -18,12 +18,22 @@ A lightweight, self-hosted serverless cloud drive and file sync platform powered
 - [server/](server/README.md): Self-contained Cloudflare Workers server (including `server/shared/` protocol constants and cross-language test vectors).
 - [client/](client/README.md): Cross-platform macOS & Windows desktop sync client built with Rust + CPUI.
 
-## Storage Modes
+## Storage Modes & Self-Hosting
 
 - **R2 Edition (Recommended)**: Uses Cloudflare Workers + R2 + Durable Objects (SQLite) + D1. Ideal for daily and long-term use.
-- **DO Blobs No-Card Fallback**: Emulates object storage inside Durable Objects SQLite for Cloudflare accounts without R2 enabled. **Intended for lightweight personal testing only — enable R2 for long-term or high-traffic usage.**
+- **External S3-Compatible Edition**: No R2 required — store large blobs in **Backblaze B2 (10 GB free, no card) / Oracle OCI (20 GB) / AWS S3 / MinIO**, while keeping compute and metadata on Cloudflare's free tier.
+- **DO Blobs No-Card Fallback**: Emulates object storage inside Durable Objects SQLite for Cloudflare accounts without R2 enabled. **Intended for lightweight personal testing only — enable R2 or external S3 for long-term or high-traffic usage.**
+- **One-Command Docker Self-Hosting**: Pre-bundled multi-arch image (`linux/amd64`, `linux/arm64`) built on the official `docker.io/cloudflare/workerd` runtime — no build step, automatic schema setup on first boot (also supports S3 hybrid mode via custom config mount):
 
-See the [Server Guide](server/README.md) and [Client Guide](client/README.md) for deployment and build instructions.
+  ```bash
+  mkdir -p data && sudo chown 65532:65532 data
+  docker run -d --name cloudcove --restart unless-stopped \
+    -p 127.0.0.1:8787:8787 \
+    -v $(pwd)/data:/data \
+    ghcr.io/hb-0/cloudcove-server:latest
+  ```
+
+See the [Server Guide](server/README.md) (including S3 configuration) and [Client Guide](client/README.md) for full deployment and build instructions.
 
 ## Disclaimer
 
