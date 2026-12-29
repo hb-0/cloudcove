@@ -149,8 +149,8 @@ const ERROR_ZH_TO_EN: Record<string, string> = {
     "Share links and image hosting are not supported on DO Blobs storage; switch to R2 or external S3 first",
   "目录前缀不合法": "Invalid folder prefix",
   "有效期参数不合法": "Invalid expiration parameter",
-  "不支持的图片宽度参数，允许值: 480, 960, 1440, 1920":
-    "Unsupported image width; allowed values: 480, 960, 1440, 1920",
+  "不支持的图片缩放比例参数，允许值: 25, 50, 75, 200":
+    "Unsupported image scale; allowed values: 25, 50, 75, 200",
   "不支持的图片质量参数，允许值: 75, 90":
     "Unsupported image quality; allowed values: 75, 90",
   "请指定资料库": "Please specify a library",

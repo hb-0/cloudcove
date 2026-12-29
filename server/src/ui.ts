@@ -819,11 +819,11 @@ const I18N = {
     shPermanent: "Permanent",
     shExpired: "Expired",
     shExpiresAt: "Expires {time}",
-    shWidth: "Width",
+    shWidth: "Scale",
     shOrig: "Original",
     shQuality: "Quality",
     shNoImagesBinding: "Server has no Cloudflare IMAGES binding; variant parameters will serve the original image (fallback mode).",
-    shImagesBindingOn: "On-demand resizing enabled via Cloudflare IMAGES binding (widths: 480/960/1440/1920, quality: 75/90).",
+    shImagesBindingOn: "On-demand resizing enabled via Cloudflare IMAGES binding (scale: 25%/50%/75%/200%, quality: 75/90).",
     shUploadTitle: "Quick Image Upload",
     shUploadBtn: "Upload Image",
     shUploading: "Uploading...",
@@ -1043,11 +1043,11 @@ const I18N = {
     shPermanent: "永久",
     shExpired: "已过期",
     shExpiresAt: "到期：{time}",
-    shWidth: "宽度",
+    shWidth: "缩放",
     shOrig: "原图",
     shQuality: "质量",
-    shNoImagesBinding: "当前服务端未绑定 Cloudflare IMAGES，分辨率/质量参数将自动降级返回原图。",
-    shImagesBindingOn: "已启用 Cloudflare IMAGES 按需转换与缓存（宽度：480/960/1440/1920，质量：75/90）。",
+    shNoImagesBinding: "当前服务端未绑定 Cloudflare IMAGES，缩放/质量参数将自动降级返回原图。",
+    shImagesBindingOn: "已启用 Cloudflare IMAGES 按需缩放与缓存（比例：25%/50%/75%/200%，质量：75/90）。",
     shUploadTitle: "快速上传图片",
     shUploadBtn: "上传并生成外链",
     shUploading: "上传中...",
@@ -2636,12 +2636,12 @@ function renderShareCard(sh, caps, onRevoked) {
   act.append(btnRevoke);
   top.append(info, act);
 
-  let selW = "";
+  let selS = "";
   let selQ = "75";
   const code = document.createElement("code"); code.className = "box";
   const currentUrl = () => {
-    if (!sh.variants || !selW) return sh.url;
-    return sh.url + "?w=" + selW + "&q=" + selQ;
+    if (!sh.variants || !selS) return sh.url;
+    return sh.url + "?s=" + selS + "&q=" + selQ;
   };
   const currentMd = () => sh.kind === "image" ? "![" + sh.filename + "](" + currentUrl() + ")" : "[" + sh.filename + "](" + currentUrl() + ")";
   const currentHtml = () => sh.kind === "image" ? '<img src="' + currentUrl() + '" alt="' + sh.filename.replace(/"/g, "&quot;") + '" />' : '<a href="' + currentUrl() + '">' + sh.filename + "</a>";
@@ -2649,20 +2649,20 @@ function renderShareCard(sh, caps, onRevoked) {
 
   const btnRow = document.createElement("div"); btnRow.className = "share-controls";
   if (sh.variants) {
-    const lw = document.createElement("span"); lw.className = "bk-meta"; lw.textContent = t("shWidth");
-    const sw = document.createElement("select");
-    const oOrig = document.createElement("option"); oOrig.value = ""; oOrig.textContent = t("shOrig"); sw.append(oOrig);
-    for (const w of (caps?.widths || [480, 960, 1440, 1920])) {
-      const o = document.createElement("option"); o.value = String(w); o.textContent = w + "px"; sw.append(o);
+    const ls = document.createElement("span"); ls.className = "bk-meta"; ls.textContent = t("shWidth");
+    const ss = document.createElement("select");
+    const oOrig = document.createElement("option"); oOrig.value = ""; oOrig.textContent = t("shOrig"); ss.append(oOrig);
+    for (const s of (caps?.scales || [25, 50, 75, 200])) {
+      const o = document.createElement("option"); o.value = String(s); o.textContent = s + "%"; ss.append(o);
     }
     const lq = document.createElement("span"); lq.className = "bk-meta"; lq.textContent = t("shQuality");
     const sq = document.createElement("select"); sq.disabled = true;
     for (const q of (caps?.qualities || [75, 90])) {
       const o = document.createElement("option"); o.value = String(q); o.textContent = String(q); sq.append(o);
     }
-    sw.onchange = () => { selW = sw.value; sq.disabled = !selW; code.textContent = currentUrl(); };
+    ss.onchange = () => { selS = ss.value; sq.disabled = !selS; code.textContent = currentUrl(); };
     sq.onchange = () => { selQ = sq.value; code.textContent = currentUrl(); };
-    btnRow.append(lw, sw, lq, sq);
+    btnRow.append(ls, ss, lq, sq);
   }
 
   const copyBar = document.createElement("div"); copyBar.className = "bk-actions";

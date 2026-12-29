@@ -152,14 +152,15 @@ docker run -d --name cloudcove --restart unless-stopped \
   - 图片外链支持一键复制 **直链 / Markdown / HTML**。已撤销或文件已删返回 `404`，已过期返回 `410`。
 - **离散图片规格参数与缓存**：
   - 位图格式（`jpg`/`jpeg`/`png`/`webp`/`avif`/`bmp`）支持以下离散白名单参数（防止参数遍历刷额度）：
-    - 宽度（`w`）：`480`、`960`、`1440`、`1920`（按 `scale-down` 缩放，不放大）
-    - 质量（`q`）：`75`、`90`（仅传 `w` 时默认 `75`）
+    - 缩放比例（`s`）：`25`、`50`、`75`、`200`（按原图宽度百分比缩放，`200` 使用 `fit: "contain"` 支持放大，输出宽度上限 `8192px`）
+    - 质量（`q`）：`75`、`90`（仅传 `s` 时默认 `75`）
+    - 不传 `s` 和 `q` 时直接返回原图（不走 Cache API，也不消耗 `IMAGES` 转换额度）。
     - 非白名单值返回 `400`；`gif` 和 `svg` 始终透传原图（`X-Image-Variant: original`）。
-  - 如需在 Cloudflare Workers 上启用真正的服务端按需缩放，可在对应 `wrangler*.jsonc` 中添加可选绑定：
+  - `wrangler.jsonc`（R2 版）与 `wrangler.s3.jsonc`（S3 版）已默认启用 Images 绑定：
     ```jsonc
     "images": { "binding": "IMAGES" }
     ```
-  - 生成的变体会通过 Cloudflare **Cache API**（`caches.default`）按 `sha + w_q` 缓存；未绑定 `IMAGES`（如自托管 `workerd`）、Cache API 不可用或触发 Images 免费额度上限（`9422`）时，均**自动降级返回原图**（`X-Image-Variant: original-fallback`）。
+  - 生成的变体会通过 Cloudflare **Cache API**（`caches.default`）按 `sha + s_q` 缓存；未绑定 `IMAGES`（如自托管 `workerd`）、Cache API 不可用或触发 Images 免费额度上限（`9422`）时，均**自动降级返回原图**（`X-Image-Variant: original-fallback`）。
   - > 提示：R2 出站流量费免费无限制，但经 Worker 代理的 `/s/*` 请求仍计入 Workers 免费版每日请求数上限（10 万次/天）；`caches.default` 需绑定自定义域名后才会实际命中缓存（`*.workers.dev` 下不生效但仍可正常返回）。
 - **图床上传 API 与 PicGo 配置**：
   - 在 Web 页面打开「外链与图床 → 图床与 API」，可直接选图上传或 `Ctrl/Cmd+V` 粘贴截图上传，也可创建专用长期上传令牌（`cc_img_...`，绑定目标资料库与可选目录前缀，明文仅创建时展示一次，数据库仅存 SHA-256 哈希）。

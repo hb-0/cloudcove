@@ -1,7 +1,7 @@
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { Env } from "../src/env";
-import { handlePublicShare, IMAGE_QUALITIES, IMAGE_WIDTHS } from "../src/shares";
+import { handlePublicShare, IMAGE_QUALITIES, IMAGE_SCALES } from "../src/shares";
 import { BASE, call, createLib, enc, registerAndLogin } from "./helpers";
 
 // Tiny valid 1x1 PNG bytes
@@ -12,16 +12,16 @@ const PNG_1X1 = new Uint8Array([
 ]);
 
 describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
-  it("reports share capabilities with 4 widths and 2 qualities", async () => {
+  it("reports share capabilities with 4 scale tiers and 2 qualities", async () => {
     const r = await call(null, "GET", "/v1/status");
     expect(r.status).toBe(200);
     const data = (await r.json()) as any;
     expect(data.shares.enabled).toBe(true);
     expect(data.shares.backend).toBe("r2");
     expect(data.shares.images_binding).toBe(true);
-    expect(data.shares.widths).toEqual([...IMAGE_WIDTHS]);
+    expect(data.shares.scales).toEqual([...IMAGE_SCALES]);
     expect(data.shares.qualities).toEqual([...IMAGE_QUALITIES]);
-    expect(data.shares.widths).toHaveLength(4);
+    expect(data.shares.scales).toEqual([25, 50, 75, 200]);
     expect(data.shares.qualities).toHaveLength(2);
   });
 
@@ -78,7 +78,7 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
     expect(gone.status).toBe(404);
   });
 
-  it("enforces discrete image width/quality whitelist and handles fallback & caching", async () => {
+  it("enforces discrete image scale/quality whitelist (including 200% upscale) and handles fallback & caching", async () => {
     const u = await registerAndLogin("share_user_2", "pass1234");
     const lib = await createLib(u.token, "ImgLib");
 
@@ -99,23 +99,23 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
 
     expect(share.kind).toBe("image");
     expect(share.markdown).toBe(`![pic.png](${share.url})`);
-    expect(Object.keys(share.variants)).toEqual(["480", "960", "1440", "1920"]);
+    expect(Object.keys(share.variants).sort((a, b) => Number(a) - Number(b))).toEqual(["25", "50", "75", "200"]);
 
     // Reject values outside discrete whitelist
-    for (const qs of ["?w=500", "?w=2000", "?q=80", "?w=abc", "?w=480&q=55"]) {
+    for (const qs of ["?s=10", "?s=100", "?s=300", "?q=80", "?s=abc", "?s=50&q=55"]) {
       const bad = await call(null, "GET", `${pubPath}${qs}`);
       expect(bad.status).toBe(400);
     }
 
     // Valid whitelist params invoke real local IMAGES binding when bound in wrangler.jsonc
-    const genReal = await call(null, "GET", `${pubPath}?w=960&q=75`);
+    const genReal = await call(null, "GET", `${pubPath}?s=50&q=75`);
     expect(genReal.status).toBe(200);
     expect(["generated", "hit"]).toContain(genReal.headers.get("X-Image-Variant"));
     expect(genReal.headers.get("Content-Type")).toBe("image/webp");
     expect((await genReal.arrayBuffer()).byteLength).toBeGreaterThan(0);
 
     // Repeat request hits Cache API
-    const hitReal = await call(null, "GET", `${pubPath}?w=960&q=75`);
+    const hitReal = await call(null, "GET", `${pubPath}?s=50&q=75`);
     expect(hitReal.status).toBe(200);
     expect(hitReal.headers.get("X-Image-Variant")).toBe("hit");
 
@@ -124,7 +124,7 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
       await call(u.token, "POST", "/v1/shares", { library_id: lib.id, path: "icon.svg" })
     ).json()) as any).share;
     expect(svgShare.variants).toBeNull();
-    const svgResp = await call(null, "GET", `${new URL(svgShare.url).pathname}?w=480&q=75`);
+    const svgResp = await call(null, "GET", `${new URL(svgShare.url).pathname}?s=25&q=75`);
     expect(svgResp.status).toBe(200);
     expect(svgResp.headers.get("X-Image-Variant")).toBe("original");
 
@@ -136,7 +136,7 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
       },
       passThroughOnException() {},
     } as unknown as ExecutionContext;
-    const unboundUrl = new URL(`${BASE}${pubPath}?w=1440&q=90`);
+    const unboundUrl = new URL(`${BASE}${pubPath}?s=200&q=90`);
     const unboundResp = await handlePublicShare(
       new Request(unboundUrl.toString()),
       { ...(env as unknown as Env), IMAGES: undefined },
@@ -148,13 +148,18 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
     expect(unboundResp.headers.get("X-Image-Variant")).toBe("original-fallback");
     expect(new Uint8Array(await unboundResp.arrayBuffer())).toEqual(PNG_1X1);
 
-    // Verify optional env.IMAGES binding transform + Cache API hit + error fallback
+    // Verify optional env.IMAGES binding transform + 200% upscale (fit: contain) + Cache API hit + error fallback
     const transformedBytes = new Uint8Array([1, 2, 3, 4, 5]);
     let transformCalls = 0;
+    let lastTransformOpts: { width?: number; fit?: string } | null = null;
     const fakeImages = {
+      async info() {
+        return { format: "image/png", fileSize: PNG_1X1.byteLength, width: 400, height: 200 };
+      },
       input() {
         return {
-          transform() {
+          transform(opts: { width?: number; fit?: string }) {
+            lastTransformOpts = opts;
             return this;
           },
           async output(opts: { format: string; quality?: number }) {
@@ -178,13 +183,14 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
     } as unknown as ImagesBinding;
 
     const envWithImages = { ...(env as unknown as Env), IMAGES: fakeImages };
-    const reqUrl = new URL(`${BASE}${pubPath}?w=480&q=90`);
+    const reqUrl = new URL(`${BASE}${pubPath}?s=200&q=90`);
 
     const gen = await handlePublicShare(new Request(reqUrl.toString()), envWithImages, ctx, share.id, reqUrl);
     expect(gen.status).toBe(200);
     expect(gen.headers.get("X-Image-Variant")).toBe("generated");
     expect(gen.headers.get("Content-Type")).toBe("image/webp");
     expect(new Uint8Array(await gen.arrayBuffer())).toEqual(transformedBytes);
+    expect(lastTransformOpts).toEqual({ width: 800, fit: "contain" });
     expect(transformCalls).toBe(1);
     await Promise.all(pending);
 
@@ -196,6 +202,9 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
 
     // Throwing IMAGES binding falls back gracefully to original bytes
     const brokenImages = {
+      async info() {
+        throw new Error("9422 quota exceeded");
+      },
       input() {
         return {
           transform() {
@@ -207,7 +216,7 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
         };
       },
     } as unknown as ImagesBinding;
-    const errUrl = new URL(`${BASE}${pubPath}?w=1920&q=75`);
+    const errUrl = new URL(`${BASE}${pubPath}?s=75&q=75`);
     const errResp = await handlePublicShare(
       new Request(errUrl.toString()),
       { ...(env as unknown as Env), IMAGES: brokenImages },

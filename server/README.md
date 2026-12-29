@@ -153,14 +153,15 @@ Enabled automatically on **R2** and **external S3** backends, and disabled on th
   - Images render inline with one-click **URL / Markdown / HTML** copy. Revoked/deleted links return `404`; expired links return `410`.
 - **Discrete Image Variants & Caching**:
   - Raster images (`jpg`/`jpeg`/`png`/`webp`/`avif`/`bmp`) accept a strict discrete whitelist to prevent cache/quota abuse:
-    - Width (`w`): `480`, `960`, `1440`, `1920` (uses `scale-down`, never upscales)
-    - Quality (`q`): `75`, `90` (defaults to `75` when only `w` is passed)
+    - Scale (`s`): `25`, `50`, `75`, `200` (percentage of original width; `200` allows upscaling via `fit: "contain"`, capped at `8192px`)
+    - Quality (`q`): `75`, `90` (defaults to `75` when only `s` is passed)
+    - Omitting `s` and `q` returns the original image directly (no Cache API or `IMAGES` quota used).
     - Values outside the whitelist return `400`; `gif` and `svg` always pass through the original file (`X-Image-Variant: original`).
-  - To enable on-demand resizing on Cloudflare Workers, add the optional Images binding to your `wrangler*.jsonc`:
+  - Both `wrangler.jsonc` (R2) and `wrangler.s3.jsonc` (S3) enable the Images binding by default:
     ```jsonc
     "images": { "binding": "IMAGES" }
     ```
-  - Generated variants are cached via Cloudflare **Cache API** (`caches.default`) keyed by `sha + w_q`. If `IMAGES` is unbound (e.g., self-hosted `workerd`), Cache API fails, or the Images free quota is hit (`9422`), requests **automatically fall back to the original image** (`X-Image-Variant: original-fallback`).
+  - Generated variants are cached via Cloudflare **Cache API** (`caches.default`) keyed by `sha + s_q`. If `IMAGES` is unbound (e.g., self-hosted `workerd`), Cache API fails, or the Images free quota is hit (`9422`), requests **automatically fall back to the original image** (`X-Image-Variant: original-fallback`).
   - > Note: R2 egress is free and unlimited, while proxied `/s/*` requests still count toward Workers' daily request limit (100,000 req/day on Free) and `caches.default` requires a custom domain on Cloudflare (it is a no-op on `*.workers.dev`).
 - **Image Host Upload API & PicGo Setup**:
   - Open **Shares → Image Host & API** in the Web UI to upload images directly (file picker or `Ctrl/Cmd+V` paste) and create dedicated long-lived upload tokens (`cc_img_...`, bound to a target library and optional folder prefix; raw token is shown once and stored only as a SHA-256 hash).

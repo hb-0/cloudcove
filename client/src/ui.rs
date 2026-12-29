@@ -52,7 +52,7 @@ const SHARE_EXPIRY_PRESETS: [Option<u64>; 5] = [
     Some(2_592_000),
     None,
 ];
-const VARIANT_WIDTH_OPTIONS: [Option<u32>; 5] = [None, Some(480), Some(960), Some(1440), Some(1920)];
+const VARIANT_SCALE_OPTIONS: [Option<u32>; 5] = [None, Some(25), Some(50), Some(75), Some(200)];
 const VARIANT_QUALITY_OPTIONS: [u32; 2] = [75, 90];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6261,15 +6261,15 @@ impl CloudCoveApp {
         });
     }
 
-    fn share_variant_url(sh: &ShareLink, w_idx: usize, q_idx: usize) -> String {
+    fn share_variant_url(sh: &ShareLink, s_idx: usize, q_idx: usize) -> String {
         if sh.variants.is_none() {
             return sh.url.clone();
         }
-        match VARIANT_WIDTH_OPTIONS.get(w_idx).copied().flatten() {
+        match VARIANT_SCALE_OPTIONS.get(s_idx).copied().flatten() {
             None => sh.url.clone(),
-            Some(w) => {
+            Some(s) => {
                 let q = VARIANT_QUALITY_OPTIONS.get(q_idx).copied().unwrap_or(75);
-                format!("{}?w={w}&q={q}", sh.url)
+                format!("{}?s={s}&q={q}", sh.url)
             }
         }
     }
@@ -6327,17 +6327,24 @@ impl CloudCoveApp {
                     .items_center()
                     .gap(8)
                     .children(|ui| {
-                        ui.column().w_fill().gap(2).overflow_hidden().children(|ui| {
-                            ui.text(&sh.filename).text_sm().font_semibold().truncate();
-                            ui.text(format!("/{} · {}", sh.path, exp_text))
-                                .text_size(11.5)
-                                .muted()
-                                .truncate();
-                        });
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .gap(6)
+                            .children(|ui| {
+                                ui.text(&sh.filename).text_sm().font_semibold().truncate();
+                                ui.text(format!("· {exp_text}"))
+                                    .text_size(11.5)
+                                    .muted();
+                            });
                         if ui.button(lang.t("Revoke", "撤销")).danger().small().clicked() {
                             *revoke_req = Some(sh.id.clone());
                         }
                     });
+                ui.text(format!("/{0}", sh.path))
+                    .text_size(11.5)
+                    .muted()
+                    .truncate();
                 ui.text(&url).text_size(11.5).muted().truncate();
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     if ui
@@ -6398,7 +6405,7 @@ impl CloudCoveApp {
         let mut next_q = snapshot.variant_q_idx;
 
         ui.dialog(DLG_SHARE).title(&title).children(|ui| {
-            ui.column().w(560).gap(10).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
                 if let Some(caps) = &snapshot.caps {
                     if !caps.enabled {
                         ui.text(lang.t(
@@ -6410,13 +6417,13 @@ impl CloudCoveApp {
                     } else {
                         ui.text(if caps.images_binding {
                             lang.t(
-                                "On-demand resizing enabled via Cloudflare IMAGES binding (480/960/1440/1920, q=75/90).",
-                                "已启用 Cloudflare IMAGES 按需转换与缓存（宽度 480/960/1440/1920，质量 75/90）。",
+                                "On-demand scaling enabled via Cloudflare IMAGES binding (25%/50%/75%/200%, q=75/90).",
+                                "已启用 Cloudflare IMAGES 按需缩放与缓存（比例 25%/50%/75%/200%，质量 75/90）。",
                             )
                         } else {
                             lang.t(
-                                "Server has no IMAGES binding; variant parameters fall back to original image.",
-                                "当前服务端未绑定 IMAGES，分辨率/质量参数将自动降级返回原图。",
+                                "Server has no IMAGES binding; scale/quality parameters fall back to original image.",
+                                "当前服务端未绑定 IMAGES，缩放/质量参数将自动降级返回原图。",
                             )
                         })
                         .text_size(11.5)
@@ -6425,16 +6432,20 @@ impl CloudCoveApp {
                 }
 
                 if snapshot.caps.as_ref().is_none_or(|c| c.enabled) {
+                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                        ui.text(lang.t("Expiration", "有效期")).text_sm().muted();
+                        Self::render_share_expiry_selector(ui, lang, &mut next_exp);
+                    });
                     ui.row()
                         .w_fill()
                         .items_center()
                         .justify_between()
                         .gap(8)
                         .children(|ui| {
-                            ui.row().items_center().gap(6).children(|ui| {
-                                ui.text(lang.t("Expiration", "有效期")).text_sm().muted();
-                                Self::render_share_expiry_selector(ui, lang, &mut next_exp);
-                            });
+                            ui.checkbox(
+                                &mut next_dl,
+                                lang.t("Force attachment download", "强制作为附件下载"),
+                            );
                             if ui
                                 .button(lang.t("Create Link", "生成外链"))
                                 .primary()
@@ -6445,10 +6456,6 @@ impl CloudCoveApp {
                                 do_create = true;
                             }
                         });
-                    ui.checkbox(
-                        &mut next_dl,
-                        lang.t("Force attachment download", "强制作为附件下载"),
-                    );
                 }
 
                 if let Some(err) = &snapshot.err {
@@ -6457,13 +6464,13 @@ impl CloudCoveApp {
 
                 if snapshot.shares.iter().any(|s| s.variants.is_some()) {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text(lang.t("Width", "宽度")).text_size(11.5).muted();
+                        ui.text(lang.t("Scale", "缩放")).text_size(11.5).muted();
                         let _ = ui.segmented(&mut next_w).small().children(|seg| {
                             seg.item(0, lang.t("Orig", "原图"));
-                            seg.item(1, "480");
-                            seg.item(2, "960");
-                            seg.item(3, "1440");
-                            seg.item(4, "1920");
+                            seg.item(1, "25%");
+                            seg.item(2, "50%");
+                            seg.item(3, "75%");
+                            seg.item(4, "200%");
                         });
                         if next_w != 0 {
                             ui.text(lang.t("Q", "质量")).text_size(11.5).muted();
@@ -6562,7 +6569,7 @@ impl CloudCoveApp {
         ui.dialog(DLG_SHARES_HUB)
             .title(lang.t("Shares & Image Host", "外链与图床"))
             .children(|ui| {
-                ui.column().w(620).gap(10).children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
                     let enabled = hub.caps.as_ref().is_none_or(|c| c.enabled);
                     if !enabled {
                         ui.text(lang.t(
@@ -6603,13 +6610,13 @@ impl CloudCoveApp {
                     if next_tab == SharesHubTab::Links {
                         if hub.shares.iter().any(|s| s.variants.is_some()) {
                             ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                ui.text(lang.t("Width", "宽度")).text_size(11.5).muted();
+                                ui.text(lang.t("Scale", "缩放")).text_size(11.5).muted();
                                 let _ = ui.segmented(&mut next_w).small().children(|seg| {
                                     seg.item(0, lang.t("Orig", "原图"));
-                                    seg.item(1, "480");
-                                    seg.item(2, "960");
-                                    seg.item(3, "1440");
-                                    seg.item(4, "1920");
+                                    seg.item(1, "25%");
+                                    seg.item(2, "50%");
+                                    seg.item(3, "75%");
+                                    seg.item(4, "200%");
                                 });
                                 if next_w != 0 {
                                     ui.text(lang.t("Q", "质量")).text_size(11.5).muted();
@@ -6620,7 +6627,7 @@ impl CloudCoveApp {
                                 }
                             });
                         }
-                        ui.scroll().w_fill().h(320).gap(8).children(|ui| {
+                        ui.scroll().w_fill().h(260).gap(8).children(|ui| {
                             if hub.loading {
                                 ui.text(lang.t("Loading...", "加载中...")).text_sm().muted();
                             } else if hub.shares.is_empty() {
@@ -6642,17 +6649,17 @@ impl CloudCoveApp {
                             }
                         });
                     } else {
-                        ui.scroll().w_fill().h(360).gap(10).children(|ui| {
+                        ui.scroll().w_fill().h(320).gap(10).children(|ui| {
                             if let Some(caps) = &hub.caps {
                                 ui.text(if caps.images_binding {
                                     lang.t(
-                                        "On-demand resizing enabled via Cloudflare IMAGES binding (480/960/1440/1920, q=75/90).",
-                                        "已启用 Cloudflare IMAGES 按需转换与缓存（宽度 480/960/1440/1920，质量 75/90）。",
+                                        "On-demand scaling enabled via Cloudflare IMAGES binding (25%/50%/75%/200%, q=75/90).",
+                                        "已启用 Cloudflare IMAGES 按需缩放与缓存（比例 25%/50%/75%/200%，质量 75/90）。",
                                     )
                                 } else {
                                     lang.t(
-                                        "Server has no IMAGES binding; variant parameters fall back to original image.",
-                                        "当前服务端未绑定 IMAGES，分辨率/质量参数将自动降级返回原图。",
+                                        "Server has no IMAGES binding; scale/quality parameters fall back to original image.",
+                                        "当前服务端未绑定 IMAGES，缩放/质量参数将自动降级返回原图。",
                                     )
                                 })
                                 .text_size(11.5)
@@ -6697,18 +6704,23 @@ impl CloudCoveApp {
                                             }
                                         });
                                         ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                            ui.text(lang.t("Expiration", "有效期"))
+                                                .text_size(11.5)
+                                                .muted();
+                                            Self::render_share_expiry_selector(
+                                                ui,
+                                                lang,
+                                                &mut next_up_exp,
+                                            );
+                                        });
+                                        ui.row().w_fill().gap(8).items_center().children(|ui| {
                                             ui.text_input(&mut next_up_prefix)
                                                 .placeholder(lang.t(
                                                     "Folder prefix (optional)",
                                                     "目录前缀（可选）",
                                                 ))
                                                 .small()
-                                                .w(180);
-                                            Self::render_share_expiry_selector(
-                                                ui,
-                                                lang,
-                                                &mut next_up_exp,
-                                            );
+                                                .w_fill();
                                             if ui
                                                 .button(if hub.busy {
                                                     lang.t("Uploading...", "上传中...")
@@ -6818,26 +6830,33 @@ impl CloudCoveApp {
                                             ui.text_input(&mut next_tok_name)
                                                 .placeholder(lang.t("Token name", "令牌名称"))
                                                 .small()
-                                                .w(110);
+                                                .w_fill();
                                             ui.text_input(&mut next_tok_prefix)
                                                 .placeholder(lang.t("Prefix", "目录前缀"))
                                                 .small()
-                                                .w(110);
-                                            Self::render_share_expiry_selector(
-                                                ui,
-                                                lang,
-                                                &mut next_tok_exp,
-                                            );
-                                            if ui
-                                                .button(lang.t("Create", "生成"))
-                                                .primary()
-                                                .small()
-                                                .disabled(hub.busy)
-                                                .clicked()
-                                            {
-                                                create_tok = true;
-                                            }
+                                                .w_fill();
                                         });
+                                        ui.row()
+                                            .w_fill()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap(8)
+                                            .children(|ui| {
+                                                Self::render_share_expiry_selector(
+                                                    ui,
+                                                    lang,
+                                                    &mut next_tok_exp,
+                                                );
+                                                if ui
+                                                    .button(lang.t("Create", "生成"))
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(hub.busy)
+                                                    .clicked()
+                                                {
+                                                    create_tok = true;
+                                                }
+                                            });
                                     }
 
                                     if hub.tokens.is_empty() {
@@ -7338,6 +7357,57 @@ mod tests {
         let settings_pixels = target.snapshot().pixels.clone();
         assert_eq!(settings_pixels.len(), 960 * 640);
         assert_ne!(browser_pixels, settings_pixels);
+
+        // 5. Shares Hub dialog open with long percent-encoded URL (light theme)
+        app.lang = Lang::Zh;
+        let mut hub_target = cpui::Offscreen::new(960.0, 640.0, 1.0).unwrap();
+        let mut hub_ctx = cpui::Context::new(light_cpui_theme());
+        app.shares_hub = super::SharesHubState {
+            tab: super::SharesHubTab::ImageHost,
+            caps: Some(cloudcove_sync_core::api::ShareCapabilities {
+                enabled: true,
+                backend: "r2".into(),
+                images_binding: true,
+                scales: vec![25, 50, 75, 200],
+                qualities: vec![75, 90],
+            }),
+            upload_lib_id: "lib1".into(),
+            tok_lib_id: "lib1".into(),
+            tokens: vec![cloudcove_sync_core::api::ImageTokenInfo {
+                id: "t_1".into(),
+                name: "PicGo".into(),
+                library_id: "lib1".into(),
+                prefix: "blog/".into(),
+                created_at: 1_700_000_000_000,
+                expires_at: None,
+                last_used_at: None,
+                active: true,
+            }],
+            shares: vec![cloudcove_sync_core::api::ShareLink {
+                id: "s_eipn5hbjfmrdsxvmsuu5wdkw24".into(),
+                library_id: "lib1".into(),
+                path: "2026/12/abcd_剩男.jpg".into(),
+                kind: "image".into(),
+                filename: "剩男.jpg".into(),
+                content_type: "image/jpeg".into(),
+                download: false,
+                created_at: 1_700_000_000_000,
+                expires_at: None,
+                revoked_at: None,
+                active: true,
+                url: "https://pan.lst.loc.cc/s/s_eipn5hbjfmrdsxvmsuu5wdkw24/%E5%89%A9%E7%94%B7.jpg".into(),
+                markdown: "![剩男.jpg](https://pan.lst.loc.cc/s/s_eipn5hbjfmrdsxvmsuu5wdkw24/%E5%89%A9%E7%94%B7.jpg)".into(),
+                html: "<img src=\"https://pan.lst.loc.cc/s/s_eipn5hbjfmrdsxvmsuu5wdkw24/%E5%89%A9%E7%94%B7.jpg\" alt=\"剩男.jpg\" />".into(),
+                variants: Some(HashMap::new()),
+            }],
+            ..Default::default()
+        };
+        app.open_shares_hub_next = true;
+        for _ in 0..2 {
+            hub_ctx.frame(&mut hub_target, &mut app);
+        }
+        let snap = hub_target.snapshot();
+        assert_eq!((snap.width, snap.height), (960, 640));
     }
 
     #[test]

@@ -364,7 +364,7 @@ pub struct ShareCapabilities {
     #[serde(default)]
     pub images_binding: bool,
     #[serde(default)]
-    pub widths: Vec<u32>,
+    pub scales: Vec<u32>,
     #[serde(default)]
     pub qualities: Vec<u32>,
 }

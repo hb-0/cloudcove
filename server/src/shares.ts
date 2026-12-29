@@ -18,9 +18,10 @@ import {
   readFileResponse,
 } from "./ops";
 
-export const IMAGE_WIDTHS = [480, 960, 1440, 1920] as const;
+export const IMAGE_SCALES = [25, 50, 75, 200] as const;
 export const IMAGE_QUALITIES = [75, 90] as const;
 export const DEFAULT_VARIANT_QUALITY = 75;
+const MAX_SCALED_DIMENSION = 8192;
 export const API_TOKEN_PREFIX = "cc_img_";
 export const MAX_IMAGE_UPLOAD_BYTES = 32 * 1024 * 1024;
 const MAX_EXPIRES_IN_SECONDS = 10 * 365 * 86_400; // 10 years when finite; null = permanent
@@ -47,7 +48,7 @@ export interface ShareCapabilities {
   enabled: boolean;
   backend: "r2" | "s3" | "do";
   images_binding: boolean;
-  widths: number[];
+  scales: number[];
   qualities: number[];
 }
 
@@ -78,7 +79,7 @@ export interface ApiTokenRow {
 }
 
 export interface VariantSpec {
-  width: number | null;
+  scale: number | null;
   quality: number | null;
   key: string;
 }
@@ -98,7 +99,7 @@ export function shareCapabilities(env: Env): ShareCapabilities {
     enabled: isShareEnabled(env),
     backend: storageBackend(env),
     images_binding: Boolean(env.IMAGES),
-    widths: [...IMAGE_WIDTHS],
+    scales: [...IMAGE_SCALES],
     qualities: [...IMAGE_QUALITIES],
   };
 }
@@ -155,18 +156,18 @@ function parseExpiresAt(raw: unknown): number | null {
 }
 
 export function parseVariantParams(url: URL): VariantSpec | null {
-  const wRaw = url.searchParams.get("w");
+  const sRaw = url.searchParams.get("s");
   const qRaw = url.searchParams.get("q");
-  if (wRaw === null && qRaw === null) return null;
+  if (sRaw === null && qRaw === null) return null;
 
-  let width: number | null = null;
-  if (wRaw !== null && wRaw !== "") {
-    if (!/^\d+$/.test(wRaw)) fail("bad_request", "不支持的图片宽度参数，允许值: 480, 960, 1440, 1920");
-    const n = Number(wRaw);
-    if (!(IMAGE_WIDTHS as readonly number[]).includes(n)) {
-      fail("bad_request", "不支持的图片宽度参数，允许值: 480, 960, 1440, 1920");
+  let scale: number | null = null;
+  if (sRaw !== null && sRaw !== "") {
+    if (!/^\d+$/.test(sRaw)) fail("bad_request", "不支持的图片缩放比例参数，允许值: 25, 50, 75, 200");
+    const n = Number(sRaw);
+    if (!(IMAGE_SCALES as readonly number[]).includes(n)) {
+      fail("bad_request", "不支持的图片缩放比例参数，允许值: 25, 50, 75, 200");
     }
-    width = n;
+    scale = n;
   }
 
   let quality: number | null = null;
@@ -179,12 +180,12 @@ export function parseVariantParams(url: URL): VariantSpec | null {
     quality = n;
   }
 
-  if (width === null && quality === null) return null;
+  if (scale === null && quality === null) return null;
   const effectiveQuality = quality ?? DEFAULT_VARIANT_QUALITY;
   return {
-    width,
+    scale,
     quality: effectiveQuality,
-    key: `w${width ?? "orig"}_q${effectiveQuality}`,
+    key: `s${scale ?? "orig"}_q${effectiveQuality}`,
   };
 }
 
@@ -195,7 +196,7 @@ function formatShare(row: ShareRow, origin: string) {
   const t = now();
   const active = row.revoked_at === null && (row.expires_at === null || row.expires_at > t);
   const variants: Record<string, string> | null = transformable
-    ? Object.fromEntries(IMAGE_WIDTHS.map((w) => [String(w), `${url}?w=${w}&q=${DEFAULT_VARIANT_QUALITY}`]))
+    ? Object.fromEntries(IMAGE_SCALES.map((s) => [String(s), `${url}?s=${s}&q=${DEFAULT_VARIANT_QUALITY}`]))
     : null;
   return {
     id: row.id,
@@ -376,9 +377,28 @@ export async function handlePublicShare(
       return withHeaders(orig, { "Cache-Control": cacheControl, "X-Image-Variant": "original-fallback" });
     }
 
-    let transformer = env.IMAGES.input(srcResp.body);
-    if (variant.width !== null) {
-      transformer = transformer.transform({ width: variant.width, fit: "scale-down" });
+    const srcBytes = new Uint8Array(await srcResp.arrayBuffer());
+    const toStream = (b: Uint8Array) =>
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(b);
+          c.close();
+        },
+      });
+
+    let transformer = env.IMAGES.input(toStream(srcBytes));
+    if (variant.scale !== null) {
+      const info = await env.IMAGES.info(toStream(srcBytes));
+      if (!("width" in info) || !info.width || !info.height) {
+        const orig = await readFileResponse(env, row.user_id, node, req, { headOnly: isHead, download: false });
+        return withHeaders(orig, { "Cache-Control": cacheControl, "X-Image-Variant": "original-fallback" });
+      }
+      const targetWidth = Math.max(
+        1,
+        Math.min(MAX_SCALED_DIMENSION, Math.round((info.width * variant.scale) / 100)),
+      );
+      // Use `fit: "contain"` so 200% upscaling is permitted (unlike `scale-down`).
+      transformer = transformer.transform({ width: targetWidth, fit: "contain" });
     }
     const outFormat = outputFormatFor(contentType, variant.quality !== null);
     const result = await transformer.output({
