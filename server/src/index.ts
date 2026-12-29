@@ -7,6 +7,7 @@
 import { blobKey, INLINE_BLOB, type Account } from "./account";
 import {
   authenticate,
+  authenticateWithLibrary,
   changePassword,
   clearCookieHeader,
   loginUser,
@@ -15,7 +16,7 @@ import {
   sessionCookieHeader,
   type Who,
 } from "./auth";
-import { activeBackendId, applyActiveStorage, storageBackend } from "./blobs";
+import { activeBackendId, applyActiveStorage, storageBackend, withObjects } from "./blobs";
 import type { Env } from "./env";
 import { decodeBatch, decodeFramed, encodeBatch } from "./framing";
 import { detectRequestLang, type Lang } from "./i18n";
@@ -74,9 +75,17 @@ const FRAMING_OVERHEAD = 64 * 1024;
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const reqStart = performance.now();
     await ensureSchema(env.DB);
-    await applyActiveStorage(env);
     const url = new URL(req.url);
+    let storageMs = 0;
+    if (needsActiveStorage(url, req.method)) {
+      const t0 = performance.now();
+      await applyActiveStorage(env);
+      storageMs = performance.now() - t0;
+    } else {
+      withObjects(env);
+    }
 
     // WebDAV routes manage their own OPTIONS/401/DAV headers.
     if (url.pathname === "/dav" || url.pathname.startsWith("/dav/")) {
@@ -95,7 +104,7 @@ export default {
     const lang = detectRequestLang(req);
     let resp: Response;
     try {
-      resp = await route(req, env, ctx, url, lang);
+      resp = await route(req, env, ctx, url, lang, reqStart, storageMs);
     } catch (e) {
       if (e instanceof ApiError) {
         resp = errorResponse(e, lang);
@@ -138,12 +147,110 @@ function handleCorsPreflight(env: Env, req: Request): Response {
   });
 }
 
+function needsActiveStorage(url: URL, method: string): boolean {
+  const m = method.toUpperCase();
+  const parts = url.pathname.split("/").filter(Boolean);
+  if ((m === "GET" || m === "HEAD") && (parts.length === 0 || (parts.length === 1 && parts[0] === "favicon.png"))) {
+    return false;
+  }
+  if (parts[0] === "v1" && parts[1] === "auth") return false;
+  if (parts[0] === "v1" && parts[1] === "libraries") {
+    // Only file content transfer and CAS sync endpoints read/write env.OBJECTS.
+    if (parts.length === 2 || parts.length === 3) return false;
+    const sub = parts[3];
+    const sub2 = parts[4];
+    if (sub === "head" || sub === "log" || sub === "history" || sub === "restore" || sub === "live") {
+      return false;
+    }
+    if (
+      sub === "fs" &&
+      (sub2 === "list" || sub2 === "search" || sub2 === "mkdir" || sub2 === "move" || sub2 === "copy" || sub2 === "entry")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function fmtDur(ms: number): string {
+  return ms.toFixed(1);
+}
+
+async function handleFsListFast(
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  id: string,
+  url: URL,
+  reqStart: number,
+  storageMs: number,
+): Promise<Response> {
+  const segs = splitPath(url.searchParams.get("path") ?? "");
+  if (!segs) fail("bad_request", "路径不合法");
+  const commitParam = url.searchParams.get("commit");
+
+  const { who, library: row, merged, authMs, dbMs } = await authenticateWithLibrary(env, req, ctx, id, {
+    allowBasic: true,
+  });
+  const account = accountStub(env, who.user);
+  const lib = libraryStub(env, id);
+
+  const doStart = performance.now();
+  let head: Awaited<ReturnType<typeof lib.head>>;
+  let node: Awaited<ReturnType<typeof account.resolve>>;
+
+  if (commitParam) {
+    const [taken, authHead] = await Promise.all([
+      account.take("requests", 1, P.requests_per_minute, 60_000),
+      lib.head(),
+    ]);
+    if (!taken) fail("rate_limited", "请求过于频繁，请稍后再试", { retry_after: 10 });
+    head = authHead;
+    if (!isSha(commitParam) || !(await lib.hasCommit(who.user, commitParam))) fail("not_found", "提交版本不存在");
+    node = await account.resolve(commitParam, segs!);
+  } else {
+    // Speculatively resolve the D1-indexed head (and check rate limit) in the same Account DO RPC
+    // in parallel with lib.head(). Fall back only if D1 lags behind a concurrent write.
+    const specHead = row.head ?? null;
+    const [authHead, spec] = await Promise.all([
+      lib.head(),
+      account.takeAndResolve(specHead, segs!, 1, P.requests_per_minute, 60_000).then(
+        (v) => ({ ok: true as const, v }),
+        (e) => ({ ok: false as const, e }),
+      ),
+    ]);
+    if (!spec.ok) throw spec.e;
+    if (!spec.v.ok) fail("rate_limited", "请求过于频繁，请稍后再试", { retry_after: 10 });
+    head = authHead;
+    if (head.commit === specHead) {
+      node = spec.v.node;
+    } else {
+      node = await account.resolve(head.commit, segs!);
+    }
+  }
+  const doMs = performance.now() - doStart;
+
+  if (!node) fail("not_found", "路径不存在");
+  if (node!.kind !== "dir") fail("bad_request", "目标不是目录");
+
+  const totalMs = performance.now() - reqStart;
+  const serverTiming = [
+    `storage;dur=${fmtDur(storageMs)}${storageMs === 0 ? ';desc="skipped"' : ""}`,
+    `auth;dur=${fmtDur(authMs)}${merged ? ';desc="session+lib"' : ""}`,
+    `db;dur=${fmtDur(dbMs)}${merged ? ';desc="merged"' : ""}`,
+    `do;dur=${fmtDur(doMs)};desc="head+resolve"`,
+    `total;dur=${fmtDur(totalMs)}`,
+  ].join(", ");
+
+  return json({ path: segs!.join("/"), head, items: node!.items }, 200, { "Server-Timing": serverTiming });
+}
+
 function withCors(env: Env, req: Request, resp: Response): Response {
   const origin = allowedOrigin(env, req);
   if (!origin || resp.status === 101) return resp;
   const h = new Headers(resp.headers);
   h.set("Access-Control-Allow-Origin", origin);
-  h.set("Access-Control-Expose-Headers", `${P.headers.object}, ETag, Retry-After`);
+  h.set("Access-Control-Expose-Headers", `${P.headers.object}, ETag, Retry-After, Server-Timing`);
   h.append("Vary", "Origin");
   return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
 }
@@ -159,7 +266,15 @@ function harden(resp: Response): Response {
   return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
 }
 
-async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, lang: Lang): Promise<Response> {
+async function route(
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  url: URL,
+  lang: Lang,
+  reqStart: number,
+  storageMs: number,
+): Promise<Response> {
   const m = req.method.toUpperCase();
   const parts = url.pathname.split("/").filter(Boolean);
   const is = (method: string, ...pattern: string[]) =>
@@ -213,6 +328,12 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
   if (is("POST", "v1", "auth", "login")) {
     const res = await loginUser(env, req);
     return json(res, 200, { "Set-Cookie": sessionCookieHeader(req, res.token) });
+  }
+
+  // Fast path for folder listing: skips storage lookup, merges session+library D1 query,
+  // folds rate limit into Account DO resolve RPC, and returns Server-Timing.
+  if (is("GET", "v1", "libraries", "*", "fs", "list")) {
+    return handleFsListFast(req, env, ctx, parts[2], url, reqStart, storageMs);
   }
 
   // Authenticated routes
@@ -516,42 +637,7 @@ async function routeLibrary(
   }
 
   // ---- Drive file API (used by Web UI & HTTP clients) ----
-
-  if (m === "GET" && r === "fs/list") {
-    const segs = splitPath(url.searchParams.get("path") ?? "");
-    if (!segs) fail("bad_request", "路径不合法");
-    const commitParam = url.searchParams.get("commit");
-    let head: Awaited<ReturnType<typeof lib.head>>;
-    let node: Awaited<ReturnType<typeof account.resolve>>;
-    if (commitParam) {
-      head = await lib.head();
-      if (!isSha(commitParam) || !(await lib.hasCommit(who.user, commitParam))) fail("not_found", "提交版本不存在");
-      node = await account.resolve(commitParam, segs!);
-    } else if (row.head) {
-      // Speculatively resolve the D1-indexed head in parallel with lib.head() to save one DO round-trip.
-      // Fall back to resolving the authoritative head if D1 lags behind a concurrent write.
-      const [authHead, spec] = await Promise.all([
-        lib.head(),
-        account.resolve(row.head, segs!).then(
-          (v) => ({ ok: true as const, v }),
-          (e) => ({ ok: false as const, e }),
-        ),
-      ]);
-      head = authHead;
-      if (head.commit === row.head) {
-        if (!spec.ok) throw spec.e;
-        node = spec.v;
-      } else {
-        node = await account.resolve(head.commit, segs!);
-      }
-    } else {
-      head = await lib.head();
-      node = await account.resolve(head.commit, segs!);
-    }
-    if (!node) fail("not_found", "路径不存在");
-    if (node!.kind !== "dir") fail("bad_request", "目标不是目录");
-    return json({ path: segs!.join("/"), head, items: node!.items });
-  }
+  // Note: GET fs/list is handled early in route() via handleFsListFast().
 
   if (m === "GET" && r === "fs/search") {
     const q = (url.searchParams.get("q") ?? "").trim();

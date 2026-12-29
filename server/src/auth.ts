@@ -17,6 +17,7 @@ import {
   verifyPassword,
 } from "./http";
 import { clientIp, ipHash, limitAuth } from "./limiter";
+import type { LibraryRow } from "./ops";
 
 export const SESSION_COOKIE = "cloudcove_session";
 const SESSION_TTL_MS = 90 * 24 * 3_600_000; // 90 days
@@ -384,4 +385,118 @@ export async function authenticate(
     if (qToken) return authenticateToken(env, ctx, qToken, "query");
   }
   fail("unauthorized", "请先登录");
+}
+
+/**
+ * Authenticate a session token (Bearer or Cookie) and load the target library row
+ * in a single D1 round-trip. Falls back to separate Basic Auth + library lookup.
+ */
+export async function authenticateWithLibrary(
+  env: Env,
+  req: Request,
+  ctx: ExecutionContext,
+  libId: string,
+  opts?: { allowBasic?: boolean },
+): Promise<{ who: Who; library: LibraryRow; merged: boolean; authMs: number; dbMs: number }> {
+  const authz = req.headers.get("Authorization") ?? "";
+  let token: string | null = null;
+  let via: "bearer" | "cookie" = "cookie";
+  if (authz.startsWith("Bearer ")) {
+    const t = authz.slice(7).trim();
+    if (t) {
+      token = t;
+      via = "bearer";
+    }
+  }
+  if (!token && opts?.allowBasic && authz.startsWith("Basic ")) {
+    const t0 = performance.now();
+    const basic = await authenticateBasic(env, req);
+    if (!basic) fail("unauthorized", "用户名或密码错误");
+    const authMs = performance.now() - t0;
+    const t1 = performance.now();
+    const lib = await env.DB.prepare(
+      "SELECT * FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+    )
+      .bind(libId, basic.user)
+      .first<LibraryRow>();
+    const dbMs = performance.now() - t1;
+    if (!lib) fail("not_found", "资料库不存在");
+    return { who: basic, library: lib!, merged: false, authMs, dbMs };
+  }
+  if (!token) {
+    token = parseCookie(req, SESSION_COOKIE);
+    via = "cookie";
+  }
+  if (!token) fail("unauthorized", "请先登录");
+
+  const t0 = performance.now();
+  const hash = await sha256hex(token);
+  const t = now();
+  const row = await env.DB.prepare(
+    `SELECT s.user_id, s.device_id, s.device_name, s.last_seen,
+            u.username, u.display_name, u.role,
+            l.id AS lib_id, l.name AS lib_name, l.head AS lib_head,
+            l.seq AS lib_seq, l.bytes AS lib_bytes, l.files AS lib_files,
+            l.created_at AS lib_created_at, l.updated_at AS lib_updated_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     LEFT JOIN libraries l ON l.id = ? AND l.user_id = s.user_id AND l.deleted_at IS NULL
+     WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND u.deleted_at IS NULL`,
+  )
+    .bind(libId, hash, t)
+    .first<{
+      user_id: string;
+      device_id: string;
+      device_name: string;
+      last_seen: number;
+      username: string;
+      display_name: string;
+      role: "admin" | "user";
+      lib_id: string | null;
+      lib_name: string | null;
+      lib_head: string | null;
+      lib_seq: number | null;
+      lib_bytes: number | null;
+      lib_files: number | null;
+      lib_created_at: number | null;
+      lib_updated_at: number | null;
+    }>();
+  const authMs = performance.now() - t0;
+  if (!row) fail("unauthorized", "登录状态已失效，请重新登录");
+  if (t - row.last_seen > 5 * 60_000) {
+    ctx.waitUntil(
+      env.DB.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?")
+        .bind(t, hash)
+        .run()
+        .catch(() => {}),
+    );
+  }
+  if (!row.lib_id) fail("not_found", "资料库不存在");
+  return {
+    who: {
+      user: row.user_id,
+      username: row.username,
+      display_name: row.display_name,
+      role: row.role,
+      session: hash,
+      device: row.device_id || hash.slice(0, 16),
+      device_name: row.device_name || via,
+      via,
+    },
+    library: {
+      id: row.lib_id,
+      user_id: row.user_id,
+      name: row.lib_name ?? "",
+      head: row.lib_head ?? null,
+      seq: row.lib_seq ?? 0,
+      bytes: row.lib_bytes ?? 0,
+      files: row.lib_files ?? 0,
+      created_at: row.lib_created_at ?? 0,
+      updated_at: row.lib_updated_at ?? 0,
+      deleted_at: null,
+    },
+    merged: true,
+    authMs,
+    dbMs: 0,
+  };
 }

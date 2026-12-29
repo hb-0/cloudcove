@@ -79,9 +79,21 @@ describe("Drive file API, Range downloads, chunked large files & Web UI", () => 
     expect(statAfterUpload.files).toBe(2);
     expect(statAfterUpload.bytes).toBe(enc.encode("Hello 世界!").byteLength + mediumBytes.byteLength);
 
-    // List directory
-    const ls = (await (await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/list?path=docs/2026`)).json()) as any;
+    // List directory (fast path: Server-Timing + merged auth/library D1 check + skipped storage lookup)
+    const lsResp = await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/list?path=docs/2026`);
+    expect(lsResp.status).toBe(200);
+    const st = lsResp.headers.get("Server-Timing") ?? "";
+    expect(st).toContain('storage;dur=0.0;desc="skipped"');
+    expect(st).toContain('auth;dur=');
+    expect(st).toContain('db;dur=0.0;desc="merged"');
+    expect(st).toContain('do;dur=');
+    expect(st).toContain('total;dur=');
+    const ls = (await lsResp.json()) as any;
     expect(ls.items.map((i: any) => i.name)).toEqual(["data.bin", "hello.txt"]);
+
+    // Fast path auth & library error semantics
+    expect((await call("bad-token", "GET", `/v1/libraries/${lib.id}/fs/list?path=`)).status).toBe(401);
+    expect((await call(u.token, "GET", `/v1/libraries/nonexistent-lib/fs/list?path=`)).status).toBe(404);
 
     // Download + ETag 304
     const dl = await call(u.token, "GET", `/v1/libraries/${lib.id}/fs/file?path=docs/2026/hello.txt&download=1`);

@@ -232,7 +232,7 @@ interface StorageCache {
   profiles: Map<string, S3Profile>;
 }
 
-const STORAGE_CACHE_TTL_MS = 10_000;
+const STORAGE_CACHE_TTL_MS = 30_000;
 const rawBindingsMap = new WeakMap<Env, RawBindings>();
 const activeBackendMap = new WeakMap<Env, string>();
 let storageCache: StorageCache | null = null;
@@ -280,24 +280,24 @@ export async function loadStorageState(env: Env, opts?: { force?: boolean }): Pr
   if (!opts?.force && storageCache && t - storageCache.at < STORAGE_CACHE_TTL_MS) {
     return storageCache;
   }
-  const setting = await env.DB.prepare("SELECT active_backend FROM storage_settings WHERE id = 1").first<{
-    active_backend: string;
-  }>();
-  const rows = (
-    await env.DB.prepare(
+  const [settingRes, profilesRes] = await env.DB.batch([
+    env.DB.prepare("SELECT active_backend FROM storage_settings WHERE id = 1"),
+    env.DB.prepare(
       "SELECT id, name, endpoint, bucket, prefix, region, access_key_id, secret_access_key, force_path_style FROM storage_profiles ORDER BY created_at, id",
-    ).all<{
-      id: string;
-      name: string;
-      endpoint: string;
-      bucket: string;
-      prefix: string;
-      region: string;
-      access_key_id: string;
-      secret_access_key: string;
-      force_path_style: number;
-    }>()
-  ).results;
+    ),
+  ]);
+  const setting = (settingRes.results[0] as { active_backend: string } | undefined) ?? null;
+  const rows = profilesRes.results as {
+    id: string;
+    name: string;
+    endpoint: string;
+    bucket: string;
+    prefix: string;
+    region: string;
+    access_key_id: string;
+    secret_access_key: string;
+    force_path_style: number;
+  }[];
 
   const profiles = new Map<string, S3Profile>();
   for (const r of rows) {

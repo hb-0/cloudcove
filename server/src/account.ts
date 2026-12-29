@@ -611,6 +611,20 @@ export class Account extends DurableObject<Env> {
     return decodeTree(b);
   }
 
+  /** Rate-limit check + path resolution combined in a single Account DO RPC. */
+  takeAndResolve(
+    headCommit: string | null,
+    segments: string[],
+    cost = 1,
+    capacity: number = P.requests_per_minute,
+    periodMs = 60_000,
+  ): { ok: true; node: ResolvedNode | null } | { ok: false } {
+    if (!this.take("requests", cost, capacity, periodMs)) {
+      return { ok: false };
+    }
+    return { ok: true, node: this.resolve(headCommit, segments) };
+  }
+
   /** Resolve a path inside a library's commit snapshot with zero external I/O. */
   resolve(headCommit: string | null, segments: string[]): ResolvedNode | null {
     let commitTime = 0;

@@ -1178,6 +1178,8 @@ function readInitialTheme() {
 }
 
 const LOADING_OVERLAY_DELAY_MS = 250;
+const DIR_CACHE_MAX = 60;
+const DIR_CACHE_TTL_MS = 5 * 60_000;
 
 const state = {
   lang: readSavedLang() || (SERVER_LANG === "zh" ? "zh" : "en"),
@@ -1190,6 +1192,8 @@ const state = {
   items: [],
   itemsPath: "",
   itemsLibId: null,
+  headCommit: null,
+  dirCache: new Map(),
   loading: false,
   loadingKey: "",
   loadingOverlay: false,
@@ -1351,7 +1355,8 @@ $("btnLogout").onclick = async () => {
   if (state.listAbort) { state.listAbort.abort(); state.listAbort = null; }
   state.listReqId++;
   clearLoadingTimer();
-  state.me = null; state.lib = null; state.path = ""; state.items = []; state.itemsPath = ""; state.itemsLibId = null;
+  invalidateDirCache();
+  state.me = null; state.lib = null; state.path = ""; state.items = []; state.itemsPath = ""; state.itemsLibId = null; state.headCommit = null;
   state.loading = false; state.loadingKey = ""; state.pendingLibId = null; state.searchQuery = ""; state.searchTruncated = false;
   syncLoadingOverlay();
   $("searchInput").value = "";
@@ -1910,7 +1915,7 @@ function renderLibs() {
     del.onclick = async (e) => {
       e.stopPropagation();
       if (!confirm(t("confirmDeleteLib", { name: lib.name }))) return;
-      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; state.items = []; state.itemsPath = ""; state.itemsLibId = null; clearSearchState(); } await refreshLibs(); await refreshMe(); toast(t("toastDeletedLib")); } catch (err) { toast(err.message); }
+      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); invalidateDirCache(lib.id); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; state.items = []; state.itemsPath = ""; state.itemsLibId = null; state.headCommit = null; clearSearchState(); } await refreshLibs(); await refreshMe(); toast(t("toastDeletedLib")); } catch (err) { toast(err.message); }
     };
     ops.append(ren, del); row.append(name, ops); list.append(row);
   }
@@ -1962,12 +1967,14 @@ async function moveEntryTo(srcLibId, srcPath, srcName, dstLibId, dstDir) {
     body: JSON.stringify(payload),
   });
   const dstLabel = dstDir ? "/" + dstDir : "/";
+  invalidateDirCache(srcLibId);
   if (dstLibId !== srcLibId) {
+    invalidateDirCache(dstLibId);
     const dstLib = state.libs.find((l) => l.id === dstLibId);
     await refreshLibs();
     toast(t("toastMovedCrossLib", { name: srcName, lib: dstLib ? dstLib.name : dstLibId, dst: dstLabel }));
   } else {
-    await refreshFiles();
+    await refreshFiles({ force: true });
     toast(t("toastMoved", { name: srcName, dst: dstLabel }));
   }
 }
@@ -2123,6 +2130,47 @@ function normNavPath(p) {
 
 function listRequestKey(libId, path, query) {
   return JSON.stringify([libId, path, query || ""]);
+}
+
+function dirCacheKey(libId, path) {
+  return JSON.stringify([libId, normNavPath(path)]);
+}
+
+function getDirCache(libId, path) {
+  const k = dirCacheKey(libId, path);
+  const hit = state.dirCache.get(k);
+  if (!hit) return null;
+  if (Date.now() - hit.at > DIR_CACHE_TTL_MS) {
+    state.dirCache.delete(k);
+    return null;
+  }
+  state.dirCache.delete(k);
+  state.dirCache.set(k, hit);
+  return hit;
+}
+
+function setDirCache(libId, path, headCommit, items) {
+  const k = dirCacheKey(libId, path);
+  state.dirCache.delete(k);
+  state.dirCache.set(k, {
+    libId,
+    path: normNavPath(path),
+    headCommit: headCommit ?? null,
+    items: Array.isArray(items) ? items : [],
+    at: Date.now(),
+  });
+  while (state.dirCache.size > DIR_CACHE_MAX) {
+    const oldest = state.dirCache.keys().next().value;
+    if (oldest === undefined) break;
+    state.dirCache.delete(oldest);
+  }
+}
+
+function invalidateDirCache(libId) {
+  if (!libId) { state.dirCache.clear(); return; }
+  for (const [k, v] of state.dirCache) {
+    if (v.libId === libId) state.dirCache.delete(k);
+  }
 }
 
 function clearLoadingTimer() {
@@ -2292,7 +2340,8 @@ function renderFiles() {
         await api("/v1/libraries/" + state.lib.id + "/fs/move", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from: fullPath, to: dst }),
         });
-        await refreshFiles(); toast(t("toastRenamed"));
+        invalidateDirCache(state.lib?.id);
+        await refreshFiles({ force: true }); toast(t("toastRenamed"));
       } catch (err) { toast(err.message); }
     };
     const del = document.createElement("button"); del.className = "xs danger"; del.textContent = t("btnDelete");
@@ -2300,7 +2349,8 @@ function renderFiles() {
       if (!confirm(t("confirmDeleteItem", { name: it.name }))) return;
       try {
         await api("/v1/libraries/" + state.lib.id + "/fs/entry?path=" + encodeURIComponent(fullPath), { method: "DELETE" });
-        await refreshFiles(); await refreshMe(); toast(t("toastDeleted"));
+        invalidateDirCache(state.lib?.id);
+        await refreshFiles({ force: true }); await refreshMe(); toast(t("toastDeleted"));
       } catch (err) { toast(err.message); }
     };
     ops.append(mv, ren, del); tdOps.append(ops);
@@ -2318,6 +2368,7 @@ async function refreshFiles(opts = {}) {
     state.items = [];
     state.itemsPath = "";
     state.itemsLibId = null;
+    state.headCommit = null;
     state.loading = false;
     state.loadingKey = "";
     state.pendingLibId = null;
@@ -2329,12 +2380,62 @@ async function refreshFiles(opts = {}) {
   const reqQuery = "query" in opts ? String(opts.query || "") : state.searchQuery;
   const ac = new AbortController();
   state.listAbort = ac;
+
+  // SWR memory cache: when revisiting a cached folder, render immediately and revalidate head silently.
+  const cached = !reqQuery && !opts.force ? getDirCache(reqLibId, reqPath) : null;
+  if (cached) {
+    clearLoadingTimer();
+    state.loading = false;
+    state.loadingKey = "";
+    state.pendingLibId = null;
+    state.lib = reqLib;
+    state.path = reqPath;
+    state.searchQuery = "";
+    state.searchTruncated = false;
+    if (opts.clearSearchOnCommit) $("searchInput").value = "";
+    state.items = cached.items;
+    state.itemsPath = cached.path;
+    state.itemsLibId = reqLibId;
+    state.headCommit = cached.headCommit;
+    renderLibs();
+    renderFiles();
+    try {
+      const data = await api(
+        "/v1/libraries/" + reqLibId + "/fs/list?path=" + encodeURIComponent(reqPath),
+        { signal: ac.signal },
+      );
+      if (reqId !== state.listReqId) return;
+      const nextItems = data.items || [];
+      const nextPath = normNavPath(data.path ?? reqPath);
+      const nextHead = data.head?.commit ?? null;
+      setDirCache(reqLibId, nextPath, nextHead, nextItems);
+      const changed =
+        nextHead !== cached.headCommit ||
+        (nextHead === null && nextItems.length !== cached.items.length);
+      if (changed) {
+        state.items = nextItems;
+        state.itemsPath = nextPath;
+        state.itemsLibId = reqLibId;
+        state.headCommit = nextHead;
+        renderFiles();
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || reqId !== state.listReqId) return;
+      state.dirCache.delete(dirCacheKey(reqLibId, reqPath));
+      toast(err.message);
+    } finally {
+      if (reqId === state.listReqId && state.listAbort === ac) state.listAbort = null;
+    }
+    return;
+  }
+
   state.loading = true;
   state.loadingKey = listRequestKey(reqLibId, reqPath, reqQuery);
   if (opts.clearItems) {
     state.items = [];
     state.itemsPath = reqPath;
     state.itemsLibId = null;
+    state.headCommit = null;
   }
   // Delay showing the translucent overlay so fast folder switches do not flicker.
   // Keep an already-visible overlay steady when retargeting to another destination.
@@ -2365,6 +2466,7 @@ async function refreshFiles(opts = {}) {
       state.items = data.items || [];
       state.itemsPath = normNavPath(data.path ?? reqPath);
       state.itemsLibId = reqLibId;
+      state.headCommit = data.head?.commit ?? null;
       state.searchTruncated = !!data.truncated;
     } else {
       const data = await api(
@@ -2372,13 +2474,18 @@ async function refreshFiles(opts = {}) {
         { signal: ac.signal },
       );
       if (reqId !== state.listReqId) return;
+      const nextItems = data.items || [];
+      const nextPath = normNavPath(data.path ?? reqPath);
+      const nextHead = data.head?.commit ?? null;
+      setDirCache(reqLibId, nextPath, nextHead, nextItems);
       state.lib = reqLib;
       state.path = reqPath;
       state.searchQuery = "";
       if (opts.clearSearchOnCommit) $("searchInput").value = "";
-      state.items = data.items || [];
-      state.itemsPath = normNavPath(data.path ?? reqPath);
+      state.items = nextItems;
+      state.itemsPath = nextPath;
       state.itemsLibId = reqLibId;
+      state.headCommit = nextHead;
       state.searchTruncated = false;
     }
   } catch (err) {
@@ -2635,13 +2742,14 @@ async function uploadFiles(fileList) {
       }
     } catch (err) { toast(t("toastUploadFailed", { name: file.name, err: err.message }), 6000); return; }
   }
-  await refreshFiles(); await refreshMe();
+  invalidateDirCache(state.lib?.id);
+  await refreshFiles({ force: true }); await refreshMe();
   toast(t("toastUploadDone"));
 }
 
 $("btnUpload").onclick = () => $("fileInput").click();
 $("fileInput").onchange = (e) => { uploadFiles(e.target.files); e.target.value = ""; };
-$("btnRefresh").onclick = () => { refreshFiles(); refreshMe(); };
+$("btnRefresh").onclick = () => { refreshFiles({ force: true }); refreshMe(); };
 $("btnMkdir").onclick = async () => {
   const name = prompt(t("promptNewFolder"));
   if (!name || !name.trim()) return;
@@ -2650,7 +2758,8 @@ $("btnMkdir").onclick = async () => {
     await api("/v1/libraries/" + state.lib.id + "/fs/mkdir", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: target }),
     });
-    await refreshFiles(); toast(t("toastFolderCreated"));
+    invalidateDirCache(state.lib?.id);
+    await refreshFiles({ force: true }); toast(t("toastFolderCreated"));
   } catch (err) { toast(err.message); }
 };
 
@@ -2707,7 +2816,8 @@ $("btnLibHistory").onclick = async () => {
             await api("/v1/libraries/" + libId + "/restore", {
               method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ commit: c.commit }),
             });
-            state.modalRenderer = null; $("modal").close(); await refreshFiles(); toast(t("toastRestored", { seq: c.seq }));
+            invalidateDirCache(state.lib?.id);
+            state.modalRenderer = null; $("modal").close(); await refreshFiles({ force: true }); toast(t("toastRestored", { seq: c.seq }));
           } catch (err) { toast(err.message); }
         };
         row.append(info, btn); el.append(row);
@@ -2975,7 +3085,8 @@ function openSharesHubModal() {
       lastUploaded = payload.share;
       toast(t("shUploadDone"));
       await loadAll();
-      if (state.lib && state.lib.id === uploadLibId) await refreshFiles();
+      invalidateDirCache(uploadLibId);
+      if (state.lib && state.lib.id === uploadLibId) await refreshFiles({ force: true });
     } catch (err) {
       toast(err.message);
     } finally {
