@@ -517,9 +517,9 @@ code.box{
         <span id="quotaText" class="mono">0 B</span>
         <span class="bar"><i id="quotaBar"></i><i id="quotaHistBar" class="hist"></i></span>
       </button>
-      <button class="sm" id="btnDavInfo" type="button">
-        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
-        <span data-i18n="btnDavInfo"></span>
+      <button class="sm" id="btnSettings" type="button">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span data-i18n="btnSettings"></span>
       </button>
       <button class="sm theme-btn" id="btnThemeApp" type="button"></button>
       <button class="sm lang-btn" id="btnLangApp" type="button"></button>
@@ -625,7 +625,7 @@ const I18N = {
     labelDisplayName: "Display name (optional)",
     btnSignIn: "Sign in",
     btnCreateAccount: "Create account",
-    btnDavInfo: "WebDAV",
+    btnSettings: "Settings",
     btnLogout: "Sign out",
     sideLibraries: "Libraries",
     btnNewLib: "+ New",
@@ -658,6 +658,18 @@ const I18N = {
     davFolderDesc: "Mount current folder only ({name}):",
     davCopyFolder: "Copy current folder URL",
     davCopiedFolder: "Folder WebDAV URL copied",
+    settingsTitle: "Settings",
+    pwdTitle: "Change Password",
+    pwdHint: "After changing your password, WebDAV clients must use the new one.",
+    pwdOld: "Current password",
+    pwdNew: "New password (6–128 chars)",
+    pwdConfirm: "Confirm new password",
+    pwdSubmit: "Update password",
+    pwdSaving: "Saving...",
+    pwdEmpty: "Please fill in all password fields",
+    pwdLen: "New password must be 6–128 characters",
+    pwdMismatch: "New passwords do not match",
+    pwdChanged: "Password updated. WebDAV clients must use the new password.",
     noLibs: "No libraries yet — click + New above",
     btnRenameShort: "Rename",
     btnDeleteShort: "Delete",
@@ -784,7 +796,7 @@ const I18N = {
     labelDisplayName: "显示名称（可选）",
     btnSignIn: "登录",
     btnCreateAccount: "创建账号",
-    btnDavInfo: "WebDAV 挂载",
+    btnSettings: "设置",
     btnLogout: "退出",
     sideLibraries: "资料库",
     btnNewLib: "+ 新建",
@@ -817,6 +829,18 @@ const I18N = {
     davFolderDesc: "仅挂载当前文件夹（{name}）：",
     davCopyFolder: "复制当前文件夹地址",
     davCopiedFolder: "已复制当前文件夹地址",
+    settingsTitle: "设置",
+    pwdTitle: "修改密码",
+    pwdHint: "修改后，WebDAV 客户端需使用新密码登录。",
+    pwdOld: "原密码",
+    pwdNew: "新密码（6-128 个字符）",
+    pwdConfirm: "确认新密码",
+    pwdSubmit: "确认修改",
+    pwdSaving: "保存中...",
+    pwdEmpty: "请填写所有密码项",
+    pwdLen: "新密码长度需在 6-128 个字符之间",
+    pwdMismatch: "两次输入的新密码不一致",
+    pwdChanged: "密码已修改，WebDAV 客户端需使用新密码",
     noLibs: "暂无资料库，点击右上角新建",
     btnRenameShort: "重命名",
     btnDeleteShort: "删除",
@@ -1161,13 +1185,16 @@ $("btnLogout").onclick = async () => {
   $("authView").classList.remove("hidden");
 };
 
-$("btnDavInfo").onclick = () => {
-  showModal(() => t("davTitle"), (el) => {
-    const p1 = document.createElement("p"); p1.style.marginTop = "0"; p1.textContent = t("davDesc");
+$("btnSettings").onclick = () => {
+  const pwd = { old: "", next: "", confirm: "", err: "", busy: false };
+  showModal(() => t("settingsTitle"), (el) => {
+    const davSec = document.createElement("div");
+    const h1 = document.createElement("h4"); h1.style.margin = "0 0 8px"; h1.style.fontSize = "13.5px"; h1.style.fontWeight = "600"; h1.textContent = t("davTitle");
+    const p1 = document.createElement("p"); p1.style.marginTop = "0"; p1.className = "muted"; p1.textContent = t("davDesc");
     const c1 = document.createElement("code"); c1.className = "box"; c1.textContent = state.me.webdav_url;
     const b1 = document.createElement("button"); b1.className = "sm primary"; b1.textContent = t("davCopyAll");
     b1.onclick = () => { navigator.clipboard?.writeText(c1.textContent); toast(t("davCopiedAll")); };
-    el.append(p1, c1, b1);
+    davSec.append(h1, p1, c1, b1);
     if (state.lib) {
       const subParts = (state.path || "").split("/").filter(Boolean);
       const inFolder = subParts.length > 0;
@@ -1178,8 +1205,57 @@ $("btnDavInfo").onclick = () => {
       const c2 = document.createElement("code"); c2.className = "box"; c2.textContent = state.me.webdav_url + targetPart;
       const b2 = document.createElement("button"); b2.className = "sm"; b2.textContent = t(inFolder ? "davCopyFolder" : "davCopySingle");
       b2.onclick = () => { navigator.clipboard?.writeText(c2.textContent); toast(t(inFolder ? "davCopiedFolder" : "davCopiedSingle")); };
-      el.append(p2, c2, b2);
+      davSec.append(p2, c2, b2);
     }
+
+    const pwdSec = document.createElement("div"); pwdSec.className = "bk-section";
+    const h2 = document.createElement("h4"); h2.textContent = t("pwdTitle");
+    const hint = document.createElement("p"); hint.className = "muted"; hint.style.marginTop = "0"; hint.style.fontSize = "12.5px"; hint.textContent = t("pwdHint");
+    const form = document.createElement("form");
+    const mkField = (labelKey, key, autoComplete) => {
+      const wrap = document.createElement("div"); wrap.className = "field";
+      const lbl = document.createElement("label"); lbl.textContent = t(labelKey);
+      const inp = document.createElement("input"); inp.type = "password"; inp.autocomplete = autoComplete; inp.value = pwd[key];
+      inp.oninput = () => { pwd[key] = inp.value; };
+      wrap.append(lbl, inp);
+      return wrap;
+    };
+    const fOld = mkField("pwdOld", "old", "current-password");
+    const fNew = mkField("pwdNew", "next", "new-password");
+    const fCfg = mkField("pwdConfirm", "confirm", "new-password");
+    const errEl = document.createElement("div"); errEl.className = "err"; errEl.textContent = pwd.err;
+    const submitBtn = document.createElement("button"); submitBtn.type = "submit"; submitBtn.className = "sm primary"; submitBtn.disabled = pwd.busy;
+    submitBtn.textContent = t(pwd.busy ? "pwdSaving" : "pwdSubmit");
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (pwd.busy) return;
+      if (!pwd.old || !pwd.next || !pwd.confirm) { pwd.err = t("pwdEmpty"); errEl.textContent = pwd.err; return; }
+      if (pwd.next.length < 6 || pwd.next.length > 128) { pwd.err = t("pwdLen"); errEl.textContent = pwd.err; return; }
+      if (pwd.next !== pwd.confirm) { pwd.err = t("pwdMismatch"); errEl.textContent = pwd.err; return; }
+      pwd.err = ""; pwd.busy = true; errEl.textContent = ""; submitBtn.disabled = true; submitBtn.textContent = t("pwdSaving");
+      try {
+        await api("/v1/auth/password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ old_password: pwd.old, new_password: pwd.next }),
+        });
+        pwd.old = ""; pwd.next = ""; pwd.confirm = "";
+        fOld.querySelector("input").value = "";
+        fNew.querySelector("input").value = "";
+        fCfg.querySelector("input").value = "";
+        toast(t("pwdChanged"));
+      } catch (err) {
+        pwd.err = err.message;
+        errEl.textContent = pwd.err;
+      } finally {
+        pwd.busy = false;
+        submitBtn.disabled = false;
+        submitBtn.textContent = t("pwdSubmit");
+      }
+    };
+    form.append(fOld, fNew, fCfg, errEl, submitBtn);
+    pwdSec.append(h2, hint, form);
+    el.append(davSec, pwdSec);
   });
 };
 

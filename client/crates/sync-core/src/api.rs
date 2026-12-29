@@ -752,6 +752,22 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn change_password(&self, old_password: &str, new_password: &str) -> Result<()> {
+        let resp = self
+            .req(Method::POST, "/v1/auth/password")
+            .json(&serde_json::json!({
+                "old_password": old_password,
+                "new_password": new_password,
+            }))
+            .send()
+            .await
+            .context(self.msg("Failed to connect to server", "连接服务器失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(())
+    }
+
     pub async fn me(&self) -> Result<MeResponse> {
         let resp = self.req(Method::GET, "/v1/me").send().await?;
         if !resp.status().is_success() {

@@ -32,6 +32,7 @@ const DLG_MOVE: &str = "move-dialog";
 const DLG_DOWNLOAD: &str = "download-dialog";
 const DLG_STORAGE: &str = "storage-dialog";
 const DLG_SETTINGS: &str = "settings-dialog";
+const DLG_PASSWORD: &str = "password-dialog";
 const DLG_SPEED_STATS: &str = "speed-stats-dialog";
 const DLG_VERIFY: &str = "verify-dialog";
 const FD_BIND_FOLDER: &str = "bind-sync-folder";
@@ -398,6 +399,9 @@ enum UiEvent {
         lib_name: String,
         result: anyhow::Result<usize>,
     },
+    ChangePasswordDone {
+        result: anyhow::Result<()>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -495,6 +499,11 @@ pub struct CloudCoveApp {
     verify_dialog: Option<(String, String, VerifyReport)>,
     confirm_clear_all_history: bool,
     confirm_clear_lib_history: Option<String>,
+    pwd_old: String,
+    pwd_new: String,
+    pwd_confirm: String,
+    pwd_err: Option<String>,
+    pwd_busy: bool,
 
     // UI sync flags applied on next frame
     pending_appearance: Option<Appearance>,
@@ -504,6 +513,8 @@ pub struct CloudCoveApp {
     open_download_dialog_next: bool,
     open_storage_dialog_next: bool,
     open_settings_dialog_next: bool,
+    open_password_dialog_next: bool,
+    close_password_dialog_next: bool,
     open_speed_stats_dialog_next: bool,
     open_verify_dialog_next: bool,
 }
@@ -831,6 +842,11 @@ impl CloudCoveApp {
             verify_dialog: None,
             confirm_clear_all_history: false,
             confirm_clear_lib_history: None,
+            pwd_old: String::new(),
+            pwd_new: String::new(),
+            pwd_confirm: String::new(),
+            pwd_err: None,
+            pwd_busy: false,
             pending_appearance: None,
             pending_locale: None,
             open_name_dialog_next: false,
@@ -838,6 +854,8 @@ impl CloudCoveApp {
             open_download_dialog_next: false,
             open_storage_dialog_next: false,
             open_settings_dialog_next: false,
+            open_password_dialog_next: false,
+            close_password_dialog_next: false,
             open_speed_stats_dialog_next: false,
             open_verify_dialog_next: false,
         }
@@ -1498,6 +1516,28 @@ impl CloudCoveApp {
                         }
                     }
                 }
+                UiEvent::ChangePasswordDone { result } => {
+                    self.pwd_busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.pwd_old.clear();
+                            self.pwd_new.clear();
+                            self.pwd_confirm.clear();
+                            self.pwd_err = None;
+                            self.close_password_dialog_next = true;
+                            self.push_toast(
+                                self.lang.t(
+                                    "Password updated. WebDAV clients must use the new password.",
+                                    "密码已修改，WebDAV 客户端需使用新密码",
+                                ),
+                                ToastKind::Success,
+                            );
+                        }
+                        Err(err) => {
+                            self.pwd_err = Some(err.to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -1724,10 +1764,16 @@ impl CloudCoveApp {
         self.storage_detail = None;
         self.confirm_clear_all_history = false;
         self.confirm_clear_lib_history = None;
+        self.pwd_old.clear();
+        self.pwd_new.clear();
+        self.pwd_confirm.clear();
+        self.pwd_err = None;
+        self.pwd_busy = false;
         ui.close_dialog(DLG_NAME);
         ui.close_dialog(DLG_DOWNLOAD);
         ui.close_dialog(DLG_STORAGE);
         ui.close_dialog(DLG_SETTINGS);
+        ui.close_dialog(DLG_PASSWORD);
     }
 
     fn append_log(
@@ -2685,6 +2731,12 @@ impl CloudCoveApp {
         if std::mem::take(&mut self.open_settings_dialog_next) {
             self.launch_at_login = crate::autostart::is_enabled();
             ui.open_dialog(DLG_SETTINGS);
+        }
+        if std::mem::take(&mut self.open_password_dialog_next) {
+            ui.open_dialog(DLG_PASSWORD);
+        }
+        if std::mem::take(&mut self.close_password_dialog_next) {
+            ui.close_dialog(DLG_PASSWORD);
         }
         if std::mem::take(&mut self.open_speed_stats_dialog_next) {
             ui.open_dialog(DLG_SPEED_STATS);
@@ -4642,6 +4694,7 @@ impl CloudCoveApp {
         let show_autostart = crate::autostart::is_supported();
         let mut pick_download = false;
         let mut copy_dav = false;
+        let mut open_password = false;
         let mut do_logout = false;
 
         ui.dialog(DLG_SETTINGS)
@@ -4732,6 +4785,24 @@ impl CloudCoveApp {
                                 }
                             },
                         );
+                        settings_row(
+                            ui,
+                            lang.t("Password", "登录密码"),
+                            lang.t(
+                                "WebDAV clients will need the new password after changing",
+                                "修改后 WebDAV 客户端需使用新密码",
+                            ),
+                            |ui| {
+                                if ui
+                                    .button(lang.t("Change...", "修改密码"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    open_password = true;
+                                }
+                            },
+                        );
                     }
                     if let Some(a) = &acct {
                         settings_row(
@@ -4775,8 +4846,160 @@ impl CloudCoveApp {
                 ToastKind::Success,
             );
         }
+        if open_password {
+            self.pwd_old.clear();
+            self.pwd_new.clear();
+            self.pwd_confirm.clear();
+            self.pwd_err = None;
+            self.pwd_busy = false;
+            ui.close_dialog(DLG_SETTINGS);
+            self.open_password_dialog_next = true;
+        }
         if do_logout {
             self.logout(ui);
+        }
+    }
+
+    fn submit_password_change(&mut self) {
+        if self.pwd_busy {
+            return;
+        }
+        let lang = self.lang;
+        if self.pwd_old.is_empty() || self.pwd_new.is_empty() || self.pwd_confirm.is_empty() {
+            self.pwd_err = Some(
+                lang.t("Please fill in all password fields", "请填写所有密码项")
+                    .to_string(),
+            );
+            return;
+        }
+        if self.pwd_new.chars().count() < 6 || self.pwd_new.chars().count() > 128 {
+            self.pwd_err = Some(
+                lang.t(
+                    "New password must be 6–128 characters",
+                    "新密码长度需在 6-128 个字符之间",
+                )
+                .to_string(),
+            );
+            return;
+        }
+        if self.pwd_new != self.pwd_confirm {
+            self.pwd_err = Some(
+                lang.t("New passwords do not match", "两次输入的新密码不一致")
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        let old_pwd = self.pwd_old.clone();
+        let new_pwd = self.pwd_new.clone();
+        self.pwd_err = None;
+        self.pwd_busy = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.change_password(&old_pwd, &new_pwd).await;
+            send_event(&tx, &waker, UiEvent::ChangePasswordDone { result });
+        });
+    }
+
+    fn render_password_dialog(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
+        let lang = self.lang;
+        let busy = self.pwd_busy;
+        let err_text = self.pwd_err.clone();
+        let mut submit = false;
+        let mut cancel = false;
+
+        ui.dialog(DLG_PASSWORD)
+            .title(lang.t("Change Password", "修改密码"))
+            .children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.text(lang.t(
+                        "After changing your password, WebDAV clients must use the new one.",
+                        "修改后，WebDAV 客户端需要使用新密码重新登录。",
+                    ))
+                    .text_sm()
+                    .muted();
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text(lang.t("Current password", "原密码")).text_sm();
+                        if ui
+                            .text_input(&mut self.pwd_old)
+                            .password()
+                            .placeholder(lang.t("Enter current password", "输入当前密码"))
+                            .autofocus()
+                            .w_fill()
+                            .submitted()
+                        {
+                            submit = true;
+                        }
+                    });
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text(lang.t("New password", "新密码")).text_sm();
+                        if ui
+                            .text_input(&mut self.pwd_new)
+                            .password()
+                            .placeholder(lang.t("6–128 characters", "6-128 个字符"))
+                            .w_fill()
+                            .submitted()
+                        {
+                            submit = true;
+                        }
+                    });
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text(lang.t("Confirm new password", "确认新密码"))
+                            .text_sm();
+                        if ui
+                            .text_input(&mut self.pwd_confirm)
+                            .password()
+                            .placeholder(lang.t("Re-enter new password", "再次输入新密码"))
+                            .w_fill()
+                            .submitted()
+                        {
+                            submit = true;
+                        }
+                    });
+                    if let Some(err) = err_text {
+                        ui.text(err).text_sm().text_color(t.danger);
+                    }
+                    ui.row()
+                        .w_fill()
+                        .justify_end()
+                        .gap(8)
+                        .pt(4)
+                        .children(|ui| {
+                            if ui
+                                .button(lang.t("Cancel", "取消"))
+                                .outline()
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                            if ui
+                                .button(if busy {
+                                    lang.t("Saving...", "保存中...")
+                                } else {
+                                    lang.t("Update Password", "确认修改")
+                                })
+                                .primary()
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                submit = true;
+                            }
+                        });
+                });
+            });
+
+        if cancel {
+            self.pwd_old.clear();
+            self.pwd_new.clear();
+            self.pwd_confirm.clear();
+            self.pwd_err = None;
+            ui.close_dialog(DLG_PASSWORD);
+        } else if submit {
+            self.submit_password_change();
         }
     }
 
@@ -5541,6 +5764,7 @@ impl App for CloudCoveApp {
         // Global dialogs accessible both before and after sign-in.
         self.render_download_dialog(ui, t);
         self.render_settings_dialog(ui);
+        self.render_password_dialog(ui, t);
     }
 }
 
