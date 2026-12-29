@@ -81,7 +81,8 @@ struct ShareModalState {
 struct SharesHubState {
     tab: SharesHubTab,
     loading: bool,
-    busy: bool,
+    uploading: bool,
+    creating_token: bool,
     err: Option<String>,
     caps: Option<ShareCapabilities>,
     shares: Vec<ShareLink>,
@@ -104,7 +105,8 @@ impl Default for SharesHubState {
         Self {
             tab: SharesHubTab::Links,
             loading: false,
-            busy: false,
+            uploading: false,
+            creating_token: false,
             err: None,
             caps: None,
             shares: Vec::new(),
@@ -1712,7 +1714,6 @@ impl CloudCoveApp {
                     if let Some(st) = self.share_modal.as_mut() {
                         st.busy = false;
                     }
-                    self.shares_hub.busy = false;
                     match result {
                         Ok(()) => {
                             if let Some(st) = self.share_modal.as_mut() {
@@ -1752,7 +1753,7 @@ impl CloudCoveApp {
                     }
                 }
                 UiEvent::ImageTokenCreated { result } => {
-                    self.shares_hub.busy = false;
+                    self.shares_hub.creating_token = false;
                     match result {
                         Ok(created) => {
                             self.shares_hub.last_token = Some(created.token);
@@ -1770,7 +1771,6 @@ impl CloudCoveApp {
                     }
                 }
                 UiEvent::ImageTokenRevoked { id, result } => {
-                    self.shares_hub.busy = false;
                     match result {
                         Ok(()) => {
                             self.shares_hub.tokens.retain(|tk| tk.id != id);
@@ -1785,7 +1785,7 @@ impl CloudCoveApp {
                     }
                 }
                 UiEvent::ImageUploaded { lib_id, result } => {
-                    self.shares_hub.busy = false;
+                    self.shares_hub.uploading = false;
                     match result {
                         Ok(resp) => {
                             self.shares_hub.err = None;
@@ -6111,6 +6111,7 @@ impl CloudCoveApp {
             self.shares_hub.tok_lib_id = default_lib;
         }
         self.shares_hub.caps = self.me.as_ref().and_then(|m| m.shares.clone());
+        self.shares_hub.last_token = None;
         self.shares_hub.loading = true;
         self.shares_hub.err = None;
         self.open_shares_hub_next = true;
@@ -6174,7 +6175,6 @@ impl CloudCoveApp {
         if let Some(st) = self.share_modal.as_mut() {
             st.busy = true;
         }
-        self.shares_hub.busy = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
@@ -6206,7 +6206,7 @@ impl CloudCoveApp {
             .get(self.shares_hub.tok_expiry_idx)
             .copied()
             .flatten();
-        self.shares_hub.busy = true;
+        self.shares_hub.creating_token = true;
         self.shares_hub.err = None;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -6222,7 +6222,6 @@ impl CloudCoveApp {
         let Some(api) = self.current_api() else {
             return;
         };
-        self.shares_hub.busy = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
@@ -6249,7 +6248,7 @@ impl CloudCoveApp {
             .get(self.shares_hub.upload_expiry_idx)
             .copied()
             .flatten();
-        self.shares_hub.busy = true;
+        self.shares_hub.uploading = true;
         self.shares_hub.err = None;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -6722,14 +6721,14 @@ impl CloudCoveApp {
                                                 .small()
                                                 .w_fill();
                                             if ui
-                                                .button(if hub.busy {
+                                                .button(if hub.uploading {
                                                     lang.t("Uploading...", "上传中...")
                                                 } else {
                                                     lang.t("Choose Image", "选择图片上传")
                                                 })
                                                 .primary()
                                                 .small()
-                                                .disabled(hub.busy)
+                                                .disabled(hub.uploading)
                                                 .clicked()
                                             {
                                                 pick_image = true;
@@ -6851,7 +6850,7 @@ impl CloudCoveApp {
                                                     .button(lang.t("Create", "生成"))
                                                     .primary()
                                                     .small()
-                                                    .disabled(hub.busy)
+                                                    .disabled(hub.creating_token)
                                                     .clicked()
                                                 {
                                                     create_tok = true;
@@ -6969,6 +6968,10 @@ impl CloudCoveApp {
         }
         if close_dlg {
             ui.close_dialog(DLG_SHARES_HUB);
+            self.shares_hub.last_token = None;
+        }
+        if ui.dialog_dismissed(DLG_SHARES_HUB) {
+            self.shares_hub.last_token = None;
         }
     }
 }
@@ -7478,5 +7481,24 @@ mod tests {
             format_global_speed(&statuses).as_deref(),
             Some("↑ 2.0 MB/s  ↓ 3.0 MB/s  33%")
         );
+    }
+
+    #[test]
+    fn open_shares_hub_clears_last_token() {
+        let rt = Arc::new(Runtime::new().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "cloudcove-shares-hub-token-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let manager = SyncManager::new(rt.handle().clone());
+        let mut app = CloudCoveApp::new(rt, dir.clone(), manager);
+        app.config.account = None;
+        app.shares_hub.last_token = Some("cc_img_secret".into());
+
+        app.open_shares_hub();
+
+        assert!(app.shares_hub.last_token.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
