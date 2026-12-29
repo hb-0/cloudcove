@@ -23,6 +23,8 @@ export interface Env {
   ACCOUNT: DurableObjectNamespace<Account>;
   LIBRARY: DurableObjectNamespace<Library>;
   LIMITER: DurableObjectNamespace<Limiter>;
+  /** Optional Cloudflare Images binding for on-demand public image resizing/quality variants. */
+  IMAGES?: ImagesBinding;
   /** Defaults to `closed` (single-owner: only the first account can self-register); set `open` to allow public sign-up. */
   SIGNUP?: string;
   /** Default per-user storage quota in bytes. */

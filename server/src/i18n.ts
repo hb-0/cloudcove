@@ -145,6 +145,28 @@ const ERROR_ZH_TO_EN: Record<string, string> = {
   "父提交不存在": "Parent commit not found",
   "缺少目录树对象": "Missing tree object",
   "目标历史版本不存在": "Target snapshot not found",
+  "DO Blobs 存储模式下不支持外链分享与图床功能，请先切换到 R2 或外部 S3 存储":
+    "Share links and image hosting are not supported on DO Blobs storage; switch to R2 or external S3 first",
+  "目录前缀不合法": "Invalid folder prefix",
+  "有效期参数不合法": "Invalid expiration parameter",
+  "不支持的图片宽度参数，允许值: 480, 960, 1440, 1920":
+    "Unsupported image width; allowed values: 480, 960, 1440, 1920",
+  "不支持的图片质量参数，允许值: 75, 90":
+    "Unsupported image quality; allowed values: 75, 90",
+  "请指定资料库": "Please specify a library",
+  "暂不支持直接分享目录": "Sharing directories directly is not supported",
+  "分享链接不存在": "Share link not found",
+  "令牌名称过长": "Token name is too long",
+  "请指定目标资料库": "Please specify a target library",
+  "上传令牌不存在": "Upload token not found",
+  "上传令牌无效或已过期": "Upload token is invalid or expired",
+  "无法解析上传表单": "Failed to parse upload form",
+  "未找到上传的图片文件": "No image file found in upload",
+  "图片文件不能为空": "Image file cannot be empty",
+  "单张图片不能超过 32 MB": "Single image cannot exceed 32 MB",
+  "仅支持上传图片格式（png/jpg/jpeg/gif/webp/avif/bmp/ico/svg）":
+    "Only image formats are supported (png/jpg/jpeg/gif/webp/avif/bmp/ico/svg)",
+  "目标文件路径不合法": "Invalid target file path",
 };
 
 export function localizeErrorMessage(message: string, lang: Lang): string {

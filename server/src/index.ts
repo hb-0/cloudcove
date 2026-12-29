@@ -41,6 +41,18 @@ import { pullChanges } from "./pull";
 import { renderFavicon } from "./icon";
 import { ensureSchema } from "./schema";
 import {
+  handleCreateImageToken,
+  handleCreateShare,
+  handleDeleteImageToken,
+  handleDeleteShare,
+  handleImageUpload,
+  handleListImageTokens,
+  handleListShares,
+  handlePublicShare,
+  handleUpdateShare,
+  shareCapabilities,
+} from "./shares";
+import {
   handleAdminStorageCancelJob,
   handleAdminStorageDeleteProfile,
   handleAdminStorageGet,
@@ -161,6 +173,16 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
     return renderFavicon(m === "HEAD");
   }
 
+  // Public share links & image host direct URLs (no auth required; gated by token & R2/S3 mode)
+  if ((m === "GET" || m === "HEAD") && parts[0] === "s" && (parts.length === 2 || parts.length === 3)) {
+    return handlePublicShare(req, env, ctx, parts[1], url);
+  }
+
+  // Image host upload API (supports dedicated `cc_img_` upload tokens or normal auth)
+  if (is("POST", "v1", "images", "upload")) {
+    return handleImageUpload(env, ctx, req, url);
+  }
+
   // Public status & auth endpoints
   if (is("GET", "v1", "status")) {
     const userCount = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE deleted_at IS NULL").first<{ n: number }>();
@@ -171,6 +193,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
       hash_algorithm: P.hash_algorithm,
       storage: storageBackend(env),
       storage_backend: activeBackendId(env),
+      shares: shareCapabilities(env),
       signup: signupOpen || (userCount?.n ?? 0) === 0 ? "open" : "closed",
       bootstrap: (userCount?.n ?? 0) === 0,
       limits: {
@@ -224,6 +247,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
       usage,
       storage: storageBackend(env),
       storage_backend: activeBackendId(env),
+      shares: shareCapabilities(env),
       webdav_url: `${url.origin}/dav`,
       limits: {
         max_file_bytes: P.max_file_bytes,
@@ -304,6 +328,16 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL, la
     const res = await registerUser(env, req, { asAdmin: true });
     return json({ user: res.user }, 201);
   }
+
+  // Public share links management & image upload tokens
+  if (is("GET", "v1", "shares")) return handleListShares(env, who, url);
+  if (is("POST", "v1", "shares")) return handleCreateShare(env, who, req, url);
+  if (is("PATCH", "v1", "shares", "*")) return handleUpdateShare(env, who, req, parts[2], url);
+  if (is("DELETE", "v1", "shares", "*")) return handleDeleteShare(env, who, parts[2]);
+
+  if (is("GET", "v1", "image-tokens")) return handleListImageTokens(env, who);
+  if (is("POST", "v1", "image-tokens")) return handleCreateImageToken(env, who, req);
+  if (is("DELETE", "v1", "image-tokens", "*")) return handleDeleteImageToken(env, who, parts[2]);
 
   // Admin storage management & manual migration / purge
   if (parts[0] === "v1" && parts[1] === "admin" && parts[2] === "storage") {

@@ -7,6 +7,7 @@ A Seafile-inspired serverless sync cloud drive backend built on **Cloudflare Wor
 - **Built-in Web Drive UI** (`/`)
 - **RFC 4918 WebDAV Server** (`/dav` and `/dav/<library>/...`, compatible with macOS Finder, Windows, and rclone)
 - **Content-Addressed Incremental Sync API & WebSocket Live Push** (`/v1/*`, powering the Rust desktop client)
+- **Public Share Links & Image Host API** (`/s/:token`, `/v1/shares`, `/v1/image-tokens`, `/v1/images/upload`; R2 / S3 modes only)
 
 ## Local Development & Testing
 
@@ -141,3 +142,35 @@ docker run -d --name cloudcove --restart unless-stopped \
 
 - By default, `SIGNUP = "closed"` (personal drive mode): only the first account can self-register on a fresh deployment, after which public registration closes automatically. To allow open sign-ups, set `SIGNUP = "open"` in the corresponding `wrangler*.jsonc` (or create extra accounts via `POST /v1/admin/users`).
 - Default `DEFAULT_QUOTA_BYTES` is 9 GiB for both the R2 and S3 editions (leaving headroom under a 10 GB free tier for deletions/GC; adjust upward for larger buckets like Oracle's 20 GB Always Free tier) and 4 GiB for the DO Blobs fallback (under the 5 GB free DO SQLite cap). Updating this variable applies automatically on redeploy.
+
+## Public Share Links & Image Host (R2 / S3 Only)
+
+Enabled automatically on **R2** and **external S3** backends, and disabled on the **DO Blobs** fallback (creating links/tokens, uploading images, and serving `/s/*` return `403` in DO Blobs mode; existing links/tokens can still be listed and revoked).
+
+- **Share Links (`/s/:token` & `/s/:token/:filename`)**:
+  - Create links from any file row (**Share**) or manage them in the topbar **Shares** modal.
+  - Supports **1 hour / 1 day / 7 days / 30 days / Permanent** expiration, instant revocation, and `?download=1` attachment downloads.
+  - Images render inline with one-click **URL / Markdown / HTML** copy. Revoked/deleted links return `404`; expired links return `410`.
+- **Discrete Image Variants & Caching**:
+  - Raster images (`jpg`/`jpeg`/`png`/`webp`/`avif`/`bmp`) accept a strict discrete whitelist to prevent cache/quota abuse:
+    - Width (`w`): `480`, `960`, `1440`, `1920` (uses `scale-down`, never upscales)
+    - Quality (`q`): `75`, `90` (defaults to `75` when only `w` is passed)
+    - Values outside the whitelist return `400`; `gif` and `svg` always pass through the original file (`X-Image-Variant: original`).
+  - To enable on-demand resizing on Cloudflare Workers, add the optional Images binding to your `wrangler*.jsonc`:
+    ```jsonc
+    "images": { "binding": "IMAGES" }
+    ```
+  - Generated variants are cached via Cloudflare **Cache API** (`caches.default`) keyed by `sha + w_q`. If `IMAGES` is unbound (e.g., self-hosted `workerd`), Cache API fails, or the Images free quota is hit (`9422`), requests **automatically fall back to the original image** (`X-Image-Variant: original-fallback`).
+  - > Note: R2 egress is free and unlimited, while proxied `/s/*` requests still count toward Workers' daily request limit (100,000 req/day on Free) and `caches.default` requires a custom domain on Cloudflare (it is a no-op on `*.workers.dev`).
+- **Image Host Upload API & PicGo Setup**:
+  - Open **Shares → Image Host & API** in the Web UI to upload images directly (file picker or `Ctrl/Cmd+V` paste) and create dedicated long-lived upload tokens (`cc_img_...`, bound to a target library and optional folder prefix; raw token is shown once and stored only as a SHA-256 hash).
+  - Endpoint: `POST /v1/images/upload` (accepts `multipart/form-data` with field `file`/`image`, or raw binary body with `filename` query / `X-Filename` header). Returns `{ ok, url, markdown, html, variants, share, data: { url } }`.
+  - **PicGo custom Web uploader** example:
+    ```json
+    {
+      "url": "https://<your-domain>/v1/images/upload",
+      "paramName": "file",
+      "jsonPath": "url",
+      "customHeader": "{\"Authorization\":\"Bearer <YOUR_CC_IMG_TOKEN>\"}"
+    }
+    ```

@@ -6,9 +6,20 @@ describe("DO Blobs fallback mode (no R2 bucket bound)", () => {
     const status = (await (await call(null, "GET", "/v1/status")).json()) as any;
     expect(status.ok).toBe(true);
     expect(status.storage).toBe("do");
+    expect(status.shares.enabled).toBe(false);
 
     const u = await registerAndLogin("do_user", "dopass123");
     const lib = await createLib(u.token, "FreeTierDrive");
+
+    // Share links & image hosting must be disabled in DO Blobs mode
+    const denyShare = await call(u.token, "POST", "/v1/shares", { library_id: lib.id, path: "big.dat" });
+    expect(denyShare.status).toBe(403);
+    const denyTok = await call(u.token, "POST", "/v1/image-tokens", { name: "PicGo", library_id: lib.id });
+    expect(denyTok.status).toBe(403);
+    const denyUp = await call(u.token, "POST", `/v1/images/upload?library_id=${lib.id}&filename=a.png`, new Uint8Array([1, 2, 3]), {
+      "Content-Type": "image/png",
+    });
+    expect(denyUp.status).toBe(403);
 
     // Upload a > 1.2 MiB blob so Blobs DO exercises multi-piece SQLite storage (> 1 MiB PIECE)
     const size = 1_250_000;

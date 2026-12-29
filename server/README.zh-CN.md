@@ -6,6 +6,7 @@
 - **内置 Web 网盘界面**（`/`）
 - **RFC 4918 WebDAV 服务**（`/dav` 及 `/dav/<资料库名>/...`，支持 macOS Finder / Windows / rclone）
 - **内容寻址增量同步 API 与 WebSocket 实时推送**（`/v1/*`，供 Rust 客户端使用）
+- **外链分享与极简图床 API**（`/s/:token`、`/v1/shares`、`/v1/image-tokens`、`/v1/images/upload`，仅 R2 / 外部 S3 模式可用）
 
 ## 本地开发与测试
 
@@ -140,3 +141,35 @@ docker run -d --name cloudcove --restart unless-stopped \
 
 - 默认 `SIGNUP = "closed"`（个人私有盘模式）：首次部署后仅允许创建第一个账号，创建完成后自动关闭公开注册；如需开放多用户注册，可在对应 `wrangler*.jsonc` 中改为 `"open"`（或由首个账号调用 `POST /v1/admin/users` 创建）。
 - R2 版与 S3 版默认配额 `DEFAULT_QUOTA_BYTES` 为 9 GiB（低于 10 GB 免费上限，预留删除与 GC 缓冲，使用 Oracle 20 GB 等其他容量时可自行调大）；DO Blobs 兜底版为 4 GiB（低于免费 DO SQLite 5 GB 上限）。修改环境变量后重新部署即可对已有账号生效。
+
+## 外链分享与图床（仅 R2 / 外部 S3 模式）
+
+在 **R2** 或 **外部 S3** 存储模式下自动启用；**DO Blobs** 兜底模式下禁用（创建外链/令牌、上传图片及访问 `/s/*` 会返回 `403`，但仍可查看与撤销已有记录）。
+
+- **文件外链（`/s/:token` 与 `/s/:token/:filename`）**：
+  - 可在文件行点击「分享」，或在顶栏「外链与图床」弹窗中统一管理。
+  - 支持 **1 小时 / 1 天 / 7 天 / 30 天 / 永久** 有效期、随时撤销，以及 `?download=1` 强制下载。
+  - 图片外链支持一键复制 **直链 / Markdown / HTML**。已撤销或文件已删返回 `404`，已过期返回 `410`。
+- **离散图片规格参数与缓存**：
+  - 位图格式（`jpg`/`jpeg`/`png`/`webp`/`avif`/`bmp`）支持以下离散白名单参数（防止参数遍历刷额度）：
+    - 宽度（`w`）：`480`、`960`、`1440`、`1920`（按 `scale-down` 缩放，不放大）
+    - 质量（`q`）：`75`、`90`（仅传 `w` 时默认 `75`）
+    - 非白名单值返回 `400`；`gif` 和 `svg` 始终透传原图（`X-Image-Variant: original`）。
+  - 如需在 Cloudflare Workers 上启用真正的服务端按需缩放，可在对应 `wrangler*.jsonc` 中添加可选绑定：
+    ```jsonc
+    "images": { "binding": "IMAGES" }
+    ```
+  - 生成的变体会通过 Cloudflare **Cache API**（`caches.default`）按 `sha + w_q` 缓存；未绑定 `IMAGES`（如自托管 `workerd`）、Cache API 不可用或触发 Images 免费额度上限（`9422`）时，均**自动降级返回原图**（`X-Image-Variant: original-fallback`）。
+  - > 提示：R2 出站流量费免费无限制，但经 Worker 代理的 `/s/*` 请求仍计入 Workers 免费版每日请求数上限（10 万次/天）；`caches.default` 需绑定自定义域名后才会实际命中缓存（`*.workers.dev` 下不生效但仍可正常返回）。
+- **图床上传 API 与 PicGo 配置**：
+  - 在 Web 页面打开「外链与图床 → 图床与 API」，可直接选图上传或 `Ctrl/Cmd+V` 粘贴截图上传，也可创建专用长期上传令牌（`cc_img_...`，绑定目标资料库与可选目录前缀，明文仅创建时展示一次，数据库仅存 SHA-256 哈希）。
+  - 上传接口：`POST /v1/images/upload`（支持 `multipart/form-data` 字段 `file`/`image`，也支持原始二进制体配合 `filename` 查询参数或 `X-Filename` 头），返回 `{ ok, url, markdown, html, variants, share, data: { url } }`。
+  - **PicGo 自定义 Web 图床**配置示例：
+    ```json
+    {
+      "url": "https://<你的域名>/v1/images/upload",
+      "paramName": "file",
+      "jsonPath": "url",
+      "customHeader": "{\"Authorization\":\"Bearer <YOUR_CC_IMG_TOKEN>\"}"
+    }
+    ```

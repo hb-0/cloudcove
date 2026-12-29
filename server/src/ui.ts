@@ -470,6 +470,15 @@ code.box{
   padding:10px 12px;border-radius:12px;border:1px solid var(--border);
   background:var(--surface-container);font-size:12.5px;margin-top:8px;
 }
+.share-controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.share-controls select{width:auto;min-width:108px;padding:5px 8px;font-size:12.5px}
+.share-note{font-size:12px;color:var(--muted);background:var(--surface-low);border:1px solid var(--border);border-radius:10px;padding:9px 12px;margin:8px 0}
+.share-warn{font-size:12.5px;color:#b45309;background:color-mix(in srgb,#f59e0b 12%,transparent);border:1px solid color-mix(in srgb,#f59e0b 35%,transparent);border-radius:10px;padding:10px 12px;margin:8px 0}
+pre.picgo-box{
+  white-space:pre-wrap;word-break:break-all;
+  background:var(--surface-low);border:1px solid var(--border);
+  padding:10px 12px;border-radius:10px;font:12px/1.5 ui-monospace,"SF Mono",Menlo,monospace;margin:8px 0;
+}
 @media(max-width:600px){.bk-form{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -516,6 +525,10 @@ code.box{
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
         <span id="quotaText" class="mono">0 B</span>
         <span class="bar"><i id="quotaBar"></i><i id="quotaHistBar" class="hist"></i></span>
+      </button>
+      <button class="sm" id="btnShares" type="button">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        <span data-i18n="btnShares"></span>
       </button>
       <button class="sm" id="btnSettings" type="button">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -580,7 +593,7 @@ code.box{
         <div class="dropzone" id="dropzone">
           <div class="table-wrap">
             <table>
-              <thead><tr><th data-i18n="thName"></th><th style="width:116px" data-i18n="thSize"></th><th style="width:196px" data-i18n="thMtime"></th><th style="width:236px;text-align:right" data-i18n="thActions"></th></tr></thead>
+              <thead><tr><th data-i18n="thName"></th><th style="width:116px" data-i18n="thSize"></th><th style="width:196px" data-i18n="thMtime"></th><th style="width:284px;text-align:right" data-i18n="thActions"></th></tr></thead>
               <tbody id="fileBody"></tbody>
             </table>
           </div>
@@ -777,6 +790,59 @@ const I18N = {
     bkTestOk: "Connection OK ({ms} ms)",
     bkSaved: "S3 profile saved",
     bkNoR2Hint: "Tip: To switch back to R2, deploy this Worker with the R2 OBJECTS binding enabled.",
+    btnShares: "Shares",
+    btnShare: "Share",
+    shModalTitle: "Share Link · {name}",
+    shHubTitle: "Shares & Image Host",
+    shTabLinks: "Share Links",
+    shTabImages: "Image Host & API",
+    shDisabledWarn: "Share links and image hosting are only enabled on R2 or external S3 storage (disabled on DO Blobs).",
+    shExpiryLabel: "Expiration",
+    shExp1h: "1 hour",
+    shExp1d: "1 day",
+    shExp7d: "7 days",
+    shExp30d: "30 days",
+    shExpPerm: "Permanent",
+    shForceDownload: "Force attachment download",
+    shCreateLink: "Create Link",
+    shLinkCreated: "Share link created",
+    shRevoke: "Revoke",
+    shRevoked: "Revoked",
+    shConfirmRevoke: "Revoke this share link? Existing embeds will stop working.",
+    shCopyUrl: "Copy URL",
+    shCopyToken: "Copy Token",
+    shCopyMd: "Copy Markdown",
+    shCopyHtml: "Copy HTML",
+    shCopyPicgo: "Copy PicGo Config",
+    shCopied: "Copied",
+    shNoLinks: "No active share links yet.",
+    shPermanent: "Permanent",
+    shExpired: "Expired",
+    shExpiresAt: "Expires {time}",
+    shWidth: "Width",
+    shOrig: "Original",
+    shQuality: "Quality",
+    shNoImagesBinding: "Server has no Cloudflare IMAGES binding; variant parameters will serve the original image (fallback mode).",
+    shImagesBindingOn: "On-demand resizing enabled via Cloudflare IMAGES binding (widths: 480/960/1440/1920, quality: 75/90).",
+    shUploadTitle: "Quick Image Upload",
+    shUploadBtn: "Upload Image",
+    shUploading: "Uploading...",
+    shUploadDone: "Image uploaded",
+    shTargetLib: "Target Library",
+    shPrefix: "Folder prefix (optional)",
+    shTokensTitle: "Upload Tokens (PicGo / API)",
+    shTokenName: "Token name",
+    shCreateToken: "Create Token",
+    shTokenOnceWarn: "Copy this token now — it will not be shown again.",
+    shTokenRevoked: "Token revoked",
+    shNoTokens: "No upload tokens yet.",
+    shPicgoTitle: "PicGo Custom Web Uploader",
+    shNoLibs: "Create a library first before uploading images.",
+    shPickImageFirst: "Please choose an image file first.",
+    shLastUsed: "Last used {time}",
+    shNeverUsed: "Never used",
+    shConfirmRevokeToken: 'Revoke upload token "{name}"?',
+    shPasteHint: "Tip: you can also paste an image with Ctrl/Cmd+V while this tab is open.",
   },
   zh: {
     pageTitle: "CloudCove 网盘",
@@ -948,6 +1014,59 @@ const I18N = {
     bkTestOk: "连接成功（{ms} ms）",
     bkSaved: "S3 配置已保存",
     bkNoR2Hint: "提示：如需从 S3 切回 R2，部署 Worker 时需保留 R2（OBJECTS）绑定。",
+    btnShares: "外链与图床",
+    btnShare: "分享",
+    shModalTitle: "外链分享 · {name}",
+    shHubTitle: "外链与图床",
+    shTabLinks: "外链列表",
+    shTabImages: "图床与 API",
+    shDisabledWarn: "外链分享与图床功能仅在 R2 或外部 S3 模式下可用（DO Blobs 模式下已禁用）。",
+    shExpiryLabel: "有效期",
+    shExp1h: "1 小时",
+    shExp1d: "1 天",
+    shExp7d: "7 天",
+    shExp30d: "30 天",
+    shExpPerm: "永久",
+    shForceDownload: "强制作为附件下载",
+    shCreateLink: "生成外链",
+    shLinkCreated: "外链已生成",
+    shRevoke: "撤销",
+    shRevoked: "已撤销",
+    shConfirmRevoke: "确定撤销该外链吗？已嵌入外部的图片或链接将失效。",
+    shCopyUrl: "复制链接",
+    shCopyToken: "复制令牌",
+    shCopyMd: "复制 Markdown",
+    shCopyHtml: "复制 HTML",
+    shCopyPicgo: "复制 PicGo 配置",
+    shCopied: "已复制",
+    shNoLinks: "暂无有效外链。",
+    shPermanent: "永久",
+    shExpired: "已过期",
+    shExpiresAt: "到期：{time}",
+    shWidth: "宽度",
+    shOrig: "原图",
+    shQuality: "质量",
+    shNoImagesBinding: "当前服务端未绑定 Cloudflare IMAGES，分辨率/质量参数将自动降级返回原图。",
+    shImagesBindingOn: "已启用 Cloudflare IMAGES 按需转换与缓存（宽度：480/960/1440/1920，质量：75/90）。",
+    shUploadTitle: "快速上传图片",
+    shUploadBtn: "上传并生成外链",
+    shUploading: "上传中...",
+    shUploadDone: "图片上传成功",
+    shTargetLib: "目标资料库",
+    shPrefix: "目录前缀（可选）",
+    shTokensTitle: "上传令牌（PicGo / API）",
+    shTokenName: "令牌名称",
+    shCreateToken: "生成令牌",
+    shTokenOnceWarn: "请立即复制保存该令牌，关闭后将不再显示。",
+    shTokenRevoked: "令牌已撤销",
+    shNoTokens: "暂无上传令牌。",
+    shPicgoTitle: "PicGo 自定义图床配置",
+    shNoLibs: "请先创建一个资料库后再上传图片。",
+    shPickImageFirst: "请先选择要上传的图片文件。",
+    shLastUsed: "最近使用：{time}",
+    shNeverUsed: "尚未使用",
+    shConfirmRevokeToken: "确定撤销上传令牌「{name}」吗？",
+    shPasteHint: "提示：打开本标签页时也可以直接按 Ctrl/Cmd+V 粘贴截图上传。",
   },
 };
 
@@ -1149,8 +1268,8 @@ function showModal(titleFn, renderFn) {
   render();
   if (!$("modal").open) $("modal").showModal();
 }
-$("modalClose").onclick = () => { stopBkPoll(); state.modalRenderer = null; $("modal").close(); };
-$("modal").onclose = () => { stopBkPoll(); state.modalRenderer = null; };
+$("modalClose").onclick = () => { stopBkPoll(); stopSharePaste(); state.modalRenderer = null; $("modal").close(); };
+$("modal").onclose = () => { stopBkPoll(); stopSharePaste(); state.modalRenderer = null; };
 
 function setAuthMode(mode) {
   state.mode = mode;
@@ -1523,6 +1642,7 @@ function openBackendModal() {
           try {
             await api("/v1/admin/storage/switch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ backend_id: bk.id }) });
             await refreshMe();
+            renderFiles();
             toast(t("bkSwitched", { name: bk.label }));
             await loadData();
           } catch (err) { toast(err.message); btnSw.disabled = false; }
@@ -2032,6 +2152,11 @@ function renderFiles() {
     if (it.kind === "file") {
       const dl = document.createElement("button"); dl.className = "xs dl-btn"; dl.textContent = t("btnDownload");
       dl.onclick = () => { location.href = "/v1/libraries/" + state.lib.id + "/fs/file?download=1&path=" + encodeURIComponent(fullPath); };
+      if (state.me?.shares?.enabled) {
+        const sh = document.createElement("button"); sh.className = "xs ghost"; sh.textContent = t("btnShare");
+        sh.onclick = () => openShareModal(fullPath, it.name);
+        ops.append(sh);
+      }
       const hi = document.createElement("button"); hi.className = "xs ghost"; hi.textContent = t("btnHistory");
       hi.onclick = () => showFileHistory(fullPath);
       ops.append(dl, hi);
@@ -2437,6 +2562,469 @@ async function loadApp() {
   $("appView").classList.remove("hidden");
   await refreshLibs();
 }
+
+// ---- Shares & Image Host UI ----
+
+let sharePasteHandler = null;
+function stopSharePaste() {
+  if (sharePasteHandler) {
+    document.removeEventListener("paste", sharePasteHandler);
+    sharePasteHandler = null;
+  }
+}
+
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(t("shCopied"))).catch(() => fallbackCopy(text));
+  } else {
+    fallbackCopy(text);
+  }
+}
+function fallbackCopy(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.append(ta); ta.select();
+  try { document.execCommand("copy"); toast(t("shCopied")); } catch {}
+  ta.remove();
+}
+
+function shareExpiryText(sh) {
+  if (!sh.expires_at) return t("shPermanent");
+  if (sh.expires_at <= Date.now()) return t("shExpired");
+  return t("shExpiresAt", { time: fmtTime(sh.expires_at) });
+}
+
+function buildExpirySelect(defaultVal) {
+  const sel = document.createElement("select");
+  const opts = [
+    ["3600", t("shExp1h")],
+    ["86400", t("shExp1d")],
+    ["604800", t("shExp7d")],
+    ["2592000", t("shExp30d")],
+    ["0", t("shExpPerm")],
+  ];
+  for (const [v, label] of opts) {
+    const o = document.createElement("option");
+    o.value = v; o.textContent = label;
+    if (String(defaultVal) === v) o.selected = true;
+    sel.append(o);
+  }
+  return sel;
+}
+
+function renderShareCard(sh, caps, onRevoked) {
+  const card = document.createElement("div"); card.className = "bk-card";
+  card.style.display = "block";
+  const top = document.createElement("div");
+  top.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap";
+  const info = document.createElement("div");
+  const title = document.createElement("strong"); title.textContent = sh.filename;
+  const meta = document.createElement("div"); meta.className = "bk-meta mono";
+  meta.textContent = (sh.path ? "/" + sh.path + " · " : "") + shareExpiryText(sh);
+  info.append(title, meta);
+
+  const act = document.createElement("div"); act.className = "bk-actions";
+  const btnRevoke = document.createElement("button"); btnRevoke.className = "xs danger"; btnRevoke.textContent = t("shRevoke");
+  btnRevoke.onclick = async () => {
+    if (!confirm(t("shConfirmRevoke"))) return;
+    try {
+      await api("/v1/shares/" + sh.id, { method: "DELETE" });
+      toast(t("shRevoked"));
+      if (onRevoked) onRevoked();
+    } catch (err) { toast(err.message); }
+  };
+  act.append(btnRevoke);
+  top.append(info, act);
+
+  let selW = "";
+  let selQ = "75";
+  const code = document.createElement("code"); code.className = "box";
+  const currentUrl = () => {
+    if (!sh.variants || !selW) return sh.url;
+    return sh.url + "?w=" + selW + "&q=" + selQ;
+  };
+  const currentMd = () => sh.kind === "image" ? "![" + sh.filename + "](" + currentUrl() + ")" : "[" + sh.filename + "](" + currentUrl() + ")";
+  const currentHtml = () => sh.kind === "image" ? '<img src="' + currentUrl() + '" alt="' + sh.filename.replace(/"/g, "&quot;") + '" />' : '<a href="' + currentUrl() + '">' + sh.filename + "</a>";
+  code.textContent = currentUrl();
+
+  const btnRow = document.createElement("div"); btnRow.className = "share-controls";
+  if (sh.variants) {
+    const lw = document.createElement("span"); lw.className = "bk-meta"; lw.textContent = t("shWidth");
+    const sw = document.createElement("select");
+    const oOrig = document.createElement("option"); oOrig.value = ""; oOrig.textContent = t("shOrig"); sw.append(oOrig);
+    for (const w of (caps?.widths || [480, 960, 1440, 1920])) {
+      const o = document.createElement("option"); o.value = String(w); o.textContent = w + "px"; sw.append(o);
+    }
+    const lq = document.createElement("span"); lq.className = "bk-meta"; lq.textContent = t("shQuality");
+    const sq = document.createElement("select"); sq.disabled = true;
+    for (const q of (caps?.qualities || [75, 90])) {
+      const o = document.createElement("option"); o.value = String(q); o.textContent = String(q); sq.append(o);
+    }
+    sw.onchange = () => { selW = sw.value; sq.disabled = !selW; code.textContent = currentUrl(); };
+    sq.onchange = () => { selQ = sq.value; code.textContent = currentUrl(); };
+    btnRow.append(lw, sw, lq, sq);
+  }
+
+  const copyBar = document.createElement("div"); copyBar.className = "bk-actions";
+  const cUrl = document.createElement("button"); cUrl.className = "xs soft"; cUrl.textContent = t("shCopyUrl");
+  cUrl.onclick = () => copyText(currentUrl());
+  copyBar.append(cUrl);
+  if (sh.kind === "image") {
+    const cMd = document.createElement("button"); cMd.className = "xs soft"; cMd.textContent = t("shCopyMd");
+    cMd.onclick = () => copyText(currentMd());
+    const cHtml = document.createElement("button"); cHtml.className = "xs ghost"; cHtml.textContent = t("shCopyHtml");
+    cHtml.onclick = () => copyText(currentHtml());
+    copyBar.append(cMd, cHtml);
+  }
+  card.append(top, code);
+  if (sh.variants) card.append(btnRow);
+  card.append(copyBar);
+  return card;
+}
+
+function openShareModal(fullPath, name) {
+  let data = null;
+  let expVal = "0";
+  let forceDl = false;
+
+  const load = async () => {
+    try {
+      data = await api("/v1/shares?library_id=" + encodeURIComponent(state.lib.id) + "&path=" + encodeURIComponent(fullPath));
+      if (state.modalRenderer) state.modalRenderer();
+    } catch (err) { toast(err.message); }
+  };
+
+  showModal(() => t("shModalTitle", { name }), (body) => {
+    const caps = data?.capabilities || state.me?.shares;
+    if (caps && !caps.enabled) {
+      const warn = document.createElement("div"); warn.className = "share-warn"; warn.textContent = t("shDisabledWarn");
+      body.append(warn);
+      return;
+    }
+    if (caps) {
+      const note = document.createElement("div"); note.className = "share-note";
+      note.textContent = caps.images_binding ? t("shImagesBindingOn") : t("shNoImagesBinding");
+      body.append(note);
+    }
+
+    const row = document.createElement("div"); row.className = "share-controls";
+    const lbl = document.createElement("span"); lbl.className = "bk-meta"; lbl.textContent = t("shExpiryLabel");
+    const sel = buildExpirySelect(expVal);
+    sel.onchange = () => { expVal = sel.value; };
+    const chkWrap = document.createElement("label"); chkWrap.className = "bk-check";
+    const chk = document.createElement("input"); chk.type = "checkbox"; chk.checked = forceDl;
+    chk.onchange = () => { forceDl = chk.checked; };
+    chkWrap.append(chk, document.createTextNode(t("shForceDownload")));
+    const btnCreate = document.createElement("button"); btnCreate.className = "primary sm"; btnCreate.textContent = t("shCreateLink");
+    btnCreate.onclick = async () => {
+      try {
+        await api("/v1/shares", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            library_id: state.lib.id,
+            path: fullPath,
+            expires_in_seconds: Number(expVal) || null,
+            download: forceDl,
+          }),
+        });
+        toast(t("shLinkCreated"));
+        await load();
+      } catch (err) { toast(err.message); }
+    };
+    row.append(lbl, sel, chkWrap, btnCreate);
+    body.append(row);
+
+    const sec = document.createElement("div"); sec.className = "bk-section";
+    if (!data) {
+      const p = document.createElement("p"); p.className = "muted"; p.textContent = "...";
+      sec.append(p);
+    } else if (!data.shares.length) {
+      const p = document.createElement("p"); p.className = "muted"; p.textContent = t("shNoLinks");
+      sec.append(p);
+    } else {
+      for (const sh of data.shares) sec.append(renderShareCard(sh, caps, load));
+    }
+    body.append(sec);
+  });
+
+  load();
+}
+
+function openSharesHubModal() {
+  let tab = "links";
+  let sharesData = null;
+  let tokensData = null;
+  let lastCreatedToken = null;
+  let lastUploaded = null;
+  let uploadLibId = state.lib?.id || state.libs[0]?.id || "";
+  let uploadPrefix = "";
+  let uploadExp = "0";
+  let tokName = "PicGo";
+  let tokLibId = state.lib?.id || state.libs[0]?.id || "";
+  let tokPrefix = "";
+  let tokExp = "0";
+  let uploading = false;
+
+  const loadAll = async () => {
+    try {
+      const [s, tk] = await Promise.all([api("/v1/shares"), api("/v1/image-tokens")]);
+      sharesData = s; tokensData = tk;
+      if (state.modalRenderer) state.modalRenderer();
+    } catch (err) { toast(err.message); }
+  };
+
+  const doUploadFile = async (file) => {
+    if (!file) { toast(t("shPickImageFirst")); return; }
+    if (!uploadLibId) { toast(t("shNoLibs")); return; }
+    uploading = true;
+    if (state.modalRenderer) state.modalRenderer();
+    try {
+      const fd = new FormData();
+      fd.append("file", file, file.name || "paste.png");
+      fd.append("library_id", uploadLibId);
+      if (uploadPrefix.trim()) fd.append("prefix", uploadPrefix.trim());
+      if (Number(uploadExp) > 0) fd.append("expires_in_seconds", uploadExp);
+      const res = await fetch("/v1/images/upload", { method: "POST", body: fd, credentials: "same-origin" });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload?.error?.message || ("HTTP " + res.status));
+      lastUploaded = payload.share;
+      toast(t("shUploadDone"));
+      await loadAll();
+      if (state.lib && state.lib.id === uploadLibId) await refreshFiles();
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      uploading = false;
+      if (state.modalRenderer) state.modalRenderer();
+    }
+  };
+
+  stopSharePaste();
+  sharePasteHandler = (e) => {
+    if (!$("modal").open || tab !== "images") return;
+    const caps = sharesData?.capabilities || state.me?.shares;
+    if (!caps?.enabled) return;
+    const items = e.clipboardData?.items || [];
+    for (const it of items) {
+      if (it.type && it.type.startsWith("image/")) {
+        const f = it.getAsFile();
+        if (f) { e.preventDefault(); doUploadFile(f); break; }
+      }
+    }
+  };
+  document.addEventListener("paste", sharePasteHandler);
+
+  showModal(() => t("shHubTitle"), (body) => {
+    const caps = sharesData?.capabilities || state.me?.shares;
+    if (caps && !caps.enabled) {
+      const warn = document.createElement("div"); warn.className = "share-warn"; warn.textContent = t("shDisabledWarn");
+      body.append(warn);
+    }
+
+    const tabs = document.createElement("div"); tabs.className = "tabs"; tabs.style.marginBottom = "12px";
+    const tLinks = document.createElement("button"); tLinks.type = "button"; tLinks.textContent = t("shTabLinks");
+    tLinks.className = tab === "links" ? "active" : "";
+    tLinks.onclick = () => { tab = "links"; if (state.modalRenderer) state.modalRenderer(); };
+    const tImages = document.createElement("button"); tImages.type = "button"; tImages.textContent = t("shTabImages");
+    tImages.className = tab === "images" ? "active" : "";
+    tImages.onclick = () => { tab = "images"; if (state.modalRenderer) state.modalRenderer(); };
+    tabs.append(tLinks, tImages);
+    body.append(tabs);
+
+    if (tab === "links") {
+      if (!sharesData) {
+        const p = document.createElement("p"); p.className = "muted"; p.textContent = "...";
+        body.append(p);
+      } else if (!sharesData.shares.length) {
+        const p = document.createElement("p"); p.className = "muted"; p.textContent = t("shNoLinks");
+        body.append(p);
+      } else {
+        for (const sh of sharesData.shares) body.append(renderShareCard(sh, caps, loadAll));
+      }
+      return;
+    }
+
+    // Tab: Image Host & API
+    if (caps) {
+      const note = document.createElement("div"); note.className = "share-note";
+      note.textContent = caps.images_binding ? t("shImagesBindingOn") : t("shNoImagesBinding");
+      body.append(note);
+    }
+
+    const upSec = document.createElement("div");
+    const upH = document.createElement("h4"); upH.style.margin = "4px 0 8px"; upH.textContent = t("shUploadTitle");
+    upSec.append(upH);
+
+    if (!state.libs.length) {
+      const p = document.createElement("p"); p.className = "muted"; p.textContent = t("shNoLibs");
+      upSec.append(p);
+    } else if (caps?.enabled) {
+      const form = document.createElement("div"); form.className = "bk-form";
+      const fLib = document.createElement("div");
+      const lLib = document.createElement("label"); lLib.textContent = t("shTargetLib");
+      const sLib = document.createElement("select");
+      for (const l of state.libs) {
+        const o = document.createElement("option"); o.value = l.id; o.textContent = l.name;
+        if (l.id === uploadLibId) o.selected = true;
+        sLib.append(o);
+      }
+      sLib.onchange = () => { uploadLibId = sLib.value; };
+      fLib.append(lLib, sLib);
+
+      const fPre = document.createElement("div");
+      const lPre = document.createElement("label"); lPre.textContent = t("shPrefix");
+      const iPre = document.createElement("input"); iPre.placeholder = "images/"; iPre.value = uploadPrefix;
+      iPre.oninput = () => { uploadPrefix = iPre.value; };
+      fPre.append(lPre, iPre);
+
+      const fExp = document.createElement("div");
+      const lExp = document.createElement("label"); lExp.textContent = t("shExpiryLabel");
+      const sExp = buildExpirySelect(uploadExp);
+      sExp.onchange = () => { uploadExp = sExp.value; };
+      fExp.append(lExp, sExp);
+
+      const fFile = document.createElement("div");
+      const lFile = document.createElement("label"); lFile.textContent = t("shUploadBtn");
+      const iFile = document.createElement("input"); iFile.type = "file"; iFile.accept = "image/*";
+      fFile.append(lFile, iFile);
+
+      form.append(fLib, fPre, fExp, fFile);
+      upSec.append(form);
+
+      const upAct = document.createElement("div"); upAct.className = "share-controls";
+      const btnUp = document.createElement("button"); btnUp.className = "primary sm"; btnUp.disabled = uploading;
+      btnUp.textContent = uploading ? t("shUploading") : t("shUploadBtn");
+      btnUp.onclick = () => doUploadFile(iFile.files && iFile.files[0]);
+      const hint = document.createElement("span"); hint.className = "bk-meta"; hint.textContent = t("shPasteHint");
+      upAct.append(btnUp, hint);
+      upSec.append(upAct);
+    }
+    if (lastUploaded) {
+      upSec.append(renderShareCard(lastUploaded, caps, () => { lastUploaded = null; loadAll(); }));
+    }
+    body.append(upSec);
+
+    // Tokens & PicGo section
+    const tokSec = document.createElement("div"); tokSec.className = "bk-section";
+    const tokH = document.createElement("h4"); tokH.textContent = t("shTokensTitle");
+    tokSec.append(tokH);
+
+    if (lastCreatedToken) {
+      const box = document.createElement("div"); box.className = "job-box";
+      const w = document.createElement("div"); w.className = "bk-meta"; w.textContent = t("shTokenOnceWarn");
+      const tc = document.createElement("code"); tc.className = "box"; tc.textContent = lastCreatedToken;
+      const cTok = document.createElement("button"); cTok.className = "xs soft"; cTok.textContent = t("shCopyToken");
+      cTok.onclick = () => copyText(lastCreatedToken);
+      box.append(w, tc, cTok);
+      tokSec.append(box);
+    }
+
+    if (state.libs.length && caps?.enabled) {
+      const tf = document.createElement("div"); tf.className = "bk-form";
+      const fn = document.createElement("div");
+      const ln = document.createElement("label"); ln.textContent = t("shTokenName");
+      const iname = document.createElement("input"); iname.value = tokName;
+      iname.oninput = () => { tokName = iname.value; };
+      fn.append(ln, iname);
+
+      const fl = document.createElement("div");
+      const ll = document.createElement("label"); ll.textContent = t("shTargetLib");
+      const sl = document.createElement("select");
+      for (const l of state.libs) {
+        const o = document.createElement("option"); o.value = l.id; o.textContent = l.name;
+        if (l.id === tokLibId) o.selected = true;
+        sl.append(o);
+      }
+      sl.onchange = () => { tokLibId = sl.value; };
+      fl.append(ll, sl);
+
+      const fp = document.createElement("div");
+      const lp = document.createElement("label"); lp.textContent = t("shPrefix");
+      const ip = document.createElement("input"); ip.placeholder = "images/"; ip.value = tokPrefix;
+      ip.oninput = () => { tokPrefix = ip.value; };
+      fp.append(lp, ip);
+
+      const fe = document.createElement("div");
+      const le = document.createElement("label"); le.textContent = t("shExpiryLabel");
+      const se = buildExpirySelect(tokExp);
+      se.onchange = () => { tokExp = se.value; };
+      fe.append(le, se);
+
+      tf.append(fn, fl, fp, fe);
+      tokSec.append(tf);
+
+      const tact = document.createElement("div"); tact.className = "share-controls";
+      const btnTok = document.createElement("button"); btnTok.className = "primary sm"; btnTok.textContent = t("shCreateToken");
+      btnTok.onclick = async () => {
+        try {
+          const res = await api("/v1/image-tokens", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: tokName.trim() || "PicGo",
+              library_id: tokLibId,
+              prefix: tokPrefix.trim(),
+              expires_in_seconds: Number(tokExp) || null,
+            }),
+          });
+          lastCreatedToken = res.token;
+          await loadAll();
+        } catch (err) { toast(err.message); }
+      };
+      tact.append(btnTok);
+      tokSec.append(tact);
+    }
+
+    const tokList = tokensData?.tokens || [];
+    if (!tokensData) {
+      const p = document.createElement("p"); p.className = "muted"; p.textContent = "...";
+      tokSec.append(p);
+    } else if (!tokList.length) {
+      const p = document.createElement("p"); p.className = "muted"; p.textContent = t("shNoTokens");
+      tokSec.append(p);
+    } else {
+      for (const tk of tokList) {
+        const card = document.createElement("div"); card.className = "bk-card";
+        const info = document.createElement("div");
+        const nm = document.createElement("strong"); nm.textContent = tk.name;
+        const meta = document.createElement("div"); meta.className = "bk-meta mono";
+        const libName = state.libs.find((l) => l.id === tk.library_id)?.name || tk.library_id;
+        meta.textContent = libName + (tk.prefix ? "/" + tk.prefix : "") + " · " + shareExpiryText(tk) + " · " + (tk.last_used_at ? t("shLastUsed", { time: fmtTime(tk.last_used_at) }) : t("shNeverUsed"));
+        info.append(nm, meta);
+        const del = document.createElement("button"); del.className = "xs danger"; del.textContent = t("shRevoke");
+        del.onclick = async () => {
+          if (!confirm(t("shConfirmRevokeToken", { name: tk.name }))) return;
+          try {
+            await api("/v1/image-tokens/" + tk.id, { method: "DELETE" });
+            toast(t("shTokenRevoked"));
+            await loadAll();
+          } catch (err) { toast(err.message); }
+        };
+        card.append(info, del);
+        tokSec.append(card);
+      }
+    }
+
+    // PicGo config snippet
+    const picH = document.createElement("h4"); picH.style.margin = "14px 0 4px"; picH.textContent = t("shPicgoTitle");
+    const picCfg = JSON.stringify({
+      url: location.origin + "/v1/images/upload",
+      paramName: "file",
+      jsonPath: "url",
+      customHeader: JSON.stringify({ Authorization: "Bearer " + (lastCreatedToken || "<YOUR_CC_IMG_TOKEN>") }),
+    }, null, 2);
+    const picPre = document.createElement("pre"); picPre.className = "picgo-box"; picPre.textContent = picCfg;
+    const btnCopyPicgo = document.createElement("button"); btnCopyPicgo.className = "xs soft"; btnCopyPicgo.textContent = t("shCopyPicgo");
+    btnCopyPicgo.onclick = () => copyText(picCfg);
+    tokSec.append(picH, picPre, btnCopyPicgo);
+    body.append(tokSec);
+  });
+
+  loadAll();
+}
+
+$("btnShares").onclick = () => openSharesHubModal();
 
 (async function init() {
   if (readSavedLang()) persistLang(state.lang);

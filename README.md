@@ -12,6 +12,7 @@ A lightweight, self-hosted serverless cloud drive and file sync platform powered
 - **Unified Access**: Built-in zero-build Web Drive UI (`/`), RFC 4918 WebDAV (`/dav` for macOS Finder / Windows / rclone), and content-addressed incremental sync API with WebSocket live push (`/v1/*`).
 - **Native Desktop Sync Client**: Built with Rust + CPUI 0.4 for **macOS** and **Windows** (no Electron, pure CPU rendering) — download prebuilt binaries from [GitHub Releases](https://github.com/hb-0/cloudcove/releases).
 - **Safe & Deduplicated Sync**: Content-addressed deduplication, automatic 8 MiB chunking for files >32 MiB, three-way merge with conflict-copy protection (never silently overwrites local edits), and full snapshot/file version history.
+- **Public Share Links & Image Host (R2 / S3 only)**: Create expiring or permanent public links (`/s/:token/:filename`) with one-click URL / Markdown / HTML copy, discrete image variant parameters (`?w=480|960|1440|1920&q=75|90`) via optional Cloudflare `IMAGES` binding + Cache API caching (gracefully falls back to original), and a PicGo-compatible upload API (`POST /v1/images/upload`) with dedicated upload tokens.
 
 ## Screenshots
 

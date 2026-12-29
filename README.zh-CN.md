@@ -12,6 +12,7 @@
 - **多端统一访问**：内置零构建 Web 网盘（`/`）、RFC 4918 WebDAV 服务（`/dav`，支持 macOS Finder / Windows / rclone）以及内容寻址增量同步 API 与 WebSocket 实时推送（`/v1/*`）。
 - **原生桌面同步客户端**：基于 Rust + CPUI 0.4 开发，支持 **macOS** 与 **Windows**（非 Electron、纯 CPU 渲染），可直接从 [GitHub Releases](https://github.com/hb-0/cloudcove/releases) 下载预编译安装包。
 - **去重与防丢同步**：内容寻址去重秒传、>32 MiB 自动按 8 MiB 流式分块、三方合并冲突副本保护（不静默覆盖任何文件），并支持资料库快照与单文件版本历史恢复。
+- **外链分享与极简图床（仅 R2 / 外部 S3）**：支持生成限时或永久公开外链（`/s/:token/:filename`），一键复制直链 / Markdown / HTML，支持离散图片规格参数（`?w=480|960|1440|1920&q=75|90`，可选绑定 Cloudflare `IMAGES` 按需转换并缓存，未绑定或超额自动降级原图），并提供兼容 PicGo 的上传接口（`POST /v1/images/upload`）与专用上传令牌。
 
 ## 界面预览
 
