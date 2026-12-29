@@ -46,6 +46,7 @@ export function renderUi(_env: Env, initialLang: Lang = "en"): Response {
   --danger-c:#FFDAD6;
   --on-danger-c:#93000A;
   --hover:#F2F5FC;
+  --overlay:rgba(255,255,255,.68);
   --shadow:0 4px 20px rgba(15,23,42,.05);
   --shadow-lg:0 12px 36px rgba(15,23,42,.09);
   --ease:cubic-bezier(.2,0,0,1);
@@ -75,6 +76,7 @@ export function renderUi(_env: Env, initialLang: Lang = "en"): Response {
   --danger-c:#4B1518;
   --on-danger-c:#FFDAD6;
   --hover:#1E2433;
+  --overlay:rgba(23,27,38,.68);
   --shadow:0 6px 24px rgba(0,0,0,.28);
   --shadow-lg:0 16px 42px rgba(0,0,0,.44);
 }
@@ -103,6 +105,7 @@ export function renderUi(_env: Env, initialLang: Lang = "en"): Response {
   --danger-c:#4B1518;
   --on-danger-c:#FFDAD6;
   --hover:#1E2433;
+  --overlay:rgba(23,27,38,.68);
   --shadow:0 6px 24px rgba(0,0,0,.28);
   --shadow-lg:0 16px 42px rgba(0,0,0,.44);
 }}
@@ -295,6 +298,7 @@ aside{
 .content{padding:16px 22px 20px 8px;display:flex;flex-direction:column;min-width:0}
 @media(max-width:860px){.content{padding:12px 14px 20px}}
 .workspace-card{
+  position:relative;
   background:var(--surface);
   border:1px solid var(--border);
   border-radius:20px;
@@ -302,6 +306,25 @@ aside{
   display:flex;flex-direction:column;
   flex:1;min-height:0;overflow:hidden;
 }
+.workspace-card.is-loading > :not(.workspace-overlay){pointer-events:none;user-select:none}
+.workspace-overlay{
+  position:absolute;inset:0;z-index:20;
+  display:flex;align-items:center;justify-content:center;
+  background:var(--overlay);
+  backdrop-filter:blur(2px);
+  -webkit-backdrop-filter:blur(2px);
+  opacity:0;pointer-events:none;
+  transition:opacity .15s var(--ease);
+}
+.workspace-overlay.is-visible{opacity:1;pointer-events:auto}
+.workspace-overlay-inner{
+  display:inline-flex;align-items:center;gap:10px;
+  padding:10px 18px;border-radius:9999px;
+  background:var(--surface);border:1px solid var(--border);
+  box-shadow:var(--shadow-lg);
+  color:var(--text);font-size:13.5px;font-weight:500;
+}
+.workspace-overlay .spinner{width:16px;height:16px}
 .toolbar{
   display:flex;align-items:center;justify-content:space-between;
   gap:12px;flex-wrap:wrap;
@@ -394,7 +417,7 @@ tbody tr:last-child td{border-bottom:none}
   border:2px solid var(--border);border-top-color:var(--primary);
   display:inline-block;animation:cc-spin .7s linear infinite;flex-shrink:0;
 }
-tbody.is-loading{opacity:.55;pointer-events:none;transition:opacity .12s var(--ease)}
+tbody.is-loading{pointer-events:none}
 @keyframes cc-spin{to{transform:rotate(360deg)}}
 .drop-footer{
   margin:10px 18px 14px;
@@ -560,7 +583,13 @@ pre.picgo-box{
       <div id="libList" class="lib-list"></div>
     </aside>
     <section class="content">
-      <div class="workspace-card">
+      <div class="workspace-card" id="workspaceCard">
+        <div class="workspace-overlay" id="workspaceOverlay" role="status" aria-live="polite" aria-hidden="true">
+          <div class="workspace-overlay-inner">
+            <span class="spinner" aria-hidden="true"></span>
+            <span data-i18n="loadingFiles"></span>
+          </div>
+        </div>
         <div class="toolbar">
           <div class="crumbs-wrap">
             <span class="crumb-ico" aria-hidden="true">
@@ -1148,6 +1177,8 @@ function readInitialTheme() {
   return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+const LOADING_OVERLAY_DELAY_MS = 250;
+
 const state = {
   lang: readSavedLang() || (SERVER_LANG === "zh" ? "zh" : "en"),
   theme: readInitialTheme(),
@@ -1161,6 +1192,9 @@ const state = {
   itemsLibId: null,
   loading: false,
   loadingKey: "",
+  loadingOverlay: false,
+  loadingTimer: null,
+  pendingLibId: null,
   listReqId: 0,
   listAbort: null,
   searchQuery: "",
@@ -1316,8 +1350,10 @@ $("btnLogout").onclick = async () => {
   await api("/v1/auth/logout", { method: "POST" }).catch(() => {});
   if (state.listAbort) { state.listAbort.abort(); state.listAbort = null; }
   state.listReqId++;
+  clearLoadingTimer();
   state.me = null; state.lib = null; state.path = ""; state.items = []; state.itemsPath = ""; state.itemsLibId = null;
-  state.loading = false; state.loadingKey = ""; state.searchQuery = ""; state.searchTruncated = false;
+  state.loading = false; state.loadingKey = ""; state.pendingLibId = null; state.searchQuery = ""; state.searchTruncated = false;
+  syncLoadingOverlay();
   $("searchInput").value = "";
   $("appView").classList.add("hidden");
   $("authView").classList.remove("hidden");
@@ -1849,9 +1885,10 @@ function renderLibs() {
     const p = document.createElement("div"); p.className = "muted"; p.style.padding = "12px 8px"; p.style.fontSize = "12.5px"; p.textContent = t("noLibs");
     list.append(p); return;
   }
+  const activeLibId = state.pendingLibId ?? state.lib?.id;
   for (const lib of state.libs) {
     const row = document.createElement("div");
-    row.className = "lib-item" + (state.lib?.id === lib.id ? " active" : "");
+    row.className = "lib-item" + (activeLibId === lib.id ? " active" : "");
     const name = document.createElement("span"); name.className = "lib-name";
     const ico = makeIcon(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"]);
     const txt = document.createElement("span"); txt.textContent = lib.name;
@@ -1873,7 +1910,7 @@ function renderLibs() {
     del.onclick = async (e) => {
       e.stopPropagation();
       if (!confirm(t("confirmDeleteLib", { name: lib.name }))) return;
-      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; clearSearchState(); } await refreshLibs(); await refreshMe(); toast(t("toastDeletedLib")); } catch (err) { toast(err.message); }
+      try { await api("/v1/libraries/" + lib.id, { method: "DELETE" }); if (state.lib?.id === lib.id) { state.lib = null; state.path = ""; state.items = []; state.itemsPath = ""; state.itemsLibId = null; clearSearchState(); } await refreshLibs(); await refreshMe(); toast(t("toastDeletedLib")); } catch (err) { toast(err.message); }
     };
     ops.append(ren, del); row.append(name, ops); list.append(row);
   }
@@ -1884,7 +1921,7 @@ $("btnNewLib").onclick = async () => {
   if (!name || !name.trim()) return;
   try {
     const lib = await api("/v1/libraries", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name.trim() }) });
-    state.lib = lib; state.path = ""; clearSearchState();
+    state.lib = lib; state.path = ""; state.items = []; state.itemsPath = ""; state.itemsLibId = null; clearSearchState();
     await refreshLibs(); toast(t("toastLibCreated"));
   } catch (err) { toast(err.message); }
 };
@@ -2088,19 +2125,35 @@ function listRequestKey(libId, path, query) {
   return JSON.stringify([libId, path, query || ""]);
 }
 
+function clearLoadingTimer() {
+  if (state.loadingTimer !== null) {
+    clearTimeout(state.loadingTimer);
+    state.loadingTimer = null;
+  }
+  state.loadingOverlay = false;
+}
+
+function syncLoadingOverlay() {
+  const card = $("workspaceCard");
+  const ov = $("workspaceOverlay");
+  if (card) card.classList.toggle("is-loading", !!state.loading);
+  if (ov) {
+    const show = !!state.loading && !!state.loadingOverlay;
+    ov.classList.toggle("is-visible", show);
+    ov.setAttribute("aria-hidden", show ? "false" : "true");
+  }
+}
+
 function navigateTo(lib, nextPath) {
   if (!lib) return;
   const targetPath = normNavPath(nextPath);
   const key = listRequestKey(lib.id, targetPath, "");
   // Ignore duplicate clicks while the exact same destination is already loading.
   if (state.loading && state.loadingKey === key) return;
-  const samePlace = state.lib?.id === lib.id && state.path === targetPath && !state.searchQuery;
-  const libChanged = state.lib?.id !== lib.id;
-  state.lib = lib;
-  state.path = targetPath;
-  clearSearchState();
+  const libChanged = (state.pendingLibId ?? state.lib?.id) !== lib.id;
+  state.pendingLibId = lib.id;
   if (libChanged) renderLibs();
-  void refreshFiles({ clearItems: !samePlace });
+  void refreshFiles({ lib, path: targetPath, query: "", clearSearchOnCommit: true });
 }
 
 function renderCrumbs() {
@@ -2124,6 +2177,7 @@ function renderCrumbs() {
 }
 
 function renderFiles() {
+  syncLoadingOverlay();
   renderCrumbs();
   const tbody = $("fileBody"); tbody.innerHTML = "";
   tbody.classList.toggle("is-loading", !!state.loading);
@@ -2145,7 +2199,7 @@ function renderFiles() {
     tr.append(td); tbody.append(tr);
     return;
   }
-  if (state.loading && !state.items.length) {
+  if (state.loading && state.itemsLibId === null && !state.items.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td"); td.colSpan = 4; td.className = "empty";
     const wrap = document.createElement("span"); wrap.className = "loading-inline";
@@ -2258,28 +2312,46 @@ function renderFiles() {
 async function refreshFiles(opts = {}) {
   const reqId = ++state.listReqId;
   if (state.listAbort) { state.listAbort.abort(); state.listAbort = null; }
-  if (!state.lib) {
+  const reqLib = "lib" in opts ? opts.lib : state.lib;
+  if (!reqLib) {
+    clearLoadingTimer();
     state.items = [];
     state.itemsPath = "";
     state.itemsLibId = null;
     state.loading = false;
     state.loadingKey = "";
+    state.pendingLibId = null;
     renderFiles();
     return;
   }
-  const reqLibId = state.lib.id;
-  const reqPath = normNavPath(state.path);
-  const reqQuery = state.searchQuery;
+  const reqLibId = reqLib.id;
+  const reqPath = normNavPath("path" in opts ? opts.path : state.path);
+  const reqQuery = "query" in opts ? String(opts.query || "") : state.searchQuery;
   const ac = new AbortController();
   state.listAbort = ac;
   state.loading = true;
   state.loadingKey = listRequestKey(reqLibId, reqPath, reqQuery);
-  if (opts.clearItems || state.itemsLibId !== reqLibId || state.itemsPath !== reqPath) {
+  if (opts.clearItems) {
     state.items = [];
     state.itemsPath = reqPath;
-    state.itemsLibId = reqLibId;
+    state.itemsLibId = null;
   }
-  renderFiles();
+  // Delay showing the translucent overlay so fast folder switches do not flicker.
+  // Keep an already-visible overlay steady when retargeting to another destination.
+  if (!state.loadingOverlay) {
+    if (state.loadingTimer !== null) {
+      clearTimeout(state.loadingTimer);
+      state.loadingTimer = null;
+    }
+    state.loadingTimer = setTimeout(() => {
+      state.loadingTimer = null;
+      if (reqId !== state.listReqId || !state.loading) return;
+      state.loadingOverlay = true;
+      syncLoadingOverlay();
+    }, LOADING_OVERLAY_DELAY_MS);
+  }
+  if (state.itemsLibId === null && !state.items.length) renderFiles();
+  else syncLoadingOverlay();
   try {
     if (reqQuery) {
       const data = await api(
@@ -2287,6 +2359,9 @@ async function refreshFiles(opts = {}) {
         { signal: ac.signal },
       );
       if (reqId !== state.listReqId) return;
+      state.lib = reqLib;
+      state.path = reqPath;
+      state.searchQuery = reqQuery;
       state.items = data.items || [];
       state.itemsPath = normNavPath(data.path ?? reqPath);
       state.itemsLibId = reqLibId;
@@ -2297,6 +2372,10 @@ async function refreshFiles(opts = {}) {
         { signal: ac.signal },
       );
       if (reqId !== state.listReqId) return;
+      state.lib = reqLib;
+      state.path = reqPath;
+      state.searchQuery = "";
+      if (opts.clearSearchOnCommit) $("searchInput").value = "";
       state.items = data.items || [];
       state.itemsPath = normNavPath(data.path ?? reqPath);
       state.itemsLibId = reqLibId;
@@ -2308,8 +2387,11 @@ async function refreshFiles(opts = {}) {
   } finally {
     if (reqId === state.listReqId) {
       if (state.listAbort === ac) state.listAbort = null;
+      clearLoadingTimer();
       state.loading = false;
       state.loadingKey = "";
+      state.pendingLibId = null;
+      renderLibs();
       renderFiles();
     }
   }
@@ -2317,19 +2399,17 @@ async function refreshFiles(opts = {}) {
 
 function runSearch() {
   const q = $("searchInput").value.trim();
-  state.searchQuery = q;
-  state.searchTruncated = false;
-  refreshFiles();
+  void refreshFiles({ query: q });
 }
 $("btnSearch").onclick = runSearch;
-$("btnClearSearch").onclick = () => { clearSearchState(); refreshFiles(); };
-$("btnBannerClear").onclick = () => { clearSearchState(); refreshFiles(); };
+$("btnClearSearch").onclick = () => { void refreshFiles({ query: "", clearSearchOnCommit: true }); };
+$("btnBannerClear").onclick = () => { void refreshFiles({ query: "", clearSearchOnCommit: true }); };
 $("searchInput").onkeydown = (e) => {
   if (e.key === "Enter") { e.preventDefault(); runSearch(); }
-  else if (e.key === "Escape") { clearSearchState(); refreshFiles(); }
+  else if (e.key === "Escape") { void refreshFiles({ query: "", clearSearchOnCommit: true }); }
 };
 $("searchInput").onsearch = () => {
-  if (!$("searchInput").value.trim() && state.searchQuery) { clearSearchState(); refreshFiles(); }
+  if (!$("searchInput").value.trim() && state.searchQuery) { void refreshFiles({ query: "", clearSearchOnCommit: true }); }
 };
 
 async function previewFile(fullPath, name) {
