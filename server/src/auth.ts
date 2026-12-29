@@ -60,6 +60,46 @@ interface UserRow {
 // upgrade path if needed: issue per-app WebDAV tokens stored by SHA-256 in D1.
 const basicCache = new Map<string, number>();
 
+const SESSION_CACHE_TTL_MS = 60_000;
+const SESSION_CACHE_MAX = 512;
+const sessionCache = new Map<string, { who: Who; lastSeen: number; until: number }>();
+const libCache = new Map<string, { library: LibraryRow; until: number }>();
+
+export function invalidateSessionCache(tokenHash?: string | null) {
+  if (!tokenHash) return;
+  sessionCache.delete(tokenHash);
+}
+
+export function invalidateUserSessions(userId: string) {
+  for (const [k, v] of sessionCache) {
+    if (v.who.user === userId) sessionCache.delete(k);
+  }
+  const prefix = `${userId}:`;
+  for (const k of libCache.keys()) {
+    if (k.startsWith(prefix)) libCache.delete(k);
+  }
+}
+
+export function invalidateLibraryCache(userId: string, libId: string) {
+  libCache.delete(`${userId}:${libId}`);
+}
+
+export function invalidateLibraryCacheById(libId: string) {
+  for (const [k, v] of libCache) {
+    if (v.library.id === libId) libCache.delete(k);
+  }
+}
+
+function setSessionCache(hash: string, who: Who, lastSeen: number) {
+  if (sessionCache.size >= SESSION_CACHE_MAX) sessionCache.clear();
+  sessionCache.set(hash, { who, lastSeen, until: now() + SESSION_CACHE_TTL_MS });
+}
+
+function setLibCache(userId: string, lib: LibraryRow) {
+  if (libCache.size >= SESSION_CACHE_MAX) libCache.clear();
+  libCache.set(`${userId}:${lib.id}`, { library: lib, until: now() + SESSION_CACHE_TTL_MS });
+}
+
 export function defaultQuotaBytes(env: Env): number {
   const q = Number(env.DEFAULT_QUOTA_BYTES);
   return Number.isSafeInteger(q) && q > 0 ? q : P.default_quota_bytes;
@@ -247,10 +287,12 @@ export async function changePassword(env: Env, userId: string, oldPassword: stri
   if (!(await verifyPassword(oldPassword, row!.password_hash))) fail("unauthorized", "原密码错误");
   const nextHash = await hashPassword(newPassword);
   await env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(nextHash, userId).run();
+  invalidateUserSessions(userId);
 }
 
 export async function revokeCurrentSession(env: Env, who: Who) {
   if (!who.session) return;
+  invalidateSessionCache(who.session);
   const t = now();
   await env.DB.prepare("UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND user_id = ?")
     .bind(t, who.session, who.user)
@@ -272,6 +314,19 @@ async function authenticateToken(
 ): Promise<Who> {
   const hash = await sha256hex(token);
   const t = now();
+  const cached = sessionCache.get(hash);
+  if (cached && cached.until > t) {
+    if (t - cached.lastSeen > 5 * 60_000) {
+      cached.lastSeen = t;
+      ctx.waitUntil(
+        env.DB.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?")
+          .bind(t, hash)
+          .run()
+          .catch(() => {}),
+      );
+    }
+    return { ...cached.who, via };
+  }
   const row = await env.DB.prepare(
     `SELECT s.user_id, s.device_id, s.device_name, s.last_seen, u.username, u.display_name, u.role
      FROM sessions s JOIN users u ON u.id = s.user_id
@@ -297,7 +352,7 @@ async function authenticateToken(
         .catch(() => {}),
     );
   }
-  return {
+  const who: Who = {
     user: row.user_id,
     username: row.username,
     display_name: row.display_name,
@@ -307,6 +362,8 @@ async function authenticateToken(
     device_name: row.device_name || via,
     via,
   };
+  setSessionCache(hash, who, t - row.last_seen > 5 * 60_000 ? t : row.last_seen);
+  return who;
 }
 
 export async function authenticateBasic(env: Env, req: Request): Promise<Who | null> {
@@ -397,7 +454,14 @@ export async function authenticateWithLibrary(
   ctx: ExecutionContext,
   libId: string,
   opts?: { allowBasic?: boolean },
-): Promise<{ who: Who; library: LibraryRow; merged: boolean; authMs: number; dbMs: number }> {
+): Promise<{
+  who: Who;
+  library: LibraryRow;
+  authDesc: string;
+  dbDesc: string;
+  authMs: number;
+  dbMs: number;
+}> {
   const authz = req.headers.get("Authorization") ?? "";
   let token: string | null = null;
   let via: "bearer" | "cookie" = "cookie";
@@ -421,7 +485,7 @@ export async function authenticateWithLibrary(
       .first<LibraryRow>();
     const dbMs = performance.now() - t1;
     if (!lib) fail("not_found", "资料库不存在");
-    return { who: basic, library: lib!, merged: false, authMs, dbMs };
+    return { who: basic, library: lib!, authDesc: "basic", dbDesc: "separate", authMs, dbMs };
   }
   if (!token) {
     token = parseCookie(req, SESSION_COOKIE);
@@ -432,6 +496,35 @@ export async function authenticateWithLibrary(
   const t0 = performance.now();
   const hash = await sha256hex(token);
   const t = now();
+  const cachedSession = sessionCache.get(hash);
+  if (cachedSession && cachedSession.until > t) {
+    if (t - cachedSession.lastSeen > 5 * 60_000) {
+      cachedSession.lastSeen = t;
+      ctx.waitUntil(
+        env.DB.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?")
+          .bind(t, hash)
+          .run()
+          .catch(() => {}),
+      );
+    }
+    const authMs = performance.now() - t0;
+    const who: Who = { ...cachedSession.who, via };
+    const cachedLib = libCache.get(`${who.user}:${libId}`);
+    if (cachedLib && cachedLib.until > t) {
+      return { who, library: cachedLib.library, authDesc: "cached", dbDesc: "cached", authMs, dbMs: 0 };
+    }
+    const t1 = performance.now();
+    const lib = await env.DB.prepare(
+      "SELECT * FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+    )
+      .bind(libId, who.user)
+      .first<LibraryRow>();
+    const dbMs = performance.now() - t1;
+    if (!lib) fail("not_found", "资料库不存在");
+    setLibCache(who.user, lib!);
+    return { who, library: lib!, authDesc: "cached", dbDesc: "lib-only", authMs, dbMs };
+  }
+
   const row = await env.DB.prepare(
     `SELECT s.user_id, s.device_id, s.device_name, s.last_seen,
             u.username, u.display_name, u.role,
@@ -471,31 +564,36 @@ export async function authenticateWithLibrary(
         .catch(() => {}),
     );
   }
+  const who: Who = {
+    user: row.user_id,
+    username: row.username,
+    display_name: row.display_name,
+    role: row.role,
+    session: hash,
+    device: row.device_id || hash.slice(0, 16),
+    device_name: row.device_name || via,
+    via,
+  };
+  setSessionCache(hash, who, t - row.last_seen > 5 * 60_000 ? t : row.last_seen);
   if (!row.lib_id) fail("not_found", "资料库不存在");
+  const library: LibraryRow = {
+    id: row.lib_id,
+    user_id: row.user_id,
+    name: row.lib_name ?? "",
+    head: row.lib_head ?? null,
+    seq: row.lib_seq ?? 0,
+    bytes: row.lib_bytes ?? 0,
+    files: row.lib_files ?? 0,
+    created_at: row.lib_created_at ?? 0,
+    updated_at: row.lib_updated_at ?? 0,
+    deleted_at: null,
+  };
+  setLibCache(row.user_id, library);
   return {
-    who: {
-      user: row.user_id,
-      username: row.username,
-      display_name: row.display_name,
-      role: row.role,
-      session: hash,
-      device: row.device_id || hash.slice(0, 16),
-      device_name: row.device_name || via,
-      via,
-    },
-    library: {
-      id: row.lib_id,
-      user_id: row.user_id,
-      name: row.lib_name ?? "",
-      head: row.lib_head ?? null,
-      seq: row.lib_seq ?? 0,
-      bytes: row.lib_bytes ?? 0,
-      files: row.lib_files ?? 0,
-      created_at: row.lib_created_at ?? 0,
-      updated_at: row.lib_updated_at ?? 0,
-      deleted_at: null,
-    },
-    merged: true,
+    who,
+    library,
+    authDesc: "session+lib",
+    dbDesc: "merged",
     authMs,
     dbMs: 0,
   };

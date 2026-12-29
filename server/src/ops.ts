@@ -10,6 +10,7 @@ import {
   type ResolvedNode,
   type TreeMutation,
 } from "./account";
+import { invalidateLibraryCache, invalidateLibraryCacheById } from "./auth";
 import { activeBackendId } from "./blobs";
 import type { Env } from "./env";
 import { ApiError, fail, newId, now, P } from "./http";
@@ -127,6 +128,7 @@ export async function renameLibrary(env: Env, user: string, id: string, rawName:
     throw e;
   }
   const [stats] = row.head ? await accountStub(env, user).treeStats([row.head]) : [{ dirs: 0, finder_items: 0 }];
+  invalidateLibraryCache(user, id);
   return formatLibrary({ ...row, name, updated_at: t }, stats);
 }
 
@@ -136,6 +138,7 @@ export async function deleteLibrary(env: Env, user: string, id: string, immediat
     .bind(t, id, user)
     .run();
   if (!r.meta.changes) fail("not_found", "资料库不存在");
+  invalidateLibraryCache(user, id);
   if (immediate) {
     await libraryStub(env, id).purge(user);
     await env.DB.prepare("DELETE FROM libraries WHERE id = ? AND user_id = ?").bind(id, user).run();
@@ -149,6 +152,7 @@ export async function syncLibraryIndex(env: Env, id: string, moved: Extract<Move
   )
     .bind(moved.head.commit, moved.head.seq, moved.bytes, moved.files, now(), id, moved.head.seq)
     .run();
+  invalidateLibraryCacheById(id);
 }
 
 /**

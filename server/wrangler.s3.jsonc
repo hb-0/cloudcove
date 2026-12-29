@@ -10,6 +10,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-01",
   "compatibility_flags": ["nodejs_compat"],
+  "placement": { "mode": "smart" },
   "observability": { "enabled": true },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Account", "Library", "Limiter"] }

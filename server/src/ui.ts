@@ -1588,8 +1588,8 @@ $("btnStorage").onclick = () => {
   void refreshStorageDetail();
 };
 
-async function refreshMe() {
-  state.me = await api("/v1/me");
+function applyMe(data) {
+  state.me = data;
   const display = state.me.user.display_name || state.me.user.username;
   $("userLabel").textContent = display;
   $("userAvatar").textContent = (display || "U").slice(0, 1).toUpperCase();
@@ -1617,6 +1617,10 @@ async function refreshMe() {
     badge.onkeydown = null;
   }
   renderQuotaPill();
+}
+
+async function refreshMe() {
+  applyMe(await api("/v1/me"));
 }
 
 let bkPollTimer = null;
@@ -1874,13 +1878,16 @@ function openBackendModal() {
   void loadData();
 }
 
-async function refreshLibs() {
-  const data = await api("/v1/libraries");
+function applyLibs(data) {
   state.libs = data.libraries;
   if (state.lib) state.lib = state.libs.find((l) => l.id === state.lib.id) || null;
   if (!state.lib && state.libs.length) state.lib = state.libs[0];
   renderQuotaPill();
   renderLibs();
+}
+
+async function refreshLibs() {
+  applyLibs(await api("/v1/libraries"));
   await refreshFiles();
 }
 
@@ -2851,10 +2858,12 @@ async function showFileHistory(fullPath) {
 }
 
 async function loadApp() {
-  await refreshMe();
+  const [meData, libsData] = await Promise.all([api("/v1/me"), api("/v1/libraries")]);
+  applyMe(meData);
+  applyLibs(libsData);
   $("authView").classList.add("hidden");
   $("appView").classList.remove("hidden");
-  await refreshLibs();
+  await refreshFiles();
 }
 
 // ---- Shares & Image Host UI ----
@@ -3324,16 +3333,19 @@ $("btnShares").onclick = () => openSharesHubModal();
 (async function init() {
   if (readSavedLang()) persistLang(state.lang);
   applyI18n();
-  state.status = await api("/v1/status").catch(() => null);
-  if (state.status?.bootstrap) {
-    $("authHint").textContent = t("authHintBootstrap");
-    setAuthMode("register");
-  } else if (state.status?.signup === "closed") {
-    $("authTabs").classList.add("hidden");
-  }
+  const statusP = api("/v1/status").catch(() => null).then((s) => {
+    state.status = s;
+    if (state.status?.bootstrap) {
+      $("authHint").textContent = t("authHintBootstrap");
+      setAuthMode("register");
+    } else if (state.status?.signup === "closed") {
+      $("authTabs").classList.add("hidden");
+    }
+  });
   try {
     await loadApp();
   } catch {
+    await statusP;
     $("authView").classList.remove("hidden");
   }
 })();

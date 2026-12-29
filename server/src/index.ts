@@ -73,18 +73,35 @@ export { Limiter } from "./limiter";
 
 const FRAMING_OVERHEAD = 64 * 1024;
 
+function isSchemaMissingError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /no such (table|column)/i.test(msg);
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const reqStart = performance.now();
-    await ensureSchema(env.DB);
     const url = new URL(req.url);
+    let schemaMs = 0;
     let storageMs = 0;
-    if (needsActiveStorage(url, req.method)) {
-      const t0 = performance.now();
-      await applyActiveStorage(env);
-      storageMs = performance.now() - t0;
-    } else {
-      withObjects(env);
+    const initStorage = async () => {
+      if (needsActiveStorage(url, req.method)) {
+        const t0 = performance.now();
+        await applyActiveStorage(env);
+        storageMs = performance.now() - t0;
+      } else {
+        withObjects(env);
+      }
+    };
+
+    try {
+      await initStorage();
+    } catch (e) {
+      if (!isSchemaMissingError(e)) throw e;
+      const ts = performance.now();
+      await ensureSchema(env.DB);
+      schemaMs = performance.now() - ts;
+      await initStorage();
     }
 
     // WebDAV routes manage their own OPTIONS/401/DAV headers.
@@ -92,6 +109,10 @@ export default {
       try {
         return await handleWebDav(req, env, ctx);
       } catch (e) {
+        if (isSchemaMissingError(e)) {
+          await ensureSchema(env.DB);
+          return await handleWebDav(req, env, ctx);
+        }
         console.error("webdav error", e);
         return new Response("Internal Server Error", { status: 500 });
       }
@@ -104,8 +125,20 @@ export default {
     const lang = detectRequestLang(req);
     let resp: Response;
     try {
-      resp = await route(req, env, ctx, url, lang, reqStart, storageMs);
+      resp = await route(req, env, ctx, url, lang, reqStart, schemaMs, storageMs);
     } catch (e) {
+      if (isSchemaMissingError(e) && schemaMs === 0) {
+        try {
+          const ts = performance.now();
+          await ensureSchema(env.DB);
+          schemaMs = performance.now() - ts;
+          await initStorage();
+          resp = await route(req, env, ctx, url, lang, reqStart, schemaMs, storageMs);
+          return withCors(env, req, harden(resp));
+        } catch (retryErr) {
+          e = retryErr;
+        }
+      }
       if (e instanceof ApiError) {
         resp = errorResponse(e, lang);
       } else {
@@ -183,13 +216,14 @@ async function handleFsListFast(
   id: string,
   url: URL,
   reqStart: number,
+  schemaMs: number,
   storageMs: number,
 ): Promise<Response> {
   const segs = splitPath(url.searchParams.get("path") ?? "");
   if (!segs) fail("bad_request", "路径不合法");
   const commitParam = url.searchParams.get("commit");
 
-  const { who, library: row, merged, authMs, dbMs } = await authenticateWithLibrary(env, req, ctx, id, {
+  const { who, library: row, authDesc, dbDesc, authMs, dbMs } = await authenticateWithLibrary(env, req, ctx, id, {
     allowBasic: true,
   });
   const account = accountStub(env, who.user);
@@ -235,9 +269,10 @@ async function handleFsListFast(
 
   const totalMs = performance.now() - reqStart;
   const serverTiming = [
+    `schema;dur=${fmtDur(schemaMs)}${schemaMs === 0 ? ';desc="skipped"' : ""}`,
     `storage;dur=${fmtDur(storageMs)}${storageMs === 0 ? ';desc="skipped"' : ""}`,
-    `auth;dur=${fmtDur(authMs)}${merged ? ';desc="session+lib"' : ""}`,
-    `db;dur=${fmtDur(dbMs)}${merged ? ';desc="merged"' : ""}`,
+    `auth;dur=${fmtDur(authMs)};desc="${authDesc}"`,
+    `db;dur=${fmtDur(dbMs)};desc="${dbDesc}"`,
     `do;dur=${fmtDur(doMs)};desc="head+resolve"`,
     `total;dur=${fmtDur(totalMs)}`,
   ].join(", ");
@@ -273,6 +308,7 @@ async function route(
   url: URL,
   lang: Lang,
   reqStart: number,
+  schemaMs: number,
   storageMs: number,
 ): Promise<Response> {
   const m = req.method.toUpperCase();
@@ -333,7 +369,7 @@ async function route(
   // Fast path for folder listing: skips storage lookup, merges session+library D1 query,
   // folds rate limit into Account DO resolve RPC, and returns Server-Timing.
   if (is("GET", "v1", "libraries", "*", "fs", "list")) {
-    return handleFsListFast(req, env, ctx, parts[2], url, reqStart, storageMs);
+    return handleFsListFast(req, env, ctx, parts[2], url, reqStart, schemaMs, storageMs);
   }
 
   // Authenticated routes
