@@ -632,12 +632,17 @@ fn encode_path_segment(name: &str) -> String {
     out
 }
 
-fn library_webdav_url(base: &str, lib_name: &str) -> String {
-    format!(
+fn library_webdav_url(base: &str, lib_name: &str, rel_path: &str) -> String {
+    let mut url = format!(
         "{}/{}",
         base.trim_end_matches('/'),
         encode_path_segment(lib_name)
-    )
+    );
+    for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+        url.push('/');
+        url.push_str(&encode_path_segment(seg));
+    }
+    url
 }
 
 fn format_library_stats(lang: Lang, lib: &LibraryInfo, mac_mode: bool) -> String {
@@ -3519,24 +3524,42 @@ impl CloudCoveApp {
                             });
 
                         ui.row().items_center().gap(8).children(|ui| {
-                            let lib_dav_url =
-                                library_webdav_url(&self.current_webdav_url(), &lib.name);
+                            let lib_dav_url = library_webdav_url(
+                                &self.current_webdav_url(),
+                                &lib.name,
+                                &cur_path,
+                            );
+                            let in_subfolder = !cur_path.is_empty();
                             if ui
                                 .button(lang.t("Copy WebDAV", "复制 WebDAV"))
                                 .outline()
                                 .small()
-                                .tooltip(lang.t(
-                                    "Copy the WebDAV URL for this library",
-                                    "复制当前资料库的 WebDAV 挂载地址",
-                                ))
+                                .tooltip(if in_subfolder {
+                                    lang.t(
+                                        "Copy the WebDAV URL for this folder",
+                                        "复制当前文件夹的 WebDAV 挂载地址",
+                                    )
+                                } else {
+                                    lang.t(
+                                        "Copy the WebDAV URL for this library",
+                                        "复制当前资料库的 WebDAV 挂载地址",
+                                    )
+                                })
                                 .clicked()
                             {
                                 ui.copy_text(&lib_dav_url);
                                 self.push_toast(
-                                    lang.t(
-                                        "Library WebDAV URL copied",
-                                        "已复制当前资料库 WebDAV 地址",
-                                    ),
+                                    if in_subfolder {
+                                        lang.t(
+                                            "Folder WebDAV URL copied",
+                                            "已复制当前文件夹 WebDAV 地址",
+                                        )
+                                    } else {
+                                        lang.t(
+                                            "Library WebDAV URL copied",
+                                            "已复制当前资料库 WebDAV 地址",
+                                        )
+                                    },
                                     ToastKind::Success,
                                 );
                             }
@@ -5653,16 +5676,28 @@ mod tests {
     #[test]
     fn builds_library_webdav_urls_with_encoding() {
         assert_eq!(
-            library_webdav_url("https://pan.example.com/dav", "myfile"),
+            library_webdav_url("https://pan.example.com/dav", "myfile", ""),
             "https://pan.example.com/dav/myfile"
         );
         assert_eq!(
-            library_webdav_url("https://pan.example.com/dav/", "Work Docs"),
+            library_webdav_url("https://pan.example.com/dav/", "Work Docs", ""),
             "https://pan.example.com/dav/Work%20Docs"
         );
         assert_eq!(
-            library_webdav_url("https://pan.example.com/dav", "工作文档"),
+            library_webdav_url("https://pan.example.com/dav", "工作文档", ""),
             "https://pan.example.com/dav/%E5%B7%A5%E4%BD%9C%E6%96%87%E6%A1%A3"
+        );
+        assert_eq!(
+            library_webdav_url("https://pan.example.com/dav", "myfile", "konode"),
+            "https://pan.example.com/dav/myfile/konode"
+        );
+        assert_eq!(
+            library_webdav_url(
+                "https://pan.example.com/dav/",
+                "myfile",
+                "/项目 A/笔记/"
+            ),
+            "https://pan.example.com/dav/myfile/%E9%A1%B9%E7%9B%AE%20A/%E7%AC%94%E8%AE%B0"
         );
     }
 

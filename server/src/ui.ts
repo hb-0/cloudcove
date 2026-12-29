@@ -655,6 +655,9 @@ const I18N = {
     davSingleDesc: "Mount current library only ({name}):",
     davCopySingle: "Copy current library URL",
     davCopiedSingle: "Library WebDAV URL copied",
+    davFolderDesc: "Mount current folder only ({name}):",
+    davCopyFolder: "Copy current folder URL",
+    davCopiedFolder: "Folder WebDAV URL copied",
     noLibs: "No libraries yet — click + New above",
     btnRenameShort: "Rename",
     btnDeleteShort: "Delete",
@@ -811,6 +814,9 @@ const I18N = {
     davSingleDesc: "仅挂载当前资料库（{name}）：",
     davCopySingle: "复制当前资料库地址",
     davCopiedSingle: "已复制当前资料库地址",
+    davFolderDesc: "仅挂载当前文件夹（{name}）：",
+    davCopyFolder: "复制当前文件夹地址",
+    davCopiedFolder: "已复制当前文件夹地址",
     noLibs: "暂无资料库，点击右上角新建",
     btnRenameShort: "重命名",
     btnDeleteShort: "删除",
@@ -1156,7 +1162,6 @@ $("btnLogout").onclick = async () => {
 };
 
 $("btnDavInfo").onclick = () => {
-  const libPart = state.lib ? "/" + encodeURIComponent(state.lib.name) : "";
   showModal(() => t("davTitle"), (el) => {
     const p1 = document.createElement("p"); p1.style.marginTop = "0"; p1.textContent = t("davDesc");
     const c1 = document.createElement("code"); c1.className = "box"; c1.textContent = state.me.webdav_url;
@@ -1164,10 +1169,15 @@ $("btnDavInfo").onclick = () => {
     b1.onclick = () => { navigator.clipboard?.writeText(c1.textContent); toast(t("davCopiedAll")); };
     el.append(p1, c1, b1);
     if (state.lib) {
-      const p2 = document.createElement("p"); p2.className = "muted"; p2.style.marginTop = "16px"; p2.textContent = t("davSingleDesc", { name: state.lib.name });
-      const c2 = document.createElement("code"); c2.className = "box"; c2.textContent = state.me.webdav_url + libPart;
-      const b2 = document.createElement("button"); b2.className = "sm"; b2.textContent = t("davCopySingle");
-      b2.onclick = () => { navigator.clipboard?.writeText(c2.textContent); toast(t("davCopiedSingle")); };
+      const subParts = (state.path || "").split("/").filter(Boolean);
+      const inFolder = subParts.length > 0;
+      const targetName = inFolder ? state.lib.name + "/" + subParts.join("/") : state.lib.name;
+      const targetPart = "/" + [state.lib.name, ...subParts].map(encodeURIComponent).join("/");
+      const p2 = document.createElement("p"); p2.className = "muted"; p2.style.marginTop = "16px";
+      p2.textContent = t(inFolder ? "davFolderDesc" : "davSingleDesc", { name: targetName });
+      const c2 = document.createElement("code"); c2.className = "box"; c2.textContent = state.me.webdav_url + targetPart;
+      const b2 = document.createElement("button"); b2.className = "sm"; b2.textContent = t(inFolder ? "davCopyFolder" : "davCopySingle");
+      b2.onclick = () => { navigator.clipboard?.writeText(c2.textContent); toast(t(inFolder ? "davCopiedFolder" : "davCopiedSingle")); };
       el.append(p2, c2, b2);
     }
   });
