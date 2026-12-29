@@ -521,13 +521,33 @@ async function routeLibrary(
     const segs = splitPath(url.searchParams.get("path") ?? "");
     if (!segs) fail("bad_request", "路径不合法");
     const commitParam = url.searchParams.get("commit");
-    const head = await lib.head();
-    let targetCommit = head.commit;
+    let head: Awaited<ReturnType<typeof lib.head>>;
+    let node: Awaited<ReturnType<typeof account.resolve>>;
     if (commitParam) {
+      head = await lib.head();
       if (!isSha(commitParam) || !(await lib.hasCommit(who.user, commitParam))) fail("not_found", "提交版本不存在");
-      targetCommit = commitParam;
+      node = await account.resolve(commitParam, segs!);
+    } else if (row.head) {
+      // Speculatively resolve the D1-indexed head in parallel with lib.head() to save one DO round-trip.
+      // Fall back to resolving the authoritative head if D1 lags behind a concurrent write.
+      const [authHead, spec] = await Promise.all([
+        lib.head(),
+        account.resolve(row.head, segs!).then(
+          (v) => ({ ok: true as const, v }),
+          (e) => ({ ok: false as const, e }),
+        ),
+      ]);
+      head = authHead;
+      if (head.commit === row.head) {
+        if (!spec.ok) throw spec.e;
+        node = spec.v;
+      } else {
+        node = await account.resolve(head.commit, segs!);
+      }
+    } else {
+      head = await lib.head();
+      node = await account.resolve(head.commit, segs!);
     }
-    const node = await account.resolve(targetCommit, segs!);
     if (!node) fail("not_found", "路径不存在");
     if (node!.kind !== "dir") fail("bad_request", "目标不是目录");
     return json({ path: segs!.join("/"), head, items: node!.items });

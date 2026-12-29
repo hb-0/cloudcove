@@ -388,6 +388,14 @@ tbody tr:last-child td{border-bottom:none}
 .row-actions button.dl-btn{color:var(--primary);border-color:transparent;background:transparent}
 .row-actions button.dl-btn:hover{background:var(--primary-c);color:var(--on-primary-c)}
 .empty{padding:54px 20px;text-align:center;color:var(--muted);font-size:13.5px}
+.loading-inline{display:inline-flex;align-items:center;gap:8px}
+.spinner{
+  width:14px;height:14px;border-radius:9999px;
+  border:2px solid var(--border);border-top-color:var(--primary);
+  display:inline-block;animation:cc-spin .7s linear infinite;flex-shrink:0;
+}
+tbody.is-loading{opacity:.55;pointer-events:none;transition:opacity .12s var(--ease)}
+@keyframes cc-spin{to{transform:rotate(360deg)}}
 .drop-footer{
   margin:10px 18px 14px;
   padding:10px 14px;
@@ -693,6 +701,7 @@ const I18N = {
     promptNewLib: "New library name (e.g. Work Docs, Photos)",
     toastLibCreated: "Library created",
     emptyFolder: "Empty folder — click Upload or drag files here",
+    loadingFiles: "Loading...",
     btnDownload: "Download",
     btnHistory: "History",
     btnRename: "Rename",
@@ -917,6 +926,7 @@ const I18N = {
     promptNewLib: "新建资料库名称（例如：工作文档、照片备份）",
     toastLibCreated: "资料库已创建",
     emptyFolder: "空文件夹 —— 点击「上传文件」或直接将文件拖拽到此区域",
+    loadingFiles: "正在加载...",
     btnDownload: "下载",
     btnHistory: "历史",
     btnRename: "重命名",
@@ -1147,6 +1157,12 @@ const state = {
   lib: null,
   path: "",
   items: [],
+  itemsPath: "",
+  itemsLibId: null,
+  loading: false,
+  loadingKey: "",
+  listReqId: 0,
+  listAbort: null,
   searchQuery: "",
   searchTruncated: false,
   status: null,
@@ -1298,7 +1314,10 @@ $("authForm").onsubmit = async (e) => {
 
 $("btnLogout").onclick = async () => {
   await api("/v1/auth/logout", { method: "POST" }).catch(() => {});
-  state.me = null; state.lib = null; state.items = []; state.searchQuery = ""; state.searchTruncated = false;
+  if (state.listAbort) { state.listAbort.abort(); state.listAbort = null; }
+  state.listReqId++;
+  state.me = null; state.lib = null; state.path = ""; state.items = []; state.itemsPath = ""; state.itemsLibId = null;
+  state.loading = false; state.loadingKey = ""; state.searchQuery = ""; state.searchTruncated = false;
   $("searchInput").value = "";
   $("appView").classList.add("hidden");
   $("authView").classList.remove("hidden");
@@ -1837,7 +1856,7 @@ function renderLibs() {
     const ico = makeIcon(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"]);
     const txt = document.createElement("span"); txt.textContent = lib.name;
     name.append(ico, txt);
-    name.onclick = () => { state.lib = lib; state.path = ""; clearSearchState(); renderLibs(); refreshFiles(); };
+    name.onclick = () => navigateTo(lib, "");
     const ops = document.createElement("span"); ops.className = "lib-ops";
     const ren = document.createElement("button"); ren.className = "icon-btn"; ren.type = "button";
     ren.title = t("btnRenameShort"); ren.setAttribute("aria-label", t("btnRenameShort"));
@@ -1923,19 +1942,30 @@ function openMoveModal(it, fullPath) {
   let dstDir = parentDirOf(fullPath);
   let dirs = [];
   let loading = true;
+  let dirReqId = 0;
+  let dirAbort = null;
 
   const loadDirs = async () => {
+    const reqId = ++dirReqId;
+    if (dirAbort) dirAbort.abort();
+    const ac = new AbortController();
+    dirAbort = ac;
     loading = true;
     if (state.modalRenderer) state.modalRenderer();
     try {
-      const data = await api("/v1/libraries/" + dstLibId + "/fs/list?path=" + encodeURIComponent(dstDir));
+      const data = await api("/v1/libraries/" + dstLibId + "/fs/list?path=" + encodeURIComponent(dstDir), { signal: ac.signal });
+      if (reqId !== dirReqId) return;
       dirs = (data.items || []).filter((x) => x.kind === "dir").sort((a, b) => a.name.localeCompare(b.name));
     } catch (err) {
+      if (err?.name === "AbortError" || reqId !== dirReqId) return;
       dirs = [];
       toast(err.message);
     } finally {
-      loading = false;
-      if (state.modalRenderer) state.modalRenderer();
+      if (reqId === dirReqId) {
+        if (dirAbort === ac) dirAbort = null;
+        loading = false;
+        if (state.modalRenderer) state.modalRenderer();
+      }
     }
   };
 
@@ -2050,11 +2080,34 @@ function attachDropTarget(el, targetDir) {
   };
 }
 
+function normNavPath(p) {
+  return String(p || "").split("/").filter(Boolean).join("/");
+}
+
+function listRequestKey(libId, path, query) {
+  return JSON.stringify([libId, path, query || ""]);
+}
+
+function navigateTo(lib, nextPath) {
+  if (!lib) return;
+  const targetPath = normNavPath(nextPath);
+  const key = listRequestKey(lib.id, targetPath, "");
+  // Ignore duplicate clicks while the exact same destination is already loading.
+  if (state.loading && state.loadingKey === key) return;
+  const samePlace = state.lib?.id === lib.id && state.path === targetPath && !state.searchQuery;
+  const libChanged = state.lib?.id !== lib.id;
+  state.lib = lib;
+  state.path = targetPath;
+  clearSearchState();
+  if (libChanged) renderLibs();
+  void refreshFiles({ clearItems: !samePlace });
+}
+
 function renderCrumbs() {
   const el = $("crumbs"); el.innerHTML = "";
   if (!state.lib) { el.textContent = t("selectOrCreateLib"); return; }
   const root = document.createElement("a"); root.textContent = state.lib.name;
-  root.onclick = () => { state.path = ""; clearSearchState(); refreshFiles(); };
+  root.onclick = () => navigateTo(state.lib, "");
   attachDropTarget(root, "");
   el.append(root);
   const segs = state.path ? state.path.split("/") : [];
@@ -2064,7 +2117,7 @@ function renderCrumbs() {
     const sep = document.createElement("span"); sep.textContent = "/"; sep.className = "sep";
     const link = document.createElement("a"); link.textContent = s;
     const target = acc;
-    link.onclick = () => { state.path = target; clearSearchState(); refreshFiles(); };
+    link.onclick = () => navigateTo(state.lib, target);
     attachDropTarget(link, target);
     el.append(sep, link);
   }
@@ -2073,6 +2126,7 @@ function renderCrumbs() {
 function renderFiles() {
   renderCrumbs();
   const tbody = $("fileBody"); tbody.innerHTML = "";
+  tbody.classList.toggle("is-loading", !!state.loading);
   const hasLib = !!state.lib;
   const searching = hasLib && !!state.searchQuery;
   $("fileActions").classList.toggle("hidden", !hasLib);
@@ -2091,7 +2145,17 @@ function renderFiles() {
     tr.append(td); tbody.append(tr);
     return;
   }
-  const sorted = [...state.items].sort((a, b) =>
+  if (state.loading && !state.items.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td"); td.colSpan = 4; td.className = "empty";
+    const wrap = document.createElement("span"); wrap.className = "loading-inline";
+    const sp = document.createElement("span"); sp.className = "spinner"; sp.setAttribute("aria-hidden", "true");
+    wrap.append(sp, document.createTextNode(t("loadingFiles")));
+    td.append(wrap); tr.append(td); tbody.append(tr);
+    return;
+  }
+  const basePath = state.itemsLibId === state.lib.id ? state.itemsPath : "";
+  const sorted = (state.itemsLibId === null || state.itemsLibId === state.lib.id ? [...state.items] : []).sort((a, b) =>
     a.kind === b.kind
       ? (a.path || a.name).localeCompare(b.path || b.name)
       : a.kind === "dir"
@@ -2106,12 +2170,13 @@ function renderFiles() {
     return;
   }
   for (const it of sorted) {
-    const fullPath = it.path || (state.path ? state.path + "/" + it.name : it.name);
+    // Resolve relative entry names against the directory the items were actually fetched from (never a newer state.path).
+    const fullPath = it.path || (basePath ? basePath + "/" + it.name : it.name);
     const parentDir = parentDirOf(fullPath);
     const tr = document.createElement("tr");
-    tr.draggable = true;
+    tr.draggable = !state.loading;
     tr.ondragstart = (e) => {
-      if (e.target && e.target.closest && e.target.closest("button")) { e.preventDefault(); return; }
+      if (state.loading || (e.target && e.target.closest && e.target.closest("button"))) { e.preventDefault(); return; }
       draggingEntry = { libId: state.lib.id, path: fullPath, name: it.name, kind: it.kind };
       if (e.dataTransfer) {
         e.dataTransfer.effectAllowed = "move";
@@ -2139,7 +2204,8 @@ function renderFiles() {
       wrap.append(sub);
     }
     wrap.onclick = () => {
-      if (it.kind === "dir") { state.path = fullPath; clearSearchState(); refreshFiles(); }
+      if (state.loading) return;
+      if (it.kind === "dir") navigateTo(state.lib, fullPath);
       else previewFile(fullPath, it.name);
     };
     tdName.append(wrap);
@@ -2189,26 +2255,64 @@ function renderFiles() {
   }
 }
 
-async function refreshFiles() {
+async function refreshFiles(opts = {}) {
+  const reqId = ++state.listReqId;
+  if (state.listAbort) { state.listAbort.abort(); state.listAbort = null; }
   if (!state.lib) {
     state.items = [];
+    state.itemsPath = "";
+    state.itemsLibId = null;
+    state.loading = false;
+    state.loadingKey = "";
     renderFiles();
     return;
   }
+  const reqLibId = state.lib.id;
+  const reqPath = normNavPath(state.path);
+  const reqQuery = state.searchQuery;
+  const ac = new AbortController();
+  state.listAbort = ac;
+  state.loading = true;
+  state.loadingKey = listRequestKey(reqLibId, reqPath, reqQuery);
+  if (opts.clearItems || state.itemsLibId !== reqLibId || state.itemsPath !== reqPath) {
+    state.items = [];
+    state.itemsPath = reqPath;
+    state.itemsLibId = reqLibId;
+  }
+  renderFiles();
   try {
-    if (state.searchQuery) {
+    if (reqQuery) {
       const data = await api(
-        "/v1/libraries/" + state.lib.id + "/fs/search?q=" + encodeURIComponent(state.searchQuery) + "&path=" + encodeURIComponent(state.path),
+        "/v1/libraries/" + reqLibId + "/fs/search?q=" + encodeURIComponent(reqQuery) + "&path=" + encodeURIComponent(reqPath),
+        { signal: ac.signal },
       );
-      state.items = data.items;
+      if (reqId !== state.listReqId) return;
+      state.items = data.items || [];
+      state.itemsPath = normNavPath(data.path ?? reqPath);
+      state.itemsLibId = reqLibId;
       state.searchTruncated = !!data.truncated;
     } else {
-      const data = await api("/v1/libraries/" + state.lib.id + "/fs/list?path=" + encodeURIComponent(state.path));
-      state.items = data.items;
+      const data = await api(
+        "/v1/libraries/" + reqLibId + "/fs/list?path=" + encodeURIComponent(reqPath),
+        { signal: ac.signal },
+      );
+      if (reqId !== state.listReqId) return;
+      state.items = data.items || [];
+      state.itemsPath = normNavPath(data.path ?? reqPath);
+      state.itemsLibId = reqLibId;
       state.searchTruncated = false;
     }
-    renderFiles();
-  } catch (err) { toast(err.message); }
+  } catch (err) {
+    if (err?.name === "AbortError" || reqId !== state.listReqId) return;
+    toast(err.message);
+  } finally {
+    if (reqId === state.listReqId) {
+      if (state.listAbort === ac) state.listAbort = null;
+      state.loading = false;
+      state.loadingKey = "";
+      renderFiles();
+    }
+  }
 }
 
 function runSearch() {
