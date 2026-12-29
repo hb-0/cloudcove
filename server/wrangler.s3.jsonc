@@ -27,6 +27,9 @@
       "migrations_dir": "migrations"
     }
   ],
+  "images": {
+    "binding": "IMAGES"
+  },
   "durable_objects": {
     "bindings": [
       { "name": "ACCOUNT", "class_name": "Account" },

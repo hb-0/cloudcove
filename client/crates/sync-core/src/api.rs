@@ -356,10 +356,96 @@ pub struct StorageDetail {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShareCapabilities {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub images_binding: bool,
+    #[serde(default)]
+    pub widths: Vec<u32>,
+    #[serde(default)]
+    pub qualities: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShareLink {
+    pub id: String,
+    pub library_id: String,
+    pub path: String,
+    pub kind: String,
+    pub filename: String,
+    pub content_type: String,
+    #[serde(default)]
+    pub download: bool,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub revoked_at: Option<u64>,
+    #[serde(default)]
+    pub active: bool,
+    pub url: String,
+    pub markdown: String,
+    pub html: String,
+    #[serde(default)]
+    pub variants: Option<HashMap<String, String>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ShareListResponse {
+    pub capabilities: ShareCapabilities,
+    #[serde(default)]
+    pub shares: Vec<ShareLink>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ShareSingleResponse {
+    pub share: ShareLink,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImageTokenInfo {
+    pub id: String,
+    pub name: String,
+    pub library_id: String,
+    #[serde(default)]
+    pub prefix: String,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub last_used_at: Option<u64>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ImageTokenListResponse {
+    pub capabilities: ShareCapabilities,
+    #[serde(default)]
+    pub tokens: Vec<ImageTokenInfo>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ImageTokenCreatedResponse {
+    pub token: String,
+    pub token_info: ImageTokenInfo,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ImageUploadResponse {
+    pub ok: bool,
+    pub url: String,
+    pub markdown: String,
+    pub html: String,
+    pub share: ShareLink,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeResponse {
     pub user: UserInfo,
     pub usage: Usage,
     pub storage: String,
+    #[serde(default)]
+    pub shares: Option<ShareCapabilities>,
     pub webdav_url: String,
 }
 
@@ -766,6 +852,154 @@ impl ApiClient {
             return Err(Self::parse_error(resp).await);
         }
         Ok(())
+    }
+
+    pub async fn list_shares(
+        &self,
+        library_id: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<ShareListResponse> {
+        let mut req = self.req(Method::GET, "/v1/shares");
+        if let (Some(lib), Some(p)) = (library_id, path) {
+            req = req.query(&[("library_id", lib), ("path", p)]);
+        }
+        let resp = req
+            .send()
+            .await
+            .context(self.msg("Failed to connect to server", "连接服务器失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn create_share(
+        &self,
+        library_id: &str,
+        path: &str,
+        expires_in_seconds: Option<u64>,
+        download: bool,
+    ) -> Result<ShareLink> {
+        let resp = self
+            .req(Method::POST, "/v1/shares")
+            .json(&serde_json::json!({
+                "library_id": library_id,
+                "path": path,
+                "expires_in_seconds": expires_in_seconds,
+                "download": download,
+            }))
+            .send()
+            .await
+            .context(self.msg("Failed to connect to server", "连接服务器失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        let out: ShareSingleResponse = resp.json().await?;
+        Ok(out.share)
+    }
+
+    pub async fn revoke_share(&self, id: &str) -> Result<()> {
+        let resp = self
+            .req(Method::DELETE, &format!("/v1/shares/{id}"))
+            .send()
+            .await
+            .context(self.msg("Failed to connect to server", "连接服务器失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(())
+    }
+
+    pub async fn list_image_tokens(&self) -> Result<ImageTokenListResponse> {
+        let resp = self
+            .req(Method::GET, "/v1/image-tokens")
+            .send()
+            .await
+            .context(self.msg("Failed to connect to server", "连接服务器失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn create_image_token(
+        &self,
+        name: &str,
+        library_id: &str,
+        prefix: &str,
+        expires_in_seconds: Option<u64>,
+    ) -> Result<ImageTokenCreatedResponse> {
+        let resp = self
+            .req(Method::POST, "/v1/image-tokens")
+            .json(&serde_json::json!({
+                "name": name,
+                "library_id": library_id,
+                "prefix": prefix,
+                "expires_in_seconds": expires_in_seconds,
+            }))
+            .send()
+            .await
+            .context(self.msg("Failed to connect to server", "连接服务器失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn revoke_image_token(&self, id: &str) -> Result<()> {
+        let resp = self
+            .req(Method::DELETE, &format!("/v1/image-tokens/{id}"))
+            .send()
+            .await
+            .context(self.msg("Failed to connect to server", "连接服务器失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(())
+    }
+
+    pub async fn upload_image_file(
+        &self,
+        local_path: &Path,
+        library_id: &str,
+        prefix: &str,
+        expires_in_seconds: Option<u64>,
+    ) -> Result<ImageUploadResponse> {
+        let bytes = tokio::fs::read(local_path).await.with_context(|| {
+            format!(
+                "{}: {}",
+                self.msg("Failed to read image file", "读取图片文件失败"),
+                local_path.display()
+            )
+        })?;
+        let filename = local_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image.png")
+            .to_string();
+        let mime = image_mime_for_filename(&filename);
+        let mut query: Vec<(&str, String)> = vec![
+            ("library_id", library_id.to_string()),
+            ("filename", filename),
+        ];
+        if !prefix.trim().is_empty() {
+            query.push(("prefix", prefix.trim().to_string()));
+        }
+        if let Some(secs) = expires_in_seconds {
+            query.push(("expires_in_seconds", secs.to_string()));
+        }
+        let resp = self
+            .req(Method::POST, "/v1/images/upload")
+            .query(&query)
+            .header(reqwest::header::CONTENT_TYPE, mime)
+            .body(bytes)
+            .send()
+            .await
+            .context(self.msg("Failed to connect to server", "连接服务器失败"))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        Ok(resp.json().await?)
     }
 
     pub async fn me(&self) -> Result<MeResponse> {
@@ -1460,6 +1694,40 @@ impl ApiClient {
             }
         }
         Ok(uploaded_files)
+    }
+}
+
+pub fn picgo_config_json(server_url: &str, token: &str) -> String {
+    let base = server_url.trim_end_matches('/');
+    let custom_header = serde_json::json!({
+        "Authorization": format!("Bearer {token}"),
+    })
+    .to_string();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "url": format!("{base}/v1/images/upload"),
+        "paramName": "file",
+        "jsonPath": "url",
+        "customHeader": custom_header,
+    }))
+    .unwrap_or_default()
+}
+
+pub fn image_mime_for_filename(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
     }
 }
 

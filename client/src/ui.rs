@@ -5,8 +5,10 @@
 
 use crate::i18n::Lang;
 use cloudcove_sync_core::api::{
-    ApiClient, AuthResponse, GcResponse, LibraryInfo, LibraryStorageInfo, MeResponse, SearchItem,
-    StorageDetail, Usage, join_remote_path, parent_remote_path, unique_local_path,
+    ApiClient, AuthResponse, GcResponse, ImageTokenCreatedResponse, ImageTokenInfo,
+    ImageTokenListResponse, ImageUploadResponse, LibraryInfo, LibraryStorageInfo, MeResponse,
+    SearchItem, ShareCapabilities, ShareLink, ShareListResponse, StorageDetail, Usage,
+    join_remote_path, parent_remote_path, picgo_config_json, unique_local_path,
 };
 use cloudcove_sync_core::config::{
     AccountConfig, AppConfig, SyncBinding, SyncMode, SyncState, default_device_name, new_device_id,
@@ -35,10 +37,92 @@ const DLG_SETTINGS: &str = "settings-dialog";
 const DLG_PASSWORD: &str = "password-dialog";
 const DLG_SPEED_STATS: &str = "speed-stats-dialog";
 const DLG_VERIFY: &str = "verify-dialog";
+const DLG_SHARE: &str = "share-dialog";
+const DLG_SHARES_HUB: &str = "shares-hub-dialog";
 const FD_BIND_FOLDER: &str = "bind-sync-folder";
 const FD_UPLOAD_FILES: &str = "upload-files";
 const FD_UPLOAD_FOLDER: &str = "upload-folder";
 const FD_PICK_DL_DIR: &str = "pick-download-dir";
+const FD_UPLOAD_IMAGE: &str = "upload-image-file";
+
+const SHARE_EXPIRY_PRESETS: [Option<u64>; 5] = [
+    Some(3600),
+    Some(86_400),
+    Some(604_800),
+    Some(2_592_000),
+    None,
+];
+const VARIANT_WIDTH_OPTIONS: [Option<u32>; 5] = [None, Some(480), Some(960), Some(1440), Some(1920)];
+const VARIANT_QUALITY_OPTIONS: [u32; 2] = [75, 90];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharesHubTab {
+    Links,
+    ImageHost,
+}
+
+#[derive(Clone, Debug)]
+struct ShareModalState {
+    lib_id: String,
+    path: String,
+    filename: String,
+    loading: bool,
+    busy: bool,
+    err: Option<String>,
+    caps: Option<ShareCapabilities>,
+    shares: Vec<ShareLink>,
+    expiry_idx: usize,
+    force_download: bool,
+    variant_w_idx: usize,
+    variant_q_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SharesHubState {
+    tab: SharesHubTab,
+    loading: bool,
+    busy: bool,
+    err: Option<String>,
+    caps: Option<ShareCapabilities>,
+    shares: Vec<ShareLink>,
+    tokens: Vec<ImageTokenInfo>,
+    last_uploaded: Option<ShareLink>,
+    last_token: Option<String>,
+    upload_lib_id: String,
+    upload_prefix: String,
+    upload_expiry_idx: usize,
+    tok_name: String,
+    tok_lib_id: String,
+    tok_prefix: String,
+    tok_expiry_idx: usize,
+    variant_w_idx: usize,
+    variant_q_idx: usize,
+}
+
+impl Default for SharesHubState {
+    fn default() -> Self {
+        Self {
+            tab: SharesHubTab::Links,
+            loading: false,
+            busy: false,
+            err: None,
+            caps: None,
+            shares: Vec::new(),
+            tokens: Vec::new(),
+            last_uploaded: None,
+            last_token: None,
+            upload_lib_id: String::new(),
+            upload_prefix: String::new(),
+            upload_expiry_idx: 4, // Permanent
+            tok_name: "PicGo".to_string(),
+            tok_lib_id: String::new(),
+            tok_prefix: String::new(),
+            tok_expiry_idx: 4, // Permanent
+            variant_w_idx: 0,  // Original
+            variant_q_idx: 0,  // 75
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 enum LogContent {
@@ -402,6 +486,34 @@ enum UiEvent {
     ChangePasswordDone {
         result: anyhow::Result<()>,
     },
+    ShareListLoaded {
+        lib_id: String,
+        path: String,
+        result: anyhow::Result<ShareListResponse>,
+    },
+    ShareCreated {
+        lib_id: String,
+        path: String,
+        result: anyhow::Result<ShareLink>,
+    },
+    ShareRevoked {
+        id: String,
+        result: anyhow::Result<()>,
+    },
+    SharesHubLoaded {
+        result: anyhow::Result<(ShareListResponse, ImageTokenListResponse)>,
+    },
+    ImageTokenCreated {
+        result: anyhow::Result<ImageTokenCreatedResponse>,
+    },
+    ImageTokenRevoked {
+        id: String,
+        result: anyhow::Result<()>,
+    },
+    ImageUploaded {
+        lib_id: String,
+        result: anyhow::Result<ImageUploadResponse>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,6 +617,10 @@ pub struct CloudCoveApp {
     pwd_err: Option<String>,
     pwd_busy: bool,
 
+    // Share links & image host dialogs
+    share_modal: Option<ShareModalState>,
+    shares_hub: SharesHubState,
+
     // UI sync flags applied on next frame
     pending_appearance: Option<Appearance>,
     pending_locale: Option<Locale>,
@@ -517,6 +633,8 @@ pub struct CloudCoveApp {
     close_password_dialog_next: bool,
     open_speed_stats_dialog_next: bool,
     open_verify_dialog_next: bool,
+    open_share_dialog_next: bool,
+    open_shares_hub_next: bool,
 }
 
 fn send_event(tx: &mpsc::Sender<UiEvent>, waker: &Arc<Mutex<Option<Waker>>>, ev: UiEvent) {
@@ -847,6 +965,8 @@ impl CloudCoveApp {
             pwd_confirm: String::new(),
             pwd_err: None,
             pwd_busy: false,
+            share_modal: None,
+            shares_hub: SharesHubState::default(),
             pending_appearance: None,
             pending_locale: None,
             open_name_dialog_next: false,
@@ -858,6 +978,8 @@ impl CloudCoveApp {
             close_password_dialog_next: false,
             open_speed_stats_dialog_next: false,
             open_verify_dialog_next: false,
+            open_share_dialog_next: false,
+            open_shares_hub_next: false,
         }
     }
 
@@ -1538,6 +1660,151 @@ impl CloudCoveApp {
                         }
                     }
                 }
+                UiEvent::ShareListLoaded {
+                    lib_id,
+                    path,
+                    result,
+                } => {
+                    if let Some(st) = self.share_modal.as_mut()
+                        && st.lib_id == lib_id
+                        && st.path == path
+                    {
+                        st.loading = false;
+                        match result {
+                            Ok(resp) => {
+                                st.caps = Some(resp.capabilities);
+                                st.shares = resp.shares;
+                                st.err = None;
+                            }
+                            Err(err) => {
+                                st.err = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+                UiEvent::ShareCreated {
+                    lib_id,
+                    path,
+                    result,
+                } => {
+                    if let Some(st) = self.share_modal.as_mut()
+                        && st.lib_id == lib_id
+                        && st.path == path
+                    {
+                        st.busy = false;
+                        match result {
+                            Ok(link) => {
+                                st.err = None;
+                                st.shares.insert(0, link);
+                                self.push_toast(
+                                    self.lang.t("Share link created", "外链已生成"),
+                                    ToastKind::Success,
+                                );
+                            }
+                            Err(err) => {
+                                st.err = Some(err.to_string());
+                                self.push_toast(err.to_string(), ToastKind::Danger);
+                            }
+                        }
+                    }
+                }
+                UiEvent::ShareRevoked { id, result } => {
+                    if let Some(st) = self.share_modal.as_mut() {
+                        st.busy = false;
+                    }
+                    self.shares_hub.busy = false;
+                    match result {
+                        Ok(()) => {
+                            if let Some(st) = self.share_modal.as_mut() {
+                                st.shares.retain(|s| s.id != id);
+                            }
+                            self.shares_hub.shares.retain(|s| s.id != id);
+                            if self
+                                .shares_hub
+                                .last_uploaded
+                                .as_ref()
+                                .is_some_and(|s| s.id == id)
+                            {
+                                self.shares_hub.last_uploaded = None;
+                            }
+                            self.push_toast(
+                                self.lang.t("Share link revoked", "外链已撤销"),
+                                ToastKind::Success,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast(err.to_string(), ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::SharesHubLoaded { result } => {
+                    self.shares_hub.loading = false;
+                    match result {
+                        Ok((shares_resp, tok_resp)) => {
+                            self.shares_hub.caps = Some(shares_resp.capabilities);
+                            self.shares_hub.shares = shares_resp.shares;
+                            self.shares_hub.tokens = tok_resp.tokens;
+                            self.shares_hub.err = None;
+                        }
+                        Err(err) => {
+                            self.shares_hub.err = Some(err.to_string());
+                        }
+                    }
+                }
+                UiEvent::ImageTokenCreated { result } => {
+                    self.shares_hub.busy = false;
+                    match result {
+                        Ok(created) => {
+                            self.shares_hub.last_token = Some(created.token);
+                            self.shares_hub.tokens.insert(0, created.token_info);
+                            self.shares_hub.err = None;
+                            self.push_toast(
+                                self.lang.t("Upload token created", "上传令牌已生成"),
+                                ToastKind::Success,
+                            );
+                        }
+                        Err(err) => {
+                            self.shares_hub.err = Some(err.to_string());
+                            self.push_toast(err.to_string(), ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::ImageTokenRevoked { id, result } => {
+                    self.shares_hub.busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.shares_hub.tokens.retain(|tk| tk.id != id);
+                            self.push_toast(
+                                self.lang.t("Token revoked", "令牌已撤销"),
+                                ToastKind::Success,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast(err.to_string(), ToastKind::Danger);
+                        }
+                    }
+                }
+                UiEvent::ImageUploaded { lib_id, result } => {
+                    self.shares_hub.busy = false;
+                    match result {
+                        Ok(resp) => {
+                            self.shares_hub.err = None;
+                            self.shares_hub.shares.insert(0, resp.share.clone());
+                            self.shares_hub.last_uploaded = Some(resp.share);
+                            self.push_toast(
+                                self.lang.t("Image uploaded", "图片上传成功"),
+                                ToastKind::Success,
+                            );
+                            if self.browser.as_ref().is_some_and(|b| b.library.id == lib_id) {
+                                self.refresh_browser_dir();
+                            }
+                        }
+                        Err(err) => {
+                            self.shares_hub.err = Some(err.to_string());
+                            self.push_toast(err.to_string(), ToastKind::Danger);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1769,11 +2036,15 @@ impl CloudCoveApp {
         self.pwd_confirm.clear();
         self.pwd_err = None;
         self.pwd_busy = false;
+        self.share_modal = None;
+        self.shares_hub = SharesHubState::default();
         ui.close_dialog(DLG_NAME);
         ui.close_dialog(DLG_DOWNLOAD);
         ui.close_dialog(DLG_STORAGE);
         ui.close_dialog(DLG_SETTINGS);
         ui.close_dialog(DLG_PASSWORD);
+        ui.close_dialog(DLG_SHARE);
+        ui.close_dialog(DLG_SHARES_HUB);
     }
 
     fn append_log(
@@ -2707,6 +2978,11 @@ impl CloudCoveApp {
         if let Some([dir]) = ui.file_dialog_result(FD_PICK_DL_DIR) {
             self.download_dialog.chosen_dir = dir.clone();
         }
+        if let Some(paths) = ui.file_dialog_result(FD_UPLOAD_IMAGE)
+            && let Some(first) = paths.first()
+        {
+            self.start_image_upload(first.clone());
+        }
     }
 
     fn flush_pending_ui_state(&mut self, ui: &mut Ui<'_>) {
@@ -2743,6 +3019,12 @@ impl CloudCoveApp {
         }
         if std::mem::take(&mut self.open_verify_dialog_next) {
             ui.open_dialog(DLG_VERIFY);
+        }
+        if std::mem::take(&mut self.open_share_dialog_next) {
+            ui.open_dialog(DLG_SHARE);
+        }
+        if std::mem::take(&mut self.open_shares_hub_next) {
+            ui.open_dialog(DLG_SHARES_HUB);
         }
         for (msg, kind) in self.pending_toasts.drain(..) {
             let toast = ui.toast(msg).duration(Duration::from_secs(3));
@@ -3054,6 +3336,15 @@ impl CloudCoveApp {
                                 }
 
                                 if ui
+                                    .button(lang.t("Shares", "外链与图床"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.open_shares_hub();
+                                }
+
+                                if ui
                                     .button(lang.t("Refresh", "刷新"))
                                     .outline()
                                     .small()
@@ -3093,6 +3384,8 @@ impl CloudCoveApp {
         self.render_storage_dialog(ui, storage, t);
         self.render_speed_stats_dialog(ui, t);
         self.render_verify_dialog(ui, t);
+        self.render_share_dialog(ui, t);
+        self.render_shares_hub_dialog(ui, t);
     }
 
     fn render_libraries_view(
@@ -3860,7 +4153,7 @@ impl CloudCoveApp {
                                                 .font_semibold()
                                                 .muted();
                                         });
-                                        ui.row().w(276).justify_end().children(|ui| {
+                                        ui.row().w(336).justify_end().children(|ui| {
                                             ui.text(lang.t("Actions", "操作"))
                                                 .text_sm()
                                                 .font_semibold()
@@ -4066,7 +4359,7 @@ impl CloudCoveApp {
 
                 // Actions cell
                 ui.row()
-                    .w(276)
+                    .w(336)
                     .justify_end()
                     .items_center()
                     .gap(6)
@@ -4124,6 +4417,20 @@ impl CloudCoveApp {
                                     }
                                 };
                                 self.request_download(target);
+                            }
+                            if !is_dir
+                                && self.shares_enabled()
+                                && ui
+                                    .button(lang.t("Share", "分享"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                self.open_share_dialog(
+                                    lib.id.clone(),
+                                    full_path.clone(),
+                                    item.name.clone(),
+                                );
                             }
                             if ui
                                 .button(lang.t("Move", "移动"))
@@ -5720,6 +6027,929 @@ impl CloudCoveApp {
 
         if let Some(paths) = redownload_target {
             self.start_redownload_files(lib_id, paths);
+        }
+    }
+
+    // ---- Share Links & Image Host ----
+
+    fn shares_enabled(&self) -> bool {
+        self.me
+            .as_ref()
+            .and_then(|m| m.shares.as_ref())
+            .is_some_and(|s| s.enabled)
+    }
+
+    fn format_share_expiry(&self, expires_at: Option<u64>) -> String {
+        match expires_at {
+            None => self.lang.t("Permanent", "永久").to_string(),
+            Some(ts) if ts <= now_ms() => self.lang.t("Expired", "已过期").to_string(),
+            Some(ts) => match self.lang {
+                Lang::En => format!("Expires {}", fmt_datetime(ts)),
+                Lang::Zh => format!("到期：{}", fmt_datetime(ts)),
+            },
+        }
+    }
+
+    fn open_share_dialog(&mut self, lib_id: String, path: String, filename: String) {
+        let caps = self.me.as_ref().and_then(|m| m.shares.clone());
+        self.share_modal = Some(ShareModalState {
+            lib_id: lib_id.clone(),
+            path: path.clone(),
+            filename,
+            loading: true,
+            busy: false,
+            err: None,
+            caps,
+            shares: Vec::new(),
+            expiry_idx: 4, // Permanent
+            force_download: false,
+            variant_w_idx: 0,
+            variant_q_idx: 0,
+        });
+        self.open_share_dialog_next = true;
+
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.list_shares(Some(&lib_id), Some(&path)).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::ShareListLoaded {
+                    lib_id,
+                    path,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn open_shares_hub(&mut self) {
+        let default_lib = self
+            .browser
+            .as_ref()
+            .map(|b| b.library.id.clone())
+            .or_else(|| self.libraries.first().map(|l| l.id.clone()))
+            .unwrap_or_default();
+        if self.shares_hub.upload_lib_id.is_empty()
+            || !self
+                .libraries
+                .iter()
+                .any(|l| l.id == self.shares_hub.upload_lib_id)
+        {
+            self.shares_hub.upload_lib_id = default_lib.clone();
+        }
+        if self.shares_hub.tok_lib_id.is_empty()
+            || !self
+                .libraries
+                .iter()
+                .any(|l| l.id == self.shares_hub.tok_lib_id)
+        {
+            self.shares_hub.tok_lib_id = default_lib;
+        }
+        self.shares_hub.caps = self.me.as_ref().and_then(|m| m.shares.clone());
+        self.shares_hub.loading = true;
+        self.shares_hub.err = None;
+        self.open_shares_hub_next = true;
+        self.reload_shares_hub();
+    }
+
+    fn reload_shares_hub(&mut self) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        self.shares_hub.loading = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = async {
+                let s = api.list_shares(None, None).await?;
+                let tk = api.list_image_tokens().await?;
+                Ok::<_, anyhow::Error>((s, tk))
+            }
+            .await;
+            send_event(&tx, &waker, UiEvent::SharesHubLoaded { result });
+        });
+    }
+
+    fn start_create_share(&mut self) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        let Some(st) = self.share_modal.as_mut() else {
+            return;
+        };
+        st.busy = true;
+        st.err = None;
+        let lib_id = st.lib_id.clone();
+        let path = st.path.clone();
+        let expires = SHARE_EXPIRY_PRESETS
+            .get(st.expiry_idx)
+            .copied()
+            .flatten();
+        let download = st.force_download;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.create_share(&lib_id, &path, expires, download).await;
+            send_event(
+                &tx,
+                &waker,
+                UiEvent::ShareCreated {
+                    lib_id,
+                    path,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn start_revoke_share(&mut self, id: String) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        if let Some(st) = self.share_modal.as_mut() {
+            st.busy = true;
+        }
+        self.shares_hub.busy = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.revoke_share(&id).await;
+            send_event(&tx, &waker, UiEvent::ShareRevoked { id, result });
+        });
+    }
+
+    fn start_create_image_token(&mut self) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        let lib_id = self.shares_hub.tok_lib_id.clone();
+        if lib_id.is_empty() {
+            self.push_toast(
+                self.lang
+                    .t("Please create a library first", "请先创建一个资料库"),
+                ToastKind::Danger,
+            );
+            return;
+        }
+        let name = if self.shares_hub.tok_name.trim().is_empty() {
+            "PicGo".to_string()
+        } else {
+            self.shares_hub.tok_name.trim().to_string()
+        };
+        let prefix = self.shares_hub.tok_prefix.trim().to_string();
+        let expires = SHARE_EXPIRY_PRESETS
+            .get(self.shares_hub.tok_expiry_idx)
+            .copied()
+            .flatten();
+        self.shares_hub.busy = true;
+        self.shares_hub.err = None;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api
+                .create_image_token(&name, &lib_id, &prefix, expires)
+                .await;
+            send_event(&tx, &waker, UiEvent::ImageTokenCreated { result });
+        });
+    }
+
+    fn start_revoke_image_token(&mut self, id: String) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        self.shares_hub.busy = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api.revoke_image_token(&id).await;
+            send_event(&tx, &waker, UiEvent::ImageTokenRevoked { id, result });
+        });
+    }
+
+    fn start_image_upload(&mut self, local_path: PathBuf) {
+        let Some(api) = self.current_api() else {
+            return;
+        };
+        let lib_id = self.shares_hub.upload_lib_id.clone();
+        if lib_id.is_empty() {
+            self.push_toast(
+                self.lang
+                    .t("Please create a library first", "请先创建一个资料库"),
+                ToastKind::Danger,
+            );
+            return;
+        }
+        let prefix = self.shares_hub.upload_prefix.trim().to_string();
+        let expires = SHARE_EXPIRY_PRESETS
+            .get(self.shares_hub.upload_expiry_idx)
+            .copied()
+            .flatten();
+        self.shares_hub.busy = true;
+        self.shares_hub.err = None;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = api
+                .upload_image_file(&local_path, &lib_id, &prefix, expires)
+                .await;
+            send_event(&tx, &waker, UiEvent::ImageUploaded { lib_id, result });
+        });
+    }
+
+    fn share_variant_url(sh: &ShareLink, w_idx: usize, q_idx: usize) -> String {
+        if sh.variants.is_none() {
+            return sh.url.clone();
+        }
+        match VARIANT_WIDTH_OPTIONS.get(w_idx).copied().flatten() {
+            None => sh.url.clone(),
+            Some(w) => {
+                let q = VARIANT_QUALITY_OPTIONS.get(q_idx).copied().unwrap_or(75);
+                format!("{}?w={w}&q={q}", sh.url)
+            }
+        }
+    }
+
+    fn render_share_expiry_selector(ui: &mut Ui<'_>, lang: Lang, idx: &mut usize) {
+        let _ = ui.segmented(idx).small().children(|seg| {
+            seg.item(0, lang.t("1h", "1小时"));
+            seg.item(1, lang.t("1d", "1天"));
+            seg.item(2, lang.t("7d", "7天"));
+            seg.item(3, lang.t("30d", "30天"));
+            seg.item(4, lang.t("Permanent", "永久"));
+        });
+    }
+
+    fn render_share_card(
+        &self,
+        ui: &mut Ui<'_>,
+        sh: &ShareLink,
+        w_idx: usize,
+        q_idx: usize,
+        t: ThemePalette,
+        copy_req: &mut Option<(String, String)>,
+        revoke_req: &mut Option<String>,
+    ) {
+        let lang = self.lang;
+        let exp_text = self.format_share_expiry(sh.expires_at);
+        let url = Self::share_variant_url(sh, w_idx, q_idx);
+        let is_img = sh.kind == "image";
+        let md = if is_img {
+            format!("![{}]({})", sh.filename, url)
+        } else {
+            format!("[{}]({})", sh.filename, url)
+        };
+        let html = if is_img {
+            format!(
+                "<img src=\"{}\" alt=\"{}\" />",
+                url,
+                sh.filename.replace('"', "&quot;")
+            )
+        } else {
+            format!("<a href=\"{}\">{}</a>", url, sh.filename)
+        };
+
+        ui.column()
+            .w_fill()
+            .p(10)
+            .gap(6)
+            .rounded(10)
+            .bg(t.surface_low)
+            .border(1, t.border)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(2).overflow_hidden().children(|ui| {
+                            ui.text(&sh.filename).text_sm().font_semibold().truncate();
+                            ui.text(format!("/{} · {}", sh.path, exp_text))
+                                .text_size(11.5)
+                                .muted()
+                                .truncate();
+                        });
+                        if ui.button(lang.t("Revoke", "撤销")).danger().small().clicked() {
+                            *revoke_req = Some(sh.id.clone());
+                        }
+                    });
+                ui.text(&url).text_size(11.5).muted().truncate();
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    if ui
+                        .button(lang.t("Copy URL", "复制链接"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        *copy_req = Some((
+                            url.clone(),
+                            lang.t("URL copied", "已复制链接").to_string(),
+                        ));
+                    }
+                    if is_img {
+                        if ui
+                            .button(lang.t("Copy Markdown", "复制 Markdown"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            *copy_req = Some((
+                                md.clone(),
+                                lang.t("Markdown copied", "已复制 Markdown").to_string(),
+                            ));
+                        }
+                        if ui
+                            .button(lang.t("Copy HTML", "复制 HTML"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            *copy_req = Some((
+                                html.clone(),
+                                lang.t("HTML copied", "已复制 HTML").to_string(),
+                            ));
+                        }
+                    }
+                });
+            });
+    }
+
+    fn render_share_dialog(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
+        let lang = self.lang;
+        let Some(snapshot) = self.share_modal.clone() else {
+            return;
+        };
+        let title = match lang {
+            Lang::En => format!("Share · {}", snapshot.filename),
+            Lang::Zh => format!("外链分享 · {}", snapshot.filename),
+        };
+        let mut do_create = false;
+        let mut revoke_id: Option<String> = None;
+        let mut copy_req: Option<(String, String)> = None;
+        let mut close_dlg = false;
+        let mut next_exp = snapshot.expiry_idx;
+        let mut next_dl = snapshot.force_download;
+        let mut next_w = snapshot.variant_w_idx;
+        let mut next_q = snapshot.variant_q_idx;
+
+        ui.dialog(DLG_SHARE).title(&title).children(|ui| {
+            ui.column().w(560).gap(10).children(|ui| {
+                if let Some(caps) = &snapshot.caps {
+                    if !caps.enabled {
+                        ui.text(lang.t(
+                            "Share links and image hosting are only enabled on R2 or external S3 storage (disabled on DO Blobs).",
+                            "外链分享与图床功能仅在 R2 或外部 S3 模式下可用（DO Blobs 模式下已禁用）。",
+                        ))
+                        .text_sm()
+                        .text_color(t.danger);
+                    } else {
+                        ui.text(if caps.images_binding {
+                            lang.t(
+                                "On-demand resizing enabled via Cloudflare IMAGES binding (480/960/1440/1920, q=75/90).",
+                                "已启用 Cloudflare IMAGES 按需转换与缓存（宽度 480/960/1440/1920，质量 75/90）。",
+                            )
+                        } else {
+                            lang.t(
+                                "Server has no IMAGES binding; variant parameters fall back to original image.",
+                                "当前服务端未绑定 IMAGES，分辨率/质量参数将自动降级返回原图。",
+                            )
+                        })
+                        .text_size(11.5)
+                        .muted();
+                    }
+                }
+
+                if snapshot.caps.as_ref().is_none_or(|c| c.enabled) {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.row().items_center().gap(6).children(|ui| {
+                                ui.text(lang.t("Expiration", "有效期")).text_sm().muted();
+                                Self::render_share_expiry_selector(ui, lang, &mut next_exp);
+                            });
+                            if ui
+                                .button(lang.t("Create Link", "生成外链"))
+                                .primary()
+                                .small()
+                                .disabled(snapshot.busy)
+                                .clicked()
+                            {
+                                do_create = true;
+                            }
+                        });
+                    ui.checkbox(
+                        &mut next_dl,
+                        lang.t("Force attachment download", "强制作为附件下载"),
+                    );
+                }
+
+                if let Some(err) = &snapshot.err {
+                    ui.text(err).text_sm().text_color(t.danger);
+                }
+
+                if snapshot.shares.iter().any(|s| s.variants.is_some()) {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text(lang.t("Width", "宽度")).text_size(11.5).muted();
+                        let _ = ui.segmented(&mut next_w).small().children(|seg| {
+                            seg.item(0, lang.t("Orig", "原图"));
+                            seg.item(1, "480");
+                            seg.item(2, "960");
+                            seg.item(3, "1440");
+                            seg.item(4, "1920");
+                        });
+                        if next_w != 0 {
+                            ui.text(lang.t("Q", "质量")).text_size(11.5).muted();
+                            let _ = ui.segmented(&mut next_q).small().children(|seg| {
+                                seg.item(0, "75");
+                                seg.item(1, "90");
+                            });
+                        }
+                    });
+                }
+
+                ui.scroll().w_fill().h(240).gap(8).children(|ui| {
+                    if snapshot.loading {
+                        ui.text(lang.t("Loading...", "加载中...")).text_sm().muted();
+                    } else if snapshot.shares.is_empty() {
+                        ui.text(lang.t("No active share links yet.", "暂无有效外链。"))
+                            .text_sm()
+                            .muted();
+                    } else {
+                        for sh in &snapshot.shares {
+                            self.render_share_card(
+                                ui,
+                                sh,
+                                next_w,
+                                next_q,
+                                t,
+                                &mut copy_req,
+                                &mut revoke_id,
+                            );
+                        }
+                    }
+                });
+
+                ui.row().w_fill().justify_end().children(|ui| {
+                    if ui.button(lang.t("Close", "关闭")).outline().clicked() {
+                        close_dlg = true;
+                    }
+                });
+            });
+        });
+
+        if let Some(st) = self.share_modal.as_mut() {
+            st.expiry_idx = next_exp;
+            st.force_download = next_dl;
+            st.variant_w_idx = next_w;
+            st.variant_q_idx = next_q;
+        }
+        if let Some((text, msg)) = copy_req {
+            ui.copy_text(&text);
+            self.push_toast(msg, ToastKind::Success);
+        }
+        if do_create {
+            self.start_create_share();
+        }
+        if let Some(id) = revoke_id {
+            self.start_revoke_share(id);
+        }
+        if close_dlg {
+            ui.close_dialog(DLG_SHARE);
+        }
+        if ui.dialog_dismissed(DLG_SHARE) {
+            self.share_modal = None;
+        }
+    }
+
+    fn render_shares_hub_dialog(&mut self, ui: &mut Ui<'_>, t: ThemePalette) {
+        let lang = self.lang;
+        let libs = self.libraries.clone();
+        let hub = self.shares_hub.clone();
+        let server_url = self
+            .config
+            .account
+            .as_ref()
+            .map(|a| a.server_url.trim_end_matches('/').to_string())
+            .unwrap_or_default();
+
+        let mut next_tab = hub.tab;
+        let mut next_up_lib = hub.upload_lib_id.clone();
+        let mut next_up_prefix = hub.upload_prefix.clone();
+        let mut next_up_exp = hub.upload_expiry_idx;
+        let mut next_tok_name = hub.tok_name.clone();
+        let mut next_tok_lib = hub.tok_lib_id.clone();
+        let mut next_tok_prefix = hub.tok_prefix.clone();
+        let mut next_tok_exp = hub.tok_expiry_idx;
+        let mut next_w = hub.variant_w_idx;
+        let mut next_q = hub.variant_q_idx;
+
+        let mut pick_image = false;
+        let mut create_tok = false;
+        let mut revoke_share_id: Option<String> = None;
+        let mut revoke_tok_id: Option<String> = None;
+        let mut copy_req: Option<(String, String)> = None;
+        let mut close_dlg = false;
+        let mut do_refresh = false;
+
+        ui.dialog(DLG_SHARES_HUB)
+            .title(lang.t("Shares & Image Host", "外链与图床"))
+            .children(|ui| {
+                ui.column().w(620).gap(10).children(|ui| {
+                    let enabled = hub.caps.as_ref().is_none_or(|c| c.enabled);
+                    if !enabled {
+                        ui.text(lang.t(
+                            "Share links and image hosting are only enabled on R2 or external S3 storage (disabled on DO Blobs).",
+                            "外链分享与图床功能仅在 R2 或外部 S3 模式下可用（DO Blobs 模式下已禁用）。",
+                        ))
+                        .text_sm()
+                        .text_color(t.danger);
+                    }
+
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            let _ = ui.segmented(&mut next_tab).small().children(|seg| {
+                                seg.item(SharesHubTab::Links, lang.t("Share Links", "外链列表"));
+                                seg.item(
+                                    SharesHubTab::ImageHost,
+                                    lang.t("Image Host & API", "图床与 API"),
+                                );
+                            });
+                            if ui
+                                .button(lang.t("Refresh", "刷新"))
+                                .outline()
+                                .small()
+                                .disabled(hub.loading)
+                                .clicked()
+                            {
+                                do_refresh = true;
+                            }
+                        });
+
+                    if let Some(err) = &hub.err {
+                        ui.text(err).text_sm().text_color(t.danger);
+                    }
+
+                    if next_tab == SharesHubTab::Links {
+                        if hub.shares.iter().any(|s| s.variants.is_some()) {
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.text(lang.t("Width", "宽度")).text_size(11.5).muted();
+                                let _ = ui.segmented(&mut next_w).small().children(|seg| {
+                                    seg.item(0, lang.t("Orig", "原图"));
+                                    seg.item(1, "480");
+                                    seg.item(2, "960");
+                                    seg.item(3, "1440");
+                                    seg.item(4, "1920");
+                                });
+                                if next_w != 0 {
+                                    ui.text(lang.t("Q", "质量")).text_size(11.5).muted();
+                                    let _ = ui.segmented(&mut next_q).small().children(|seg| {
+                                        seg.item(0, "75");
+                                        seg.item(1, "90");
+                                    });
+                                }
+                            });
+                        }
+                        ui.scroll().w_fill().h(320).gap(8).children(|ui| {
+                            if hub.loading {
+                                ui.text(lang.t("Loading...", "加载中...")).text_sm().muted();
+                            } else if hub.shares.is_empty() {
+                                ui.text(lang.t("No active share links yet.", "暂无有效外链。"))
+                                    .text_sm()
+                                    .muted();
+                            } else {
+                                for sh in &hub.shares {
+                                    self.render_share_card(
+                                        ui,
+                                        sh,
+                                        next_w,
+                                        next_q,
+                                        t,
+                                        &mut copy_req,
+                                        &mut revoke_share_id,
+                                    );
+                                }
+                            }
+                        });
+                    } else {
+                        ui.scroll().w_fill().h(360).gap(10).children(|ui| {
+                            if let Some(caps) = &hub.caps {
+                                ui.text(if caps.images_binding {
+                                    lang.t(
+                                        "On-demand resizing enabled via Cloudflare IMAGES binding (480/960/1440/1920, q=75/90).",
+                                        "已启用 Cloudflare IMAGES 按需转换与缓存（宽度 480/960/1440/1920，质量 75/90）。",
+                                    )
+                                } else {
+                                    lang.t(
+                                        "Server has no IMAGES binding; variant parameters fall back to original image.",
+                                        "当前服务端未绑定 IMAGES，分辨率/质量参数将自动降级返回原图。",
+                                    )
+                                })
+                                .text_size(11.5)
+                                .muted();
+                            }
+
+                            // Quick image upload
+                            ui.column()
+                                .w_fill()
+                                .p(10)
+                                .gap(8)
+                                .rounded(10)
+                                .bg(t.surface_low)
+                                .border(1, t.border)
+                                .children(|ui| {
+                                    ui.text(lang.t("Quick Image Upload", "快速上传图片"))
+                                        .text_sm()
+                                        .font_semibold();
+                                    if libs.is_empty() {
+                                        ui.text(lang.t(
+                                            "Create a library first before uploading images.",
+                                            "请先创建一个资料库后再上传图片。",
+                                        ))
+                                        .text_sm()
+                                        .muted();
+                                    } else if enabled {
+                                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                            ui.text(lang.t("Library", "资料库"))
+                                                .text_size(11.5)
+                                                .muted();
+                                            for lib in &libs {
+                                                let selected = next_up_lib == lib.id;
+                                                let btn = ui.button(&lib.name).small();
+                                                let clicked = if selected {
+                                                    btn.primary().clicked()
+                                                } else {
+                                                    btn.outline().clicked()
+                                                };
+                                                if clicked {
+                                                    next_up_lib = lib.id.clone();
+                                                }
+                                            }
+                                        });
+                                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                            ui.text_input(&mut next_up_prefix)
+                                                .placeholder(lang.t(
+                                                    "Folder prefix (optional)",
+                                                    "目录前缀（可选）",
+                                                ))
+                                                .small()
+                                                .w(180);
+                                            Self::render_share_expiry_selector(
+                                                ui,
+                                                lang,
+                                                &mut next_up_exp,
+                                            );
+                                            if ui
+                                                .button(if hub.busy {
+                                                    lang.t("Uploading...", "上传中...")
+                                                } else {
+                                                    lang.t("Choose Image", "选择图片上传")
+                                                })
+                                                .primary()
+                                                .small()
+                                                .disabled(hub.busy)
+                                                .clicked()
+                                            {
+                                                pick_image = true;
+                                            }
+                                        });
+                                    }
+                                    if let Some(last) = &hub.last_uploaded {
+                                        self.render_share_card(
+                                            ui,
+                                            last,
+                                            next_w,
+                                            next_q,
+                                            t,
+                                            &mut copy_req,
+                                            &mut revoke_share_id,
+                                        );
+                                    }
+                                });
+
+                            // Upload tokens + PicGo config
+                            ui.column()
+                                .w_fill()
+                                .p(10)
+                                .gap(8)
+                                .rounded(10)
+                                .bg(t.surface_low)
+                                .border(1, t.border)
+                                .children(|ui| {
+                                    ui.text(lang.t(
+                                        "Upload Tokens (PicGo / API)",
+                                        "上传令牌（PicGo / API）",
+                                    ))
+                                    .text_sm()
+                                    .font_semibold();
+
+                                    if let Some(raw_tok) = &hub.last_token {
+                                        ui.column()
+                                            .w_fill()
+                                            .p(8)
+                                            .gap(4)
+                                            .rounded(8)
+                                            .bg(t.primary_c)
+                                            .border(1, t.primary)
+                                            .children(|ui| {
+                                                ui.text(lang.t(
+                                                    "Copy this token now — it will not be shown again.",
+                                                    "请立即复制保存该令牌，关闭后将不再显示。",
+                                                ))
+                                                .text_size(11.5);
+                                                ui.row()
+                                                    .w_fill()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap(8)
+                                                    .children(|ui| {
+                                                        ui.text(raw_tok)
+                                                            .text_size(11.5)
+                                                            .font_semibold()
+                                                            .truncate();
+                                                        if ui
+                                                            .button(lang.t(
+                                                                "Copy Token",
+                                                                "复制令牌",
+                                                            ))
+                                                            .primary()
+                                                            .small()
+                                                            .clicked()
+                                                        {
+                                                            copy_req = Some((
+                                                                raw_tok.clone(),
+                                                                lang.t("Token copied", "已复制令牌")
+                                                                    .to_string(),
+                                                            ));
+                                                        }
+                                                    });
+                                            });
+                                    }
+
+                                    if enabled && !libs.is_empty() {
+                                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                            ui.text(lang.t("Library", "资料库"))
+                                                .text_size(11.5)
+                                                .muted();
+                                            for lib in &libs {
+                                                let selected = next_tok_lib == lib.id;
+                                                let btn = ui.button(&lib.name).small();
+                                                let clicked = if selected {
+                                                    btn.primary().clicked()
+                                                } else {
+                                                    btn.outline().clicked()
+                                                };
+                                                if clicked {
+                                                    next_tok_lib = lib.id.clone();
+                                                }
+                                            }
+                                        });
+                                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                            ui.text_input(&mut next_tok_name)
+                                                .placeholder(lang.t("Token name", "令牌名称"))
+                                                .small()
+                                                .w(110);
+                                            ui.text_input(&mut next_tok_prefix)
+                                                .placeholder(lang.t("Prefix", "目录前缀"))
+                                                .small()
+                                                .w(110);
+                                            Self::render_share_expiry_selector(
+                                                ui,
+                                                lang,
+                                                &mut next_tok_exp,
+                                            );
+                                            if ui
+                                                .button(lang.t("Create", "生成"))
+                                                .primary()
+                                                .small()
+                                                .disabled(hub.busy)
+                                                .clicked()
+                                            {
+                                                create_tok = true;
+                                            }
+                                        });
+                                    }
+
+                                    if hub.tokens.is_empty() {
+                                        ui.text(lang.t("No upload tokens yet.", "暂无上传令牌。"))
+                                            .text_size(11.5)
+                                            .muted();
+                                    } else {
+                                        for tk in &hub.tokens {
+                                            let lib_name = libs
+                                                .iter()
+                                                .find(|l| l.id == tk.library_id)
+                                                .map(|l| l.name.as_str())
+                                                .unwrap_or(tk.library_id.as_str());
+                                            ui.row()
+                                                .w_fill()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap(8)
+                                                .children(|ui| {
+                                                    ui.text(format!(
+                                                        "{} · {}{}",
+                                                        tk.name,
+                                                        lib_name,
+                                                        if tk.prefix.is_empty() {
+                                                            String::new()
+                                                        } else {
+                                                            format!("/{}", tk.prefix)
+                                                        }
+                                                    ))
+                                                    .text_sm()
+                                                    .truncate();
+                                                    if ui
+                                                        .button(lang.t("Revoke", "撤销"))
+                                                        .danger()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        revoke_tok_id = Some(tk.id.clone());
+                                                    }
+                                                });
+                                        }
+                                    }
+
+                                    let picgo_json = picgo_config_json(
+                                        &server_url,
+                                        hub.last_token
+                                            .as_deref()
+                                            .unwrap_or("<YOUR_CC_IMG_TOKEN>"),
+                                    );
+                                    if ui
+                                        .button(lang.t(
+                                            "Copy PicGo Config JSON",
+                                            "复制 PicGo 配置 JSON",
+                                        ))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        copy_req = Some((
+                                            picgo_json,
+                                            lang.t("PicGo config copied", "已复制 PicGo 配置")
+                                                .to_string(),
+                                        ));
+                                    }
+                                });
+                        });
+                    }
+
+                    ui.row().w_fill().justify_end().children(|ui| {
+                        if ui.button(lang.t("Close", "关闭")).outline().clicked() {
+                            close_dlg = true;
+                        }
+                    });
+                });
+            });
+
+        self.shares_hub.tab = next_tab;
+        self.shares_hub.upload_lib_id = next_up_lib;
+        self.shares_hub.upload_prefix = next_up_prefix;
+        self.shares_hub.upload_expiry_idx = next_up_exp;
+        self.shares_hub.tok_name = next_tok_name;
+        self.shares_hub.tok_lib_id = next_tok_lib;
+        self.shares_hub.tok_prefix = next_tok_prefix;
+        self.shares_hub.tok_expiry_idx = next_tok_exp;
+        self.shares_hub.variant_w_idx = next_w;
+        self.shares_hub.variant_q_idx = next_q;
+
+        if let Some((text, msg)) = copy_req {
+            ui.copy_text(&text);
+            self.push_toast(msg, ToastKind::Success);
+        }
+        if do_refresh {
+            self.reload_shares_hub();
+        }
+        if pick_image {
+            ui.show_file_dialog(
+                FD_UPLOAD_IMAGE,
+                FileDialog::open_files()
+                    .title(lang.t("Choose Image to Upload", "选择要上传的图片")),
+            );
+        }
+        if create_tok {
+            self.start_create_image_token();
+        }
+        if let Some(id) = revoke_share_id {
+            self.start_revoke_share(id);
+        }
+        if let Some(id) = revoke_tok_id {
+            self.start_revoke_image_token(id);
+        }
+        if close_dlg {
+            ui.close_dialog(DLG_SHARES_HUB);
         }
     }
 }

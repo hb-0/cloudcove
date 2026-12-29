@@ -18,6 +18,7 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
     const data = (await r.json()) as any;
     expect(data.shares.enabled).toBe(true);
     expect(data.shares.backend).toBe("r2");
+    expect(data.shares.images_binding).toBe(true);
     expect(data.shares.widths).toEqual([...IMAGE_WIDTHS]);
     expect(data.shares.qualities).toEqual([...IMAGE_QUALITIES]);
     expect(data.shares.widths).toHaveLength(4);
@@ -106,11 +107,17 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
       expect(bad.status).toBe(400);
     }
 
-    // Valid whitelist params fall back cleanly to original when env.IMAGES is not bound
-    const fb = await call(null, "GET", `${pubPath}?w=960&q=75`);
-    expect(fb.status).toBe(200);
-    expect(fb.headers.get("X-Image-Variant")).toBe("original-fallback");
-    expect(new Uint8Array(await fb.arrayBuffer())).toEqual(PNG_1X1);
+    // Valid whitelist params invoke real local IMAGES binding when bound in wrangler.jsonc
+    const genReal = await call(null, "GET", `${pubPath}?w=960&q=75`);
+    expect(genReal.status).toBe(200);
+    expect(["generated", "hit"]).toContain(genReal.headers.get("X-Image-Variant"));
+    expect(genReal.headers.get("Content-Type")).toBe("image/webp");
+    expect((await genReal.arrayBuffer()).byteLength).toBeGreaterThan(0);
+
+    // Repeat request hits Cache API
+    const hitReal = await call(null, "GET", `${pubPath}?w=960&q=75`);
+    expect(hitReal.status).toBe(200);
+    expect(hitReal.headers.get("X-Image-Variant")).toBe("hit");
 
     // SVG passes through original even with valid variant params
     const svgShare = ((await (
@@ -120,6 +127,26 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
     const svgResp = await call(null, "GET", `${new URL(svgShare.url).pathname}?w=480&q=75`);
     expect(svgResp.status).toBe(200);
     expect(svgResp.headers.get("X-Image-Variant")).toBe("original");
+
+    // Verify unbound env.IMAGES falls back cleanly to original bytes
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(p: Promise<unknown>) {
+        pending.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+    const unboundUrl = new URL(`${BASE}${pubPath}?w=1440&q=90`);
+    const unboundResp = await handlePublicShare(
+      new Request(unboundUrl.toString()),
+      { ...(env as unknown as Env), IMAGES: undefined },
+      ctx,
+      share.id,
+      unboundUrl,
+    );
+    expect(unboundResp.status).toBe(200);
+    expect(unboundResp.headers.get("X-Image-Variant")).toBe("original-fallback");
+    expect(new Uint8Array(await unboundResp.arrayBuffer())).toEqual(PNG_1X1);
 
     // Verify optional env.IMAGES binding transform + Cache API hit + error fallback
     const transformedBytes = new Uint8Array([1, 2, 3, 4, 5]);
@@ -150,13 +177,6 @@ describe("Share links, image variants, and PicGo upload API (R2 mode)", () => {
       },
     } as unknown as ImagesBinding;
 
-    const pending: Promise<unknown>[] = [];
-    const ctx = {
-      waitUntil(p: Promise<unknown>) {
-        pending.push(p);
-      },
-      passThroughOnException() {},
-    } as unknown as ExecutionContext;
     const envWithImages = { ...(env as unknown as Env), IMAGES: fakeImages };
     const reqUrl = new URL(`${BASE}${pubPath}?w=480&q=90`);
 
