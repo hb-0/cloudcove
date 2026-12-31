@@ -41,7 +41,7 @@ npm run dev:do
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server-do)
 
-> 点击按钮后，Cloudflare 会将对应仓库（R2 版：[hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server)，免绑卡版：[hb-0/cloudcove-server-do](https://github.com/hb-0/cloudcove-server-do)，均由本仓库 `server/` 自动同步）复制到你的 GitHub 账号下创建独立仓库，自动创建 D1 数据库（R2 版还会创建 R2 存储桶），并自动执行仓库根目录 `package.json` 中的 `deploy` 脚本（已包含 D1 迁移建表）。
+> **点击按钮后并不是直接点“部署”就行**：打开的页面中需要先连接你的 **GitHub 或 GitLab 账号**并完成授权（没有连接时点“部署”会提示 `Connect a Git account to continue.`）。连接后，后续操作会在该账号下创建独立仓库，并把上面的模板仓库内容（R2 版：[hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server)，免绑卡版：[hb-0/cloudcove-server-do](https://github.com/hb-0/cloudcove-server-do)，均由本仓库 `server/` 自动同步）复制进去，再自动创建 D1 数据库（R2 版还会创建 R2 存储桶），并执行仓库根目录 `package.json` 中的 `deploy` 脚本（已包含 D1 迁移建表）。
 >
 > 注意：R2 版需先在 Cloudflare 账号中开通 R2 订阅（免费额度也需先启用），否则会在创建 R2 存储桶时失败；不想绑卡请使用 DO Blobs 免绑卡版。
 

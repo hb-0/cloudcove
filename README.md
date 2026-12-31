@@ -12,6 +12,8 @@ A lightweight, self-hosted serverless cloud drive and file sync platform powered
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server-do)
 
+> Tip: After clicking a deploy button, you must first connect and authorize your **GitHub or GitLab account** on the page that opens (clicking Deploy without one shows `Connect a Git account to continue.`). Once connected, a new standalone repository is created under that account with the template content copied in, then D1 and other resources are provisioned and deployed. See the [server deployment guide](server/README.md#deploy-to-cloudflare) for details.
+
 ## Highlights
 
 - **Serverless or Self-Hosted**: Deploy to Cloudflare Workers (R2 / external S3-compatible storage / DO Blobs fallback) + Durable Objects (SQLite) + D1, or self-host in one command with our pre-bundled `cloudflare/workerd` Docker image (auto-initializes schema on first boot).
@@ -45,6 +47,7 @@ A lightweight, self-hosted serverless cloud drive and file sync platform powered
 - **External S3-Compatible Edition**: No R2 required — store large blobs in **Backblaze B2 (10 GB free, no card) / Oracle OCI (20 GB) / AWS S3 / MinIO**, while keeping compute and metadata on Cloudflare's free tier.
 - **DO Blobs No-Card Fallback**: Emulates object storage inside Durable Objects SQLite for Cloudflare accounts without R2 enabled. **Intended for lightweight personal testing only — enable R2 or external S3 for long-term or high-traffic usage.**
 - **Web UI Switching & Manual Migration**: Admins can click the storage badge in the Web UI to add/test S3 profiles and switch immediately between `R2`, `S3`, and `DO Blobs` without redeploying. Switching takes effect immediately (no auto-migration or dual-read); old data stays untouched unless you manually trigger a background migration or old-backend cleanup (to switch back to R2, keep the R2 `OBJECTS` binding enabled at deploy time).
+- **Cloud Data Storage & Cleanup**: What D1, Durable Objects, and R2 each store, the impact of deleting a Worker, and how to fully delete D1 and R2 — see [Cloud Data Storage & Cleanup Guide](docs/storage-and-cleanup.md).
 - **One-Command Docker Self-Hosting**: Pre-bundled multi-arch image (`linux/amd64`, `linux/arm64`) built on the official `docker.io/cloudflare/workerd` runtime — no build step, automatic schema setup on first boot (also supports S3 hybrid mode via custom config mount):
 
   ```bash

@@ -42,7 +42,7 @@ npm run dev:do
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server-do)
 
-> Clicking a button clones the corresponding repository (R2 Edition: [hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server), No-Card Edition: [hb-0/cloudcove-server-do](https://github.com/hb-0/cloudcove-server-do), both auto-synced from `server/` in this repository) into a new repository under your GitHub account, automatically provisions the D1 database (and the R2 bucket for the R2 Edition), and runs the `deploy` script in the repository root `package.json` (which includes D1 migrations).
+> **Clicking the button does not mean you can deploy right away**: on the page that opens, you must first connect and authorize your **GitHub or GitLab account** (clicking Deploy without one shows `Connect a Git account to continue.`). Once connected, the flow creates a new standalone repository under that account, copies the template repository content (R2 Edition: [hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server), No-Card Edition: [hb-0/cloudcove-server-do](https://github.com/hb-0/cloudcove-server-do), both auto-synced from `server/` in this repository) into it, automatically provisions the D1 database (and the R2 bucket for the R2 Edition), and runs the `deploy` script in the repository root `package.json` (which includes D1 migrations).
 >
 > Note: The R2 Edition requires R2 to be enabled on your Cloudflare account first (a subscription is required even for the free tier), otherwise bucket creation will fail; use the DO Blobs No-Card Edition if you don't want to add a payment method.
 
