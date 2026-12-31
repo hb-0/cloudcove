@@ -1,0 +1,30 @@
+name: Sync Server to cloudcove-server
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "server/**"
+      - ".github/workflows/sync-server.yml"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push server/ to hb-0/cloudcove-server
+        env:
+          SYNC_TOKEN: ${{ secrets.SERVER_SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "Missing secret SERVER_SYNC_TOKEN (PAT with contents:write on hb-0/cloudcove-server)" >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git subtree split --prefix=server -b server-sync
+          git push -f "https://x-access-token:${SYNC_TOKEN}@github.com/hb-0/cloudcove-server.git" server-sync:main

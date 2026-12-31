@@ -4,7 +4,7 @@
 
 轻量级私有同步网盘，由基于 Cloudflare Workers 的无服务器后端与基于 Rust + CPUI 的跨平台原生桌面客户端组成。
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove/tree/main/server)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server)
 
 ## 核心特性
 

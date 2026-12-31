@@ -1,0 +1,14 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+
+# Cloudflare Wrangler local state & secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+
+# Logs & OS files
+*.log
+.DS_Store

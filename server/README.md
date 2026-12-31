@@ -34,9 +34,11 @@ npm run dev:do
 
 ### Option 1: One-Click Deploy (Fastest — auto-provisions D1 & R2 and runs migrations)
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove/tree/main/server)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server)
 
-> Clicking the button clones `server/` into a new repository under your GitHub account, automatically provisions the D1 database and R2 bucket, and runs the `deploy` script in `server/package.json` (which includes D1 migrations).
+> Clicking the button clones [hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server) (auto-synced from `server/` in this repository) into a new repository under your GitHub account, automatically provisions the D1 database and R2 bucket, and runs the `deploy` script in the repository root `package.json` (which includes D1 migrations).
+>
+> Note: R2 must be enabled on your Cloudflare account first (a subscription is required even for the free tier), otherwise bucket creation will fail.
 
 ### Option 2: Fork + Connect to Git in Cloudflare Dashboard (Recommended for easy `Sync fork` upgrades)
 
