@@ -4,7 +4,13 @@ English | [简体中文](README.zh-CN.md)
 
 A lightweight, self-hosted serverless cloud drive and file sync platform powered by **Cloudflare Workers** and a native **Rust + CPUI** cross-platform desktop client.
 
+**One-Click Deploy (R2 Edition, requires R2 subscription):**
+
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server)
+
+**One-Click Deploy (DO Blobs No-Card Edition, no R2 required):**
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server-do)
 
 ## Highlights
 

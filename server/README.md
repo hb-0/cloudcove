@@ -32,13 +32,19 @@ npm run dev:do
 
 ## Deploy to Cloudflare
 
-### Option 1: One-Click Deploy (Fastest — auto-provisions D1 & R2 and runs migrations)
+### Option 1: One-Click Deploy (Fastest — auto-provisions D1 and runs migrations)
+
+**R2 Edition (requires R2 subscription):**
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server)
 
-> Clicking the button clones [hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server) (auto-synced from `server/` in this repository) into a new repository under your GitHub account, automatically provisions the D1 database and R2 bucket, and runs the `deploy` script in the repository root `package.json` (which includes D1 migrations).
+**DO Blobs No-Card Edition (no R2 required, intended for lightweight use):**
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server-do)
+
+> Clicking a button clones the corresponding repository (R2 Edition: [hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server), No-Card Edition: [hb-0/cloudcove-server-do](https://github.com/hb-0/cloudcove-server-do), both auto-synced from `server/` in this repository) into a new repository under your GitHub account, automatically provisions the D1 database (and the R2 bucket for the R2 Edition), and runs the `deploy` script in the repository root `package.json` (which includes D1 migrations).
 >
-> Note: R2 must be enabled on your Cloudflare account first (a subscription is required even for the free tier), otherwise bucket creation will fail.
+> Note: The R2 Edition requires R2 to be enabled on your Cloudflare account first (a subscription is required even for the free tier), otherwise bucket creation will fail; use the DO Blobs No-Card Edition if you don't want to add a payment method.
 
 ### Option 2: Fork + Connect to Git in Cloudflare Dashboard (Recommended for easy `Sync fork` upgrades)
 

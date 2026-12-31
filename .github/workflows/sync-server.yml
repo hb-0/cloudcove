@@ -30,3 +30,16 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git subtree split --prefix=server -b server-sync
           git push -f "https://x-access-token:${SYNC_TOKEN}@github.com/hb-0/cloudcove-server.git" server-sync:main
+
+      - name: Push DO Blobs variant to hb-0/cloudcove-server-do
+        env:
+          DO_SYNC_TOKEN: ${{ secrets.SERVER_DO_SYNC_TOKEN }}
+        run: |
+          if [ -z "$DO_SYNC_TOKEN" ]; then
+            echo "Missing secret SERVER_DO_SYNC_TOKEN (PAT with contents:write on hb-0/cloudcove-server-do)" >&2
+            exit 1
+          fi
+          git checkout -b server-sync-do server-sync
+          cp wrangler.do.jsonc wrangler.jsonc
+          git commit -am "切换为 DO Blobs 免绑卡配置"
+          git push -f "https://x-access-token:${DO_SYNC_TOKEN}@github.com/hb-0/cloudcove-server-do.git" server-sync-do:main

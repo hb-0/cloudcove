@@ -31,13 +31,19 @@ npm run dev:do
 
 ## 部署到 Cloudflare
 
-### 方式一：一键部署（最快上手，自动创建 D1/R2 并执行建表迁移）
+### 方式一：一键部署（最快上手，自动创建 D1 并执行建表迁移）
+
+**R2 完整版（需先开通 R2 订阅）：**
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server)
 
-> 点击按钮后，Cloudflare 会将 [hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server)（由本仓库 `server/` 自动同步）复制到你的 GitHub 账号下创建独立仓库，自动创建 D1 数据库与 R2 存储桶，并自动执行仓库根目录 `package.json` 中的 `deploy` 脚本（已包含 D1 迁移建表）。
+**DO Blobs 免绑卡版（无需开通 R2，仅适合轻量体验）：**
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hb-0/cloudcove-server-do)
+
+> 点击按钮后，Cloudflare 会将对应仓库（R2 版：[hb-0/cloudcove-server](https://github.com/hb-0/cloudcove-server)，免绑卡版：[hb-0/cloudcove-server-do](https://github.com/hb-0/cloudcove-server-do)，均由本仓库 `server/` 自动同步）复制到你的 GitHub 账号下创建独立仓库，自动创建 D1 数据库（R2 版还会创建 R2 存储桶），并自动执行仓库根目录 `package.json` 中的 `deploy` 脚本（已包含 D1 迁移建表）。
 >
-> 注意：R2 需先在 Cloudflare 账号中开通 R2 订阅（免费额度也需先启用），否则会在创建 R2 存储桶时失败。
+> 注意：R2 版需先在 Cloudflare 账号中开通 R2 订阅（免费额度也需先启用），否则会在创建 R2 存储桶时失败；不想绑卡请使用 DO Blobs 免绑卡版。
 
 ### 方式二：Fork 后在 Cloudflare 控制台导入 Git 仓库（推荐长期自用，便于 `Sync fork` 一键升级）
 
